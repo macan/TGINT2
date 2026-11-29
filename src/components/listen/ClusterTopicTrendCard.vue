@@ -10,6 +10,7 @@ import { useI18n } from '../../i18n';
 import type { HotTopicCluster, HotsDateRange } from '../../utils/hotsEngine';
 import {
   buildClusterTopicTrendData,
+  type ClusterTopicTrendPoint,
   type ClusterTrendScope,
   type ClusterTrendDisplayMode,
 } from '../../utils/clusterTopicTrendData';
@@ -20,11 +21,19 @@ const props = withDefaults(
     topic: HotTopicCluster;
     dateRange: HotsDateRange;
     isDark?: boolean;
+    selectedBucketTimestamp?: number | null;
+    canJumpOnClick?: boolean;
   }>(),
   {
     isDark: false,
+    selectedBucketTimestamp: null,
+    canJumpOnClick: true,
   }
 );
+
+const emit = defineEmits<{
+  (e: 'select-bucket', point: ClusterTopicTrendPoint): void;
+}>();
 
 const { t } = useI18n();
 
@@ -104,6 +113,11 @@ function updateChart() {
     showPosts: showPosts.value,
     showViews: showViews.value,
     isDark: Boolean(props.isDark),
+    selectedBucketTimestamp: props.selectedBucketTimestamp ?? null,
+    canJumpOnClick: props.canJumpOnClick !== false,
+    onSelectBucket: (point: ClusterTopicTrendPoint) => {
+      emit('select-bucket', point);
+    },
     labels: {
       posts: t('listen.hots.clusterTrendPostsSeries') || 'Posts',
       views: t('listen.hots.clusterTrendViewsSeries') || 'Views',
@@ -111,6 +125,10 @@ function updateChart() {
       cumulativeViews: t('listen.hots.clusterTrendCumViews') || 'Cumulative Views',
       channels: t('listen.hots.heatmapMetricChannels') || 'Channels',
       noData: t('listen.hots.clusterTrendEmpty') || 'No timeline data available for this cluster',
+      clickToJump: t('listen.hots.clusterTrendClickToJump') || 'Click bar to jump to matching posts',
+      clickToJumpDisabled:
+        t('listen.hots.clusterTrendClickToJumpDisabled') ||
+        'Switch to time sort to jump to matching posts',
     },
   };
 
@@ -170,6 +188,8 @@ watch(
     () => props.topic?.totalViews,
     () => props.dateRange,
     () => props.isDark,
+    () => props.selectedBucketTimestamp,
+    () => props.canJumpOnClick,
     scope,
     displayMode,
     showPosts,

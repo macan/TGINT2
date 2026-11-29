@@ -31,6 +31,7 @@ export interface ClusterTopicTrendPoint {
   channelCount: number;
   topChannels: string[];
   samplePosts: ClusterTrendSamplePost[];
+  postKeys: string[];
 }
 
 export interface ClusterTopicTrendStats {
@@ -291,6 +292,7 @@ export function buildClusterTopicTrendData(
         channelCount: 0,
         topChannels: [],
         samplePosts: [],
+        postKeys: [],
       },
       channelsSet: new Set<string>(),
       channelCountMap: new Map<string, number>(),
@@ -322,6 +324,14 @@ export function buildClusterTopicTrendData(
     acc.point.replies += replies;
     acc.channelsSet.add(chName);
     acc.channelCountMap.set(chName, (acc.channelCountMap.get(chName) || 0) + 1);
+
+    const postKey =
+      post.key != null && String(post.key).trim() !== ''
+        ? String(post.key)
+        : post.channelId != null && post.id != null
+          ? `${String(post.channelId)}:${String(post.id)}`
+          : String(post.id);
+    acc.point.postKeys.push(postKey);
 
     acc.point.samplePosts.push({
       id: post.id,

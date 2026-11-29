@@ -21,6 +21,7 @@ const props = withDefaults(
     estimatedItemHeight?: number;
     bufferCount?: number;
     scrollContainer?: HTMLElement | null;
+    highlightedPostKeys?: string[] | Set<string> | null;
   }>(),
   {
     compact: false,
@@ -28,7 +29,8 @@ const props = withDefaults(
     showRank: false,
     estimatedItemHeight: 280,
     bufferCount: 5,
-    scrollContainer: null
+    scrollContainer: null,
+    highlightedPostKeys: null
   }
 );
 
@@ -377,6 +379,10 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   cleanupScrollListener();
+  if (scrollRefineTimer !== null) {
+    window.clearTimeout(scrollRefineTimer);
+    scrollRefineTimer = null;
+  }
   if (resizeRafId !== null) {
     cancelAnimationFrame(resizeRafId);
     resizeRafId = null;
@@ -397,6 +403,86 @@ watch(
     });
   }
 );
+
+const highlightedKeySet = computed<Set<string>>(() => {
+  const src = props.highlightedPostKeys;
+  if (!src) return new Set<string>();
+  return src instanceof Set ? src : new Set<string>(src);
+});
+
+let scrollRefineTimer: number | null = null;
+
+function scrollToIndex(index: number, behavior: ScrollBehavior = 'smooth') {
+  const items = positions.value.items;
+  if (index < 0 || index >= items.length) return;
+  const targetKey = itemKeys.value[index];
+
+  if (scrollRefineTimer !== null) {
+    window.clearTimeout(scrollRefineTimer);
+    scrollRefineTimer = null;
+  }
+
+  const scrollUsingPositions = (scrollBehavior: ScrollBehavior) => {
+    const latestPos = positions.value.items[index];
+    if (!latestPos) return;
+
+    if (isWindowScroll.value) {
+      if (!rootContainerRef.value) return;
+      const listAbsTop = window.scrollY + rootContainerRef.value.getBoundingClientRect().top;
+      window.scrollTo({
+        top: Math.max(0, listAbsTop + latestPos.top - 16),
+        behavior: scrollBehavior,
+      });
+    } else if (scrollListenerTarget && 'scrollTop' in scrollListenerTarget) {
+      const container = scrollListenerTarget as HTMLElement;
+      const listEl = rootContainerRef.value;
+      if (!listEl) return;
+      const listOffsetTop =
+        container.scrollTop +
+        (listEl.getBoundingClientRect().top - container.getBoundingClientRect().top);
+      container.scrollTo({
+        top: Math.max(0, listOffsetTop + latestPos.top - 16),
+        behavior: scrollBehavior,
+      });
+    }
+    syncScrollPosition();
+  };
+
+  // Stage 1: Scroll to estimated/cached position so the target item mounts
+  scrollUsingPositions(behavior);
+
+  // Stage 2: Refine against true rendered DOM offset after ResizeObserver measures newly mounted cards
+  scrollRefineTimer = window.setTimeout(() => {
+    scrollRefineTimer = null;
+    flushPendingHeights();
+    nextTick(() => {
+      const mountedEl = mountedElements.get(targetKey);
+      if (
+        mountedEl &&
+        mountedEl.isConnected &&
+        !isWindowScroll.value &&
+        scrollListenerTarget &&
+        'scrollTop' in scrollListenerTarget
+      ) {
+        const container = scrollListenerTarget as HTMLElement;
+        const delta =
+          mountedEl.getBoundingClientRect().top - container.getBoundingClientRect().top - 16;
+        if (Math.abs(delta) > 20) {
+          container.scrollTo({
+            top: Math.max(0, container.scrollTop + delta),
+            behavior: 'smooth',
+          });
+        }
+      } else {
+        scrollUsingPositions('smooth');
+      }
+    });
+  }, 240);
+}
+
+defineExpose({
+  scrollToIndex,
+});
 
 watch(
   () => props.posts,
@@ -424,7 +510,12 @@ watch(
         v-for="item in visibleItems"
         :key="item.key"
         :ref="(el) => setRenderedItemRef(el, item.key)"
-        class="absolute top-0 left-0 right-0 w-full"
+        class="absolute top-0 left-0 right-0 w-full rounded-2xl transition-all duration-300"
+        :class="
+          highlightedKeySet.has(item.key)
+            ? 'ring-2 ring-teal-500/80 dark:ring-teal-400/80 shadow-md shadow-teal-500/15'
+            : ''
+        "
         :style="{ transform: `translate3d(0, ${item.top}px, 0)` }"
       >
         <PostItemView

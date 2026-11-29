@@ -1,9 +1,10 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useRef } from 'react';
 import { createRoot, Root } from 'react-dom/client';
 import {
   ResponsiveContainer,
   ComposedChart,
   Bar,
+  Cell,
   Area,
   Line,
   XAxis,
@@ -22,6 +23,9 @@ export interface ClusterTopicTrendChartProps {
   showPosts: boolean;
   showViews: boolean;
   isDark: boolean;
+  selectedBucketTimestamp?: number | null;
+  canJumpOnClick?: boolean;
+  onSelectBucket?: (point: ClusterTopicTrendPoint) => void;
   labels?: {
     posts: string;
     views: string;
@@ -29,6 +33,8 @@ export interface ClusterTopicTrendChartProps {
     cumulativeViews: string;
     channels: string;
     noData: string;
+    clickToJump?: string;
+    clickToJumpDisabled?: string;
   };
 }
 
@@ -43,6 +49,7 @@ const ClusterTrendTooltip: React.FC<any> = ({
   payload,
   isDark,
   displayMode,
+  canJumpOnClick,
   labels,
 }) => {
   if (!active || !payload || !payload.length) return null;
@@ -120,6 +127,20 @@ const ClusterTrendTooltip: React.FC<any> = ({
           ))}
         </div>
       )}
+
+      {data.posts > 0 && (
+        <div
+          className={`mt-2 pt-1.5 border-t border-dashed border-gray-200/70 dark:border-gray-800 text-[10px] font-semibold ${
+            canJumpOnClick === false
+              ? 'text-amber-600 dark:text-amber-400'
+              : 'text-teal-600 dark:text-teal-400'
+          }`}
+        >
+          {canJumpOnClick === false
+            ? labels?.clickToJumpDisabled || 'Switch to time sort to jump to matching posts'
+            : labels?.clickToJump || 'Click bar to jump to matching posts'}
+        </div>
+      )}
     </div>
   );
 };
@@ -130,12 +151,45 @@ export const ClusterTopicTrendChart: React.FC<ClusterTopicTrendChartProps> = ({
   showPosts,
   showViews,
   isDark,
+  selectedBucketTimestamp,
+  canJumpOnClick = true,
+  onSelectBucket,
   labels,
 }) => {
   const tickColor = isDark ? '#9ca3af' : '#6b7280';
   const gridColor = isDark ? '#374151' : '#e5e7eb';
   const postsColor = isDark ? '#2dd4bf' : '#0d9488';
+  const activeBarColor = isDark ? '#5eead4' : '#0f766e';
   const viewsColor = isDark ? '#fbbf24' : '#d97706';
+
+  const lastClickRef = useRef<{ at: number; bucketTs: number }>({ at: 0, bucketTs: -1 });
+
+  const emitBucketSelection = (point?: ClusterTopicTrendPoint) => {
+    if (!point || !onSelectBucket || point.posts <= 0) return;
+    const now = Date.now();
+    if (
+      lastClickRef.current.bucketTs === point.timestamp &&
+      now - lastClickRef.current.at < 120
+    ) {
+      return;
+    }
+    lastClickRef.current = { at: now, bucketTs: point.timestamp };
+    onSelectBucket(point);
+  };
+
+  const handleChartClick = (state: any) => {
+    if (!state) return;
+    const rawIdx = state.activeTooltipIndex;
+    const idx = typeof rawIdx === 'number' ? rawIdx : Number(rawIdx);
+    if (Number.isInteger(idx) && idx >= 0 && idx < dataPoints.length) {
+      emitBucketSelection(dataPoints[idx]);
+      return;
+    }
+    const payloadPoint = state?.activePayload?.[0]?.payload as ClusterTopicTrendPoint | undefined;
+    if (payloadPoint) {
+      emitBucketSelection(payloadPoint);
+    }
+  };
 
   const xAxisInterval = useMemo(() => {
     const len = dataPoints.length;
@@ -162,6 +216,8 @@ export const ClusterTopicTrendChart: React.FC<ClusterTopicTrendChartProps> = ({
         <ComposedChart
           data={dataPoints}
           margin={{ top: 10, right: 10, left: -8, bottom: 0 }}
+          onClick={handleChartClick}
+          style={{ cursor: onSelectBucket ? 'pointer' : 'default' }}
         >
           <defs>
             <linearGradient id="clusterPostsAreaGrad" x1="0" y1="0" x2="0" y2="1">
@@ -233,6 +289,7 @@ export const ClusterTopicTrendChart: React.FC<ClusterTopicTrendChartProps> = ({
               <ClusterTrendTooltip
                 isDark={isDark}
                 displayMode={displayMode}
+                canJumpOnClick={canJumpOnClick}
                 labels={labels}
               />
             }
@@ -250,14 +307,32 @@ export const ClusterTopicTrendChart: React.FC<ClusterTopicTrendChartProps> = ({
               dataKey={postsDataKey}
               name={labels?.posts || 'Posts'}
               fill={postsColor}
-              fillOpacity={isDark ? 0.62 : 0.55}
               stroke={postsColor}
               strokeWidth={1}
               radius={[4, 4, 0, 0]}
               maxBarSize={26}
               isAnimationActive={true}
               animationDuration={450}
-            />
+              onClick={(barData: any) => {
+                const pt = (barData?.payload ?? barData) as ClusterTopicTrendPoint | undefined;
+                emitBucketSelection(pt);
+              }}
+            >
+              {dataPoints.map((entry) => {
+                const isSelected =
+                  selectedBucketTimestamp != null && entry.timestamp === selectedBucketTimestamp;
+                return (
+                  <Cell
+                    key={`bar-${entry.timestamp}`}
+                    cursor={entry.posts > 0 && onSelectBucket ? 'pointer' : 'default'}
+                    fill={isSelected ? activeBarColor : postsColor}
+                    fillOpacity={isSelected ? 0.96 : isDark ? 0.62 : 0.55}
+                    stroke={isSelected ? activeBarColor : postsColor}
+                    strokeWidth={isSelected ? 2 : 1}
+                  />
+                );
+              })}
+            </Bar>
           )}
 
           {displayMode === 'interval' && showViews && (

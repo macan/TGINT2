@@ -22,6 +22,8 @@ import {
   Clock,
   Filter,
   ArrowRight,
+  ArrowDown,
+  ArrowUp,
   ImageIcon,
   Video,
   Globe,
@@ -80,6 +82,8 @@ import {
   saveSpamSensitivity
 } from "../../utils/hotsSpamFilter";
 import { getAllCachedPostsIndexedDB } from "../../utils/indexedDbPosts";
+import { extractPostTrendTimestamp } from "../../utils/postTrendData";
+import type { ClusterTopicTrendPoint } from "../../utils/clusterTopicTrendData";
 import PostItemView from "./PostItemView.vue";
 import VirtualPostList from "./VirtualPostList.vue";
 import ChannelViewCard from "./ChannelViewCard.vue";
@@ -304,6 +308,180 @@ const selectedSentimentFilter = ref<"" | TopicSentimentLabel>("");
 const postSortOrder = ref<"views" | "score" | "date">("views");
 const inspectedTopic = ref<HotTopicCluster | null>(null);
 const inspectedPost = ref<HotPostItem | null>(null);
+const topicPostsSortOrder = ref<"views" | "desc" | "asc">("desc");
+const selectedTrendBucket = ref<{
+  timestamp: number;
+  endTimestamp: number;
+  label: string;
+  postKeys: Set<string>;
+} | null>(null);
+const trendJumpNotice = ref<{ point: ClusterTopicTrendPoint } | null>(null);
+let trendJumpNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+const topicVirtualListRef = ref<InstanceType<typeof VirtualPostList> | null>(null);
+const nonVirtualTopicPostRefs = new Map<string, HTMLElement>();
+
+function getTopicPostStableKey(post: HotPostItem): string {
+  if (post?.key != null && String(post.key).trim() !== "") return String(post.key);
+  if (post?.channelId != null && post?.id != null) {
+    return `${String(post.channelId)}:${String(post.id)}`;
+  }
+  return String(post?.id ?? "");
+}
+
+function setNonVirtualTopicPostRef(el: unknown, key: string) {
+  if (el instanceof HTMLElement) {
+    nonVirtualTopicPostRefs.set(key, el);
+  } else {
+    nonVirtualTopicPostRefs.delete(key);
+  }
+}
+
+const sortedInspectedTopicPosts = computed<HotPostItem[]>(() => {
+  const posts = inspectedTopic.value?.posts || [];
+  if (posts.length <= 1) return posts;
+  if (topicPostsSortOrder.value === "views") {
+    return [...posts].sort((a, b) => {
+      const viewsDiff = (b.views || 0) - (a.views || 0);
+      if (viewsDiff !== 0) return viewsDiff;
+      return extractPostTrendTimestamp(b) - extractPostTrendTimestamp(a);
+    });
+  }
+  const dir = topicPostsSortOrder.value === "asc" ? 1 : -1;
+  return [...posts].sort((a, b) => {
+    const tsA = extractPostTrendTimestamp(a);
+    const tsB = extractPostTrendTimestamp(b);
+    if (tsA !== tsB) return (tsA - tsB) * dir;
+    return (b.views || 0) - (a.views || 0);
+  });
+});
+
+function scrollToTopicPostIndex(targetIndex: number) {
+  const posts = sortedInspectedTopicPosts.value;
+  if (targetIndex < 0 || targetIndex >= posts.length) return;
+
+  if (posts.length > 5) {
+    nextTick(() => {
+      topicVirtualListRef.value?.scrollToIndex(targetIndex, "smooth");
+    });
+    return;
+  }
+
+  const targetKey = getTopicPostStableKey(posts[targetIndex]);
+  nextTick(() => {
+    const container = drillDownScrollRef.value;
+    const el = nonVirtualTopicPostRefs.get(targetKey);
+    if (container && el) {
+      const delta = el.getBoundingClientRect().top - container.getBoundingClientRect().top - 16;
+      container.scrollTo({
+        top: Math.max(0, container.scrollTop + delta),
+        behavior: "smooth"
+      });
+    } else if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  });
+}
+
+function dismissTrendJumpNotice() {
+  if (trendJumpNoticeTimer) {
+    clearTimeout(trendJumpNoticeTimer);
+    trendJumpNoticeTimer = null;
+  }
+  trendJumpNotice.value = null;
+}
+
+function setTopicPostsSortOrder(order: "views" | "desc" | "asc") {
+  topicPostsSortOrder.value = order;
+  dismissTrendJumpNotice();
+  if (order === "views") {
+    selectedTrendBucket.value = null;
+  }
+}
+
+function switchToTimeSortAndJump() {
+  const pendingPoint = trendJumpNotice.value?.point || null;
+  setTopicPostsSortOrder("desc");
+  if (pendingPoint) {
+    nextTick(() => {
+      handleClusterTrendBarClick(pendingPoint);
+    });
+  }
+}
+
+function handleClusterTrendBarClick(point: ClusterTopicTrendPoint) {
+  if (!point || point.posts <= 0) return;
+
+  if (topicPostsSortOrder.value === "views") {
+    selectedTrendBucket.value = null;
+    if (trendJumpNoticeTimer) {
+      clearTimeout(trendJumpNoticeTimer);
+      trendJumpNoticeTimer = null;
+    }
+    trendJumpNotice.value = { point };
+    trendJumpNoticeTimer = setTimeout(() => {
+      trendJumpNotice.value = null;
+      trendJumpNoticeTimer = null;
+    }, 6500);
+    return;
+  }
+
+  dismissTrendJumpNotice();
+  const posts = sortedInspectedTopicPosts.value;
+  if (posts.length === 0) return;
+
+  const keySet = new Set<string>(point.postKeys || []);
+  let targetIdx = posts.findIndex((p) => keySet.has(getTopicPostStableKey(p)));
+
+  // Fallback by timestamp range if keySet did not directly match
+  if (targetIdx < 0) {
+    targetIdx = posts.findIndex((p) => {
+      const ts = extractPostTrendTimestamp(p);
+      return ts >= point.timestamp && ts < point.endTimestamp;
+    });
+    if (targetIdx >= 0) {
+      for (const p of posts) {
+        const ts = extractPostTrendTimestamp(p);
+        if (ts >= point.timestamp && ts < point.endTimestamp) {
+          keySet.add(getTopicPostStableKey(p));
+        }
+      }
+    }
+  }
+
+  if (targetIdx < 0) return;
+
+  selectedTrendBucket.value = {
+    timestamp: point.timestamp,
+    endTimestamp: point.endTimestamp,
+    label: point.fullDateLabel || point.timeLabel,
+    postKeys: keySet
+  };
+
+  scrollToTopicPostIndex(targetIdx);
+}
+
+function jumpToSelectedTrendBucket() {
+  if (!selectedTrendBucket.value || topicPostsSortOrder.value === "views") return;
+  const keySet = selectedTrendBucket.value.postKeys;
+  const idx = sortedInspectedTopicPosts.value.findIndex((p) =>
+    keySet.has(getTopicPostStableKey(p))
+  );
+  if (idx >= 0) {
+    scrollToTopicPostIndex(idx);
+  }
+}
+
+function clearSelectedTrendBucket() {
+  selectedTrendBucket.value = null;
+}
+
+watch(
+  () => inspectedTopic.value?.id,
+  () => {
+    selectedTrendBucket.value = null;
+    dismissTrendJumpNotice();
+  }
+);
 
 // Incremental computing debounce & pending state
 let debounceTimer: any = null;
@@ -835,6 +1013,9 @@ function openDrillDown(tab: "topics" | "posts" | "channels") {
 
 function selectInspectedTopic(topic: HotTopicCluster) {
   inspectedTopic.value = topic;
+  selectedTrendBucket.value = null;
+  dismissTrendJumpNotice();
+  nonVirtualTopicPostRefs.clear();
   nextTick(() => {
     if (drillDownScrollRef.value) {
       drillDownScrollRef.value.scrollTop = 0;
@@ -1339,6 +1520,7 @@ onUnmounted(() => {
   clearPendingRecalculation();
   cleanupTopicTranslateObserver();
   dismissDayRolloverNotice();
+  dismissTrendJumpNotice();
   if (midnightTimer) {
     clearTimeout(midnightTimer);
     midnightTimer = null;
@@ -2283,17 +2465,140 @@ onUnmounted(() => {
                   :topic="inspectedTopic"
                   :date-range="effectiveChartDateRange"
                   :is-dark="isDark"
+                  :selected-bucket-timestamp="topicPostsSortOrder !== 'views' ? (selectedTrendBucket?.timestamp ?? null) : null"
+                  :can-jump-on-click="topicPostsSortOrder !== 'views'"
+                  @select-bucket="handleClusterTrendBarClick"
                 />
+              </div>
+
+              <!-- Notice when user clicks a chart bar while sorted by Views DESC -->
+              <div
+                v-if="trendJumpNotice"
+                class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl bg-amber-50/95 dark:bg-amber-950/50 border border-amber-200/90 dark:border-amber-800/70 text-xs text-amber-900 dark:text-amber-100"
+                role="status"
+              >
+                <div class="flex items-center gap-2 min-w-0">
+                  <AlertCircle class="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                  <span class="font-medium leading-snug">
+                    {{
+                      t('listen.hots.clusterTrendJumpRequiresTimeSort') ||
+                      'Chart jump is only available when sorted by time. Switch sort mode to Newest or Oldest.'
+                    }}
+                  </span>
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0 ml-auto">
+                  <button
+                    type="button"
+                    @click="switchToTimeSortAndJump"
+                    class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Clock class="h-3 w-3 shrink-0" />
+                    <span>{{ t('listen.hots.clusterTrendSwitchToTimeSort') || 'Switch to Newest' }}</span>
+                  </button>
+                  <button
+                    type="button"
+                    @click="dismissTrendJumpNotice"
+                    class="p-1 rounded-lg hover:bg-amber-200/60 dark:hover:bg-amber-800/60 text-amber-700 dark:text-amber-300 transition-colors cursor-pointer"
+                    aria-label="Dismiss notice"
+                  >
+                    <X class="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              <!-- Cluster Posts Sort & Timeline Jump Bar -->
+              <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-1">
+                <div class="flex items-center gap-2 flex-wrap min-w-0">
+                  <span class="text-xs font-bold text-gray-700 dark:text-gray-300 font-mono tabular-nums">
+                    {{ sortedInspectedTopicPosts.length }}
+                    {{ sortedInspectedTopicPosts.length === 1 ? 'post' : 'posts' }}
+                  </span>
+
+                  <div
+                    v-if="selectedTrendBucket && topicPostsSortOrder !== 'views'"
+                    class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-teal-50 dark:bg-teal-950/60 border border-teal-200/80 dark:border-teal-800/70 text-[11px] font-semibold text-teal-800 dark:text-teal-200"
+                  >
+                    <button
+                      type="button"
+                      @click="jumpToSelectedTrendBucket"
+                      class="inline-flex items-center gap-1.5 cursor-pointer hover:underline"
+                      :title="t('listen.hots.clusterTrendClickToJump') || 'Jump to matching posts'"
+                    >
+                      <Clock class="h-3 w-3 text-teal-600 dark:text-teal-400 shrink-0" />
+                      <span class="font-mono tabular-nums">{{ selectedTrendBucket.label }}</span>
+                      <span class="text-teal-600/90 dark:text-teal-300/90 font-mono tabular-nums">
+                        ({{ selectedTrendBucket.postKeys.size }})
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      @click="clearSelectedTrendBucket"
+                      class="ml-0.5 p-0.5 rounded-md hover:bg-teal-200/60 dark:hover:bg-teal-800/60 text-teal-600 dark:text-teal-300 transition-colors cursor-pointer"
+                      :title="t('listen.hots.topicClearSlotHighlight') || 'Clear time slot highlight'"
+                    >
+                      <X class="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
+
+                <!-- Views DESC / Datetime DESC / Datetime ASC Segmented Toggle -->
+                <div
+                  class="flex items-center gap-0.5 bg-gray-100/90 dark:bg-gray-900/70 p-0.5 rounded-xl border border-gray-200/70 dark:border-gray-700/70 text-[11px] self-start sm:self-auto shrink-0 flex-wrap"
+                  role="group"
+                  aria-label="Sort topic posts"
+                >
+                  <button
+                    type="button"
+                    @click="setTopicPostsSortOrder('views')"
+                    class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-semibold cursor-pointer transition-colors whitespace-nowrap"
+                    :class="[
+                      topicPostsSortOrder === 'views'
+                        ? 'bg-white dark:bg-gray-800 text-amber-700 dark:text-amber-300 shadow-2xs'
+                        : 'text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white'
+                    ]"
+                  >
+                    <Eye class="h-3 w-3 shrink-0" />
+                    <span>{{ t('listen.hots.topicSortViews') || 'Most Viewed' }}</span>
+                  </button>
+                  <button
+                    type="button"
+                    @click="setTopicPostsSortOrder('desc')"
+                    class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-semibold cursor-pointer transition-colors whitespace-nowrap"
+                    :class="[
+                      topicPostsSortOrder === 'desc'
+                        ? 'bg-white dark:bg-gray-800 text-teal-700 dark:text-teal-300 shadow-2xs'
+                        : 'text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white'
+                    ]"
+                  >
+                    <ArrowDown class="h-3 w-3 shrink-0" />
+                    <span>{{ t('listen.hots.topicSortNewest') || 'Newest First' }}</span>
+                  </button>
+                  <button
+                    type="button"
+                    @click="setTopicPostsSortOrder('asc')"
+                    class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-semibold cursor-pointer transition-colors whitespace-nowrap"
+                    :class="[
+                      topicPostsSortOrder === 'asc'
+                        ? 'bg-white dark:bg-gray-800 text-teal-700 dark:text-teal-300 shadow-2xs'
+                        : 'text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white'
+                    ]"
+                  >
+                    <ArrowUp class="h-3 w-3 shrink-0" />
+                    <span>{{ t('listen.hots.topicSortOldest') || 'Oldest First' }}</span>
+                  </button>
+                </div>
               </div>
 
               <!-- Cluster Member Posts (Uses Virtualized List for performance) -->
               <div>
                 <VirtualPostList
-                  v-if="inspectedTopic.posts.length > 5"
+                  v-if="sortedInspectedTopicPosts.length > 5"
+                  ref="topicVirtualListRef"
                   :key="inspectedTopic.id"
-                  :posts="inspectedTopic.posts"
+                  :posts="sortedInspectedTopicPosts"
                   :is-dark="isDark"
                   :scroll-container="drillDownScrollRef"
+                  :highlighted-post-keys="selectedTrendBucket?.postKeys || null"
                   @open-lightbox="url => emit('open-lightbox', url)"
                   @add-to-workspace="p => emit('add-to-workspace', p)"
                   @share-post="p => emit('share-post', p)"
@@ -2301,18 +2606,28 @@ onUnmounted(() => {
                   @click-post="p => inspectPost(p)"
                 />
                 <div v-else class="space-y-4">
-                  <PostItemView
-                    v-for="post in inspectedTopic.posts"
+                  <div
+                    v-for="post in sortedInspectedTopicPosts"
                     :key="post.key || post.id"
-                    :post="post"
-                    :compact="false"
-                    :is-dark="isDark"
-                    @open-lightbox="url => emit('open-lightbox', url)"
-                    @add-to-workspace="p => emit('add-to-workspace', p)"
-                    @share-post="p => emit('share-post', p)"
-                    @jump-to-channel="(u, k) => handleChannelClick(u || post.channelUsername || post.channelId || post.channelName)"
-                    @click-post="p => inspectPost(p)"
-                  />
+                    :ref="(el) => setNonVirtualTopicPostRef(el, getTopicPostStableKey(post))"
+                    class="rounded-2xl transition-all duration-300"
+                    :class="
+                      selectedTrendBucket?.postKeys.has(getTopicPostStableKey(post))
+                        ? 'ring-2 ring-teal-500/80 dark:ring-teal-400/80 shadow-md shadow-teal-500/15'
+                        : ''
+                    "
+                  >
+                    <PostItemView
+                      :post="post"
+                      :compact="false"
+                      :is-dark="isDark"
+                      @open-lightbox="url => emit('open-lightbox', url)"
+                      @add-to-workspace="p => emit('add-to-workspace', p)"
+                      @share-post="p => emit('share-post', p)"
+                      @jump-to-channel="(u, k) => handleChannelClick(u || post.channelUsername || post.channelId || post.channelName)"
+                      @click-post="p => inspectPost(p)"
+                    />
+                  </div>
                 </div>
               </div>
             </div>
