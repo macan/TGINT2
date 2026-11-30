@@ -42,7 +42,8 @@ import {
   Frown,
   ShieldCheck,
   ShieldAlert,
-  ShieldOff
+  ShieldOff,
+  Bell
 } from "lucide-vue-next";
 import {
   HotsDateRange,
@@ -91,6 +92,7 @@ import PostVolumeTrendCard from "./PostVolumeTrendCard.vue";
 import ClusterActivityHeatmapCard from "./ClusterActivityHeatmapCard.vue";
 import ClusterTopicTrendCard from "./ClusterTopicTrendCard.vue";
 import HotsSpamFilterModal from "./HotsSpamFilterModal.vue";
+import { useTrendingAlerts } from "../../composables/useTrendingAlerts";
 
 export interface ListenDbSyncPayload {
   timestamp: number;
@@ -106,6 +108,7 @@ const props = defineProps<{
   lastDbSyncEvent?: ListenDbSyncPayload;
   listenItems?: any[];
   channelMetadataCache?: Record<string, any>;
+  inspectClusterRequest?: { clusterId?: string; title?: string; nonce: number } | null;
 }>();
 
 const emit = defineEmits<{
@@ -114,9 +117,16 @@ const emit = defineEmits<{
   (e: "add-to-workspace", post: any): void;
   (e: "share-post", post: any): void;
   (e: "open-lightbox", url: string): void;
+  (e: "inspect-cluster-miss", request: { clusterId?: string; title?: string; nonce: number }): void;
 }>();
 
 const { t } = useI18n();
+const {
+  unreadCount: trendingUnreadCount,
+  enabledRulesCount: trendingRulesCount,
+  openDrawer: openTrendingDrawer,
+  evaluateFromHotsClusters,
+} = useTrendingAlerts();
 
 // ---------------------------------------------------------------------------
 // State
@@ -609,6 +619,9 @@ async function runAnalysis(force: boolean = false, allowModelDownload: boolean =
 
   if (cached && !force) {
     analysisResult.value = cached;
+    if (cached.hotTopics?.length) {
+      evaluateFromHotsClusters(cached.hotTopics, cached.dateRange);
+    }
   } else if (existingMatchesMode) {
     // Keep existing results for the same mode & date window on screen while refreshing progressively
   } else if (existingIsSameWindow && analysisResult.value) {
@@ -808,6 +821,9 @@ async function runAnalysis(force: boolean = false, allowModelDownload: boolean =
 
     analysisResult.value = res;
     syncInspectedTopic(res.hotTopics);
+    if (res.hotTopics?.length) {
+      evaluateFromHotsClusters(res.hotTopics, res.dateRange);
+    }
 
     if (res.clusterModeUsed === "neural") {
       refreshNeuralCacheStatus();
@@ -1030,6 +1046,41 @@ function inspectTopic(topic: HotTopicCluster) {
   selectInspectedTopic(topic);
   openDrillDown("topics");
 }
+
+let lastHandledInspectClusterNonce = 0;
+
+function tryHandleInspectClusterRequest() {
+  const req = props.inspectClusterRequest;
+  if (!req || req.nonce === lastHandledInspectClusterNonce) return;
+  if (!analysisResult.value || isTopicsComputing.value) return;
+
+  const topics = analysisResult.value.hotTopics || [];
+  const normReqTitle = (req.title || "").trim().toLowerCase();
+  const matched =
+    (req.clusterId ? topics.find((tp) => tp.id === req.clusterId) : undefined) ||
+    (normReqTitle
+      ? topics.find(
+          (tp) =>
+            (tp.title || "").trim().toLowerCase() === normReqTitle ||
+            (tp.titleZh || "").trim().toLowerCase() === normReqTitle
+        )
+      : undefined);
+
+  lastHandledInspectClusterNonce = req.nonce;
+  if (matched) {
+    inspectTopic(matched);
+  } else {
+    emit("inspect-cluster-miss", req);
+  }
+}
+
+watch(
+  [() => props.inspectClusterRequest?.nonce, () => analysisResult.value, () => isTopicsComputing.value],
+  () => {
+    tryHandleInspectClusterRequest();
+  },
+  { immediate: true }
+);
 
 function inspectPost(post: HotPostItem) {
   inspectedPost.value = post;
@@ -1399,6 +1450,9 @@ onMounted(() => {
       );
   if (cached) {
     analysisResult.value = cached;
+    if (cached.hotTopics?.length) {
+      evaluateFromHotsClusters(cached.hotTopics, cached.dateRange);
+    }
   }
 
   const shouldForceInitial = initialDateRolloverReset;
@@ -1754,6 +1808,37 @@ onUnmounted(() => {
             class="px-1.5 py-0.25 rounded-md text-[10px] font-mono font-bold tabular-nums bg-rose-50 dark:bg-rose-950/70 text-rose-600 dark:text-rose-300 border border-rose-200/70 dark:border-rose-800/60"
           >
             {{ formatNumber(analysisResult?.spamPostsCount || 0) }}
+          </span>
+        </button>
+
+        <!-- Trending Spike Alerts Shortcut -->
+        <button
+          type="button"
+          @click="openTrendingDrawer('alerts')"
+          class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl text-xs font-bold bg-white hover:bg-gray-50 dark:bg-gray-800 dark:hover:bg-gray-700/70 text-gray-700 dark:text-gray-200 border border-gray-200/80 dark:border-gray-700/80 transition-all cursor-pointer select-none shadow-2xs whitespace-nowrap shrink-0"
+          :class="
+            trendingUnreadCount > 0
+              ? 'border-amber-300/90 dark:border-amber-700/80 bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200'
+              : ''
+          "
+          :title="t('trendingAlerts.drawerTitle') || 'Trending Alerts'"
+        >
+          <Bell
+            class="h-3.5 w-3.5 shrink-0"
+            :class="trendingUnreadCount > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-gray-500 dark:text-gray-400'"
+          />
+          <span class="hidden xl:inline">{{ t('trendingAlerts.hotsShortcut') || 'Alerts' }}</span>
+          <span
+            v-if="trendingUnreadCount > 0"
+            class="px-1.5 py-0.25 rounded-md text-[10px] font-mono font-bold tabular-nums bg-amber-600 text-white"
+          >
+            {{ trendingUnreadCount > 99 ? '99+' : trendingUnreadCount }}
+          </span>
+          <span
+            v-else-if="trendingRulesCount > 0"
+            class="text-[10px] font-mono font-semibold tabular-nums text-gray-400 dark:text-gray-500"
+          >
+            {{ trendingRulesCount }}
           </span>
         </button>
 

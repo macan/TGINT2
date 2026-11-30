@@ -115,6 +115,7 @@ import {
   Flame,
   TrendingUp,
   ScanSearch,
+  Bell,
 } from "lucide-vue-next";
 
 import MarkdownIt from "markdown-it";
@@ -170,6 +171,11 @@ const ExplorerNerModal = defineAsyncComponent(() => import("./components/explore
 import MemoryQuickToggle from "./components/memory/MemoryQuickToggle.vue";
 import MemoryToast from "./components/memory/MemoryToast.vue";
 const MemoryMonitorWidget = defineAsyncComponent(() => import("./components/memory/MemoryMonitorWidget.vue"));
+import TrendingAlertDrawer from "./components/alerts/TrendingAlertDrawer.vue";
+import TrendingSpikeToastStack from "./components/alerts/TrendingSpikeToastStack.vue";
+import KeywordSpikeInspectModal from "./components/alerts/KeywordSpikeInspectModal.vue";
+import { useTrendingAlerts } from "./composables/useTrendingAlerts";
+import type { TrendingSpikeAlert } from "./utils/trendingSpikeEngine";
 import VisualSimilaritySearchWidget from "./components/channels/VisualSimilaritySearchWidget.vue";
 import { useVisualProfileSearch } from "./composables/useVisualProfileSearch";
 import {
@@ -2913,6 +2919,64 @@ export interface ListenDbSyncPayload {
 
 const lastListenPostsDbSyncTime = ref(Date.now());
 const lastListenPostsDbSyncEvent = ref<ListenDbSyncPayload | null>(null);
+
+// Trending Topic Spike Notification System
+const {
+  unreadCount: trendingUnreadCount,
+  isDrawerOpen: isTrendingDrawerOpen,
+  toggleDrawer: toggleTrendingDrawer,
+  seedInitialBaseline: seedTrendingAlertBaseline,
+  schedulePostSyncEvaluation: scheduleTrendingPostSyncEval,
+  pendingInspectRequest: pendingTrendingInspectRequest,
+  clearPendingInspectRequest: clearPendingTrendingInspectRequest,
+} = useTrendingAlerts();
+
+const inspectedSpikeAlert = ref<TrendingSpikeAlert | null>(null);
+const pendingHotsInspectCluster = ref<{ clusterId?: string; title?: string; nonce: number } | null>(null);
+let lastInspectedClusterAlert: TrendingSpikeAlert | null = null;
+
+onMounted(() => {
+  void seedTrendingAlertBaseline();
+});
+
+watch(lastListenPostsDbSyncTime, () => {
+  scheduleTrendingPostSyncEval();
+});
+
+watch(pendingTrendingInspectRequest, (req) => {
+  if (!req) return;
+  const alert = req.alert;
+  clearPendingTrendingInspectRequest();
+  if (alert.kind === "cluster" && alert.clusterId) {
+    lastInspectedClusterAlert = alert;
+    activeTab.value = "listen";
+    setListenLayoutMode("hots");
+    pendingHotsInspectCluster.value = {
+      clusterId: alert.clusterId,
+      title: alert.title,
+      nonce: req.nonce,
+    };
+  } else {
+    inspectedSpikeAlert.value = alert;
+  }
+});
+
+const handleHotsInspectClusterMiss = (req: { clusterId?: string; title?: string; nonce: number }) => {
+  if (lastInspectedClusterAlert && req.nonce === pendingHotsInspectCluster.value?.nonce) {
+    inspectedSpikeAlert.value = lastInspectedClusterAlert;
+  }
+};
+
+const openHotsFromSpikeModal = () => {
+  inspectedSpikeAlert.value = null;
+  activeTab.value = "listen";
+  setListenLayoutMode("hots");
+};
+
+const handleSpikeModalSelectChannel = (channel: string) => {
+  inspectedSpikeAlert.value = null;
+  handleHotsSelectChannel(channel);
+};
 
 // Directory Display Sorting (Without modifying low-level JSON data order)
 export type ListenSortOrder = 'original' | 'freshness-desc' | 'freshness-asc' | 'name-asc' | 'name-desc';
@@ -20170,6 +20234,26 @@ onUnmounted(() => {
       >
         <div class="absolute right-4 z-50 flex items-center space-x-2">
           <button
+            type="button"
+            @click="toggleTrendingDrawer('alerts')"
+            :class="[
+              'h-10 w-10 rounded-full flex items-center justify-center transition shadow-sm border relative cursor-pointer focus:outline-none focus:ring-2 focus:ring-amber-500/60',
+              isTrendingDrawerOpen || trendingUnreadCount > 0
+                ? 'bg-amber-50 hover:bg-amber-100 text-amber-700 border-amber-300 dark:bg-amber-950/60 dark:hover:bg-amber-900/60 dark:text-amber-300 dark:border-amber-700/80'
+                : 'bg-white/60 dark:bg-gray-800/60 backdrop-blur-md border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 hover:bg-white dark:hover:bg-gray-800'
+            ]"
+            :aria-label="t('trendingAlerts.drawerTitle') || 'Trending Alerts'"
+            :title="t('trendingAlerts.bellTooltip') || 'Trending Topic Alerts'"
+          >
+            <Bell class="h-4 w-4" />
+            <span
+              v-if="trendingUnreadCount > 0"
+              class="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-mono font-bold tabular-nums bg-amber-600 text-white border-2 border-white dark:border-gray-900 flex items-center justify-center leading-none"
+            >
+              {{ trendingUnreadCount > 99 ? '99+' : trendingUnreadCount }}
+            </span>
+          </button>
+          <button
             @click="openLoginModal()"
             :class="[
               'h-10 w-10 rounded-full flex items-center justify-center transition shadow-sm border relative cursor-pointer',
@@ -20840,7 +20924,13 @@ onUnmounted(() => {
                 activeTab === 'listen' ? 'scale-110' : '',
               ]"
             />
-            {{ t('nav.listen') }}
+            <span>{{ t('nav.listen') }}</span>
+            <span
+              v-if="trendingUnreadCount > 0"
+              class="ml-1.5 px-1.5 py-0.25 rounded-md text-[10px] font-mono font-bold tabular-nums bg-amber-600 text-white leading-tight"
+            >
+              {{ trendingUnreadCount > 99 ? '99+' : trendingUnreadCount }}
+            </span>
           </button>
           <button
             @click="activeTab = 'types'"
@@ -27444,6 +27534,12 @@ onUnmounted(() => {
               >
                 <Flame class="h-3.5 w-3.5" :class="listenLayoutMode === 'hots' ? 'text-amber-500' : ''" />
                 <span>{{ t('listen.modeHots') || 'Hots' }}</span>
+                <span
+                  v-if="trendingUnreadCount > 0"
+                  class="px-1.5 py-0.25 rounded-md text-[10px] font-mono font-bold tabular-nums bg-amber-600 text-white leading-tight"
+                >
+                  {{ trendingUnreadCount > 99 ? '99+' : trendingUnreadCount }}
+                </span>
               </button>
             </div>
           </div>
@@ -27665,11 +27761,13 @@ onUnmounted(() => {
             :last-db-sync-event="lastListenPostsDbSyncEvent || undefined"
             :listen-items="allListenLeafItems"
             :channel-metadata-cache="listenChannelMetadataCache"
+            :inspect-cluster-request="pendingHotsInspectCluster"
             @select-channel="handleHotsSelectChannel"
             @open-post="handleHotsOpenPost"
             @add-to-workspace="addToWorkspaceFromPost"
             @share-post="sharePost"
             @open-lightbox="openLightbox"
+            @inspect-cluster-miss="handleHotsInspectClusterMiss"
           />
         </template>
 
@@ -35224,6 +35322,16 @@ onUnmounted(() => {
 
     <!-- Global Memory (记忆) Toast Notification with Undo -->
     <MemoryToast />
+
+    <!-- Global Trending Topic Spike Alert Center, Floating Toasts & Inspect Modal -->
+    <TrendingAlertDrawer />
+    <TrendingSpikeToastStack />
+    <KeywordSpikeInspectModal
+      :alert="inspectedSpikeAlert"
+      @close="inspectedSpikeAlert = null"
+      @open-hots="openHotsFromSpikeModal"
+      @select-channel="handleSpikeModalSelectChannel"
+    />
   </div>
 </template>
 
