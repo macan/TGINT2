@@ -3131,6 +3131,9 @@ try {
 }
 
 const isListenModalOpen = ref(false);
+const listenModalCallerTab = ref<string>('listen');
+const listenModalSavedScrollY = ref<number>(0);
+const listenModalTriggerElement = ref<HTMLElement | null>(null);
 const isImportModalOpen = ref(false);
 const importJsonInput = ref("");
 const importErrorMessage = ref("");
@@ -3777,7 +3780,11 @@ const saveListenDirectory = (customTimestamp: number | null = null) => {
     tree: normalizedTree,
     timestamp: listenDirectoryTimestamp.value
   };
-  localStorage.setItem("listen_directory_tree", JSON.stringify(data));
+  try {
+    localStorage.setItem("listen_directory_tree", JSON.stringify(data));
+  } catch (err) {
+    console.warn("Failed to persist listen_directory_tree to localStorage:", err);
+  }
 };
 
 const copyListenDirectoryToClipboard = async () => {
@@ -4327,6 +4334,9 @@ const addChannelToListenDirectory = (name: string, username: string) => {
 };
 
 const openAddModal = (parentId: string = "", isFolder: boolean = false) => {
+  listenModalCallerTab.value = activeTab.value;
+  listenModalSavedScrollY.value = window.scrollY || document.documentElement.scrollTop || 0;
+  listenModalTriggerElement.value = (document.activeElement as HTMLElement) || null;
   isEditingListenItem.value = false;
   newTagInput.value = "";
   editingTagIndex.value = null;
@@ -4347,13 +4357,18 @@ const openAddModal = (parentId: string = "", isFolder: boolean = false) => {
 };
 
 const openEditModal = (item: ListenItem) => {
+  if (!item) return;
+  listenModalCallerTab.value = activeTab.value;
+  listenModalSavedScrollY.value = window.scrollY || document.documentElement.scrollTop || 0;
+  listenModalTriggerElement.value =
+    (document.activeElement as HTMLElement) || document.getElementById('explorer-listen-status-panel');
   isEditingListenItem.value = true;
   newTagInput.value = "";
   editingTagIndex.value = null;
   editingTagValue.value = "";
   listenItemForm.value = {
     id: item.id,
-    name: item.name,
+    name: item.name || "",
     isFolder: item.isFolder,
     type: item.type || "channel",
     argument: item.argument || "",
@@ -4366,64 +4381,109 @@ const openEditModal = (item: ListenItem) => {
   isListenModalOpen.value = true;
 };
 
-const saveListenItemForm = () => {
-  if (!listenItemForm.value.name.trim()) return;
+const closeListenModal = () => {
+  const callerTab = listenModalCallerTab.value || activeTab.value;
+  const savedScroll = listenModalSavedScrollY.value;
+  isListenModalOpen.value = false;
+  newTagInput.value = "";
+  editingTagIndex.value = null;
+  editingTagValue.value = "";
 
-  // Auto-commit any lingering tag in newTagInput
+  if (callerTab === 'explorer' || activeTab.value === 'explorer') {
+    nextTick(() => {
+      window.scrollTo({ top: savedScroll, behavior: 'instant' });
+      requestAnimationFrame(() => {
+        window.scrollTo({ top: savedScroll, behavior: 'instant' });
+      });
+    });
+  }
+};
+
+const saveListenItemForm = () => {
+  const trimmedName = (listenItemForm.value.name || "").trim();
+  if (!trimmedName) return;
+
+  // Auto-commit any active inline tag edit or lingering text in newTagInput
+  if (editingTagIndex.value !== null) {
+    saveEditTag(editingTagIndex.value);
+  }
   if (newTagInput.value.trim()) {
     addTagToForm();
   }
 
-  const itemTags = !listenItemForm.value.isFolder && Array.isArray(listenItemForm.value.tags) && listenItemForm.value.tags.length > 0
-    ? [...listenItemForm.value.tags]
-    : undefined;
+  const formSnapshot = {
+    id: listenItemForm.value.id,
+    name: trimmedName,
+    isFolder: listenItemForm.value.isFolder,
+    type: listenItemForm.value.type,
+    argument: listenItemForm.value.argument,
+    description: listenItemForm.value.description,
+    parentId: listenItemForm.value.parentId,
+    tags: !listenItemForm.value.isFolder && Array.isArray(listenItemForm.value.tags) && listenItemForm.value.tags.length > 0
+      ? [...listenItemForm.value.tags]
+      : undefined,
+    enableHotTopics: listenItemForm.value.isFolder ? undefined : (listenItemForm.value.enableHotTopics !== false),
+    enableScrape: listenItemForm.value.isFolder ? undefined : (listenItemForm.value.enableScrape !== false)
+  };
+  const wasEditing = isEditingListenItem.value;
 
-  const enableHotTopicsValue = listenItemForm.value.isFolder ? undefined : (listenItemForm.value.enableHotTopics !== false);
-  const enableScrapeValue = listenItemForm.value.isFolder ? undefined : (listenItemForm.value.enableScrape !== false);
+  // Always dismiss the modal immediately upon confirming save
+  closeListenModal();
 
-  if (isEditingListenItem.value) {
-    findNodeAndPerform(listenDirectory.value, listenItemForm.value.id, (nodes, idx) => {
+  let shouldRefetchSelectedId: string | null = null;
+
+  if (wasEditing) {
+    findNodeAndPerform(listenDirectory.value, formSnapshot.id, (nodes, idx) => {
       const original = nodes[idx];
+      const streamSourceChanged =
+        original.type !== formSnapshot.type ||
+        (original.argument || "") !== (formSnapshot.argument || "");
       nodes[idx] = {
         ...original,
-        name: listenItemForm.value.name,
-        type: listenItemForm.value.type,
-        argument: listenItemForm.value.argument,
-        description: listenItemForm.value.description,
-        tags: itemTags,
-        enableHotTopics: enableHotTopicsValue,
-        enableScrape: enableScrapeValue
+        name: formSnapshot.name,
+        type: formSnapshot.type,
+        argument: formSnapshot.argument,
+        description: formSnapshot.description,
+        tags: formSnapshot.tags,
+        enableHotTopics: formSnapshot.enableHotTopics,
+        enableScrape: formSnapshot.enableScrape
       };
       if (selectedListenNode.value && selectedListenNode.value.id === original.id) {
         selectedListenNode.value = nodes[idx];
-        fetchListenPosts(nodes[idx]);
+        if (streamSourceChanged) {
+          shouldRefetchSelectedId = original.id;
+        }
       }
     });
   } else {
     const newItem: ListenItem = {
       id: "node-" + Math.random().toString(36).substr(2, 9),
-      name: listenItemForm.value.name,
-      isFolder: listenItemForm.value.isFolder,
+      name: formSnapshot.name,
+      isFolder: formSnapshot.isFolder,
       create_time: new Date().toISOString(),
-      type: listenItemForm.value.isFolder ? undefined : listenItemForm.value.type,
-      argument: listenItemForm.value.isFolder ? undefined : listenItemForm.value.argument,
-      description: listenItemForm.value.description,
-      children: listenItemForm.value.isFolder ? [] : undefined,
-      tags: itemTags,
-      enableHotTopics: enableHotTopicsValue,
-      enableScrape: enableScrapeValue
+      type: formSnapshot.isFolder ? undefined : formSnapshot.type,
+      argument: formSnapshot.isFolder ? undefined : formSnapshot.argument,
+      description: formSnapshot.description,
+      children: formSnapshot.isFolder ? [] : undefined,
+      tags: formSnapshot.tags,
+      enableHotTopics: formSnapshot.enableHotTopics,
+      enableScrape: formSnapshot.enableScrape
     };
 
-    if (listenItemForm.value.parentId) {
-      addChildToFolder(listenDirectory.value, listenItemForm.value.parentId, newItem);
-      expandedFolders.value[listenItemForm.value.parentId] = true;
+    if (formSnapshot.parentId) {
+      addChildToFolder(listenDirectory.value, formSnapshot.parentId, newItem);
+      expandedFolders.value[formSnapshot.parentId] = true;
     } else {
       listenDirectory.value.push(newItem);
     }
   }
 
   saveListenDirectory();
-  isListenModalOpen.value = false;
+  refreshSelectedListenNodeRef();
+
+  if (shouldRefetchSelectedId && selectedListenNode.value && selectedListenNode.value.id === shouldRefetchSelectedId) {
+    fetchListenPosts(selectedListenNode.value);
+  }
 };
 
 const isDeleteConfirmOpen = ref(false);
@@ -5861,6 +5921,11 @@ const jumpToFolderFromBreadcrumb = (folderId: string | null) => {
   }
 };
 
+const findFirstSelectableMoveIndex = (options: Array<{ disabled: boolean }>): number => {
+  const firstEnabled = options.findIndex(opt => !opt.disabled);
+  return firstEnabled !== -1 ? firstEnabled : (options.length > 0 ? 0 : -1);
+};
+
 const openMoveModal = (item: ListenItem) => {
   if (!item) return;
   moveModalCallerTab.value = activeTab.value;
@@ -5868,12 +5933,13 @@ const openMoveModal = (item: ListenItem) => {
   moveModalTriggerElement.value = (document.activeElement as HTMLElement) || document.getElementById('explorer-listen-status-panel');
   itemToMove.value = item;
   moveFolderSearchQuery.value = "";
-  moveModalFocusedIndex.value = 0;
   moveFolderDisplayLimit.value = 60;
   const parentInfo = getParentFolderId(listenDirectory.value, item.id);
   selectedMoveTargetFolderId.value = parentInfo.parentId;
+  moveModalFocusedIndex.value = findFirstSelectableMoveIndex(filteredFolderOptions.value);
   isMoveModalOpen.value = true;
   nextTick(() => {
+    moveModalFocusedIndex.value = findFirstSelectableMoveIndex(filteredFolderOptions.value);
     moveSearchInputRef.value?.focus();
     moveSearchInputRef.value?.select();
   });
@@ -5882,14 +5948,16 @@ const openMoveModal = (item: ListenItem) => {
 const closeMoveModal = () => {
   const callerTab = moveModalCallerTab.value || activeTab.value;
   const savedScroll = moveModalSavedScrollY.value;
-  const triggerEl = moveModalTriggerElement.value;
   isMoveModalOpen.value = false;
   itemToMove.value = null;
+  moveFolderSearchQuery.value = "";
 
   if (callerTab === 'explorer' || activeTab.value === 'explorer') {
     nextTick(() => {
       window.scrollTo({ top: savedScroll, behavior: 'instant' });
-      triggerEl?.focus({ preventScroll: true });
+      requestAnimationFrame(() => {
+        window.scrollTo({ top: savedScroll, behavior: 'instant' });
+      });
     });
   }
 };
@@ -5897,19 +5965,33 @@ const closeMoveModal = () => {
 const executeMoveItem = (targetFolderId: string | null) => {
   const callerTab = moveModalCallerTab.value || activeTab.value;
   const savedScroll = moveModalSavedScrollY.value;
-  const triggerEl = moveModalTriggerElement.value;
+  const movingItem = itemToMove.value;
 
-  if (!itemToMove.value) {
-    closeMoveModal();
+  // Dismiss the modal immediately so clicking or pressing Enter always closes it cleanly
+  isMoveModalOpen.value = false;
+  itemToMove.value = null;
+  moveFolderSearchQuery.value = "";
+
+  if (!movingItem) {
+    if (callerTab === 'explorer' || activeTab.value === 'explorer') {
+      nextTick(() => {
+        window.scrollTo({ top: savedScroll, behavior: 'instant' });
+      });
+    }
     return;
   }
-  const idToMove = itemToMove.value.id;
-  const itemName = itemToMove.value.name;
+
+  const idToMove = movingItem.id;
+  const itemName = movingItem.name;
 
   // Check if moving to current parent
   const parentInfo = getParentFolderId(listenDirectory.value, idToMove);
   if (parentInfo.parentId === targetFolderId) {
-    closeMoveModal();
+    if (callerTab === 'explorer' || activeTab.value === 'explorer') {
+      nextTick(() => {
+        window.scrollTo({ top: savedScroll, behavior: 'instant' });
+      });
+    }
     return;
   }
 
@@ -5920,7 +6002,6 @@ const executeMoveItem = (targetFolderId: string | null) => {
   });
 
   if (!extractedItem) {
-    closeMoveModal();
     return;
   }
 
@@ -5952,6 +6033,7 @@ const executeMoveItem = (targetFolderId: string | null) => {
   }
 
   saveListenDirectory();
+  refreshSelectedListenNodeRef();
 
   // If in Listen tab, highlight and position in view in the directory tree
   if (callerTab === 'listen' && activeTab.value === 'listen') {
@@ -5960,10 +6042,9 @@ const executeMoveItem = (targetFolderId: string | null) => {
       positionListenNodeInView(idToMove);
     });
   } else if (callerTab === 'explorer' || activeTab.value === 'explorer') {
-    // Crucial: preserve view position that was under the pop up modal
+    // Preserve view position that was under the pop up modal
     nextTick(() => {
       window.scrollTo({ top: savedScroll, behavior: 'instant' });
-      triggerEl?.focus({ preventScroll: true });
       requestAnimationFrame(() => {
         window.scrollTo({ top: savedScroll, behavior: 'instant' });
       });
@@ -5975,9 +6056,6 @@ const executeMoveItem = (targetFolderId: string | null) => {
   setTimeout(() => {
     toastMessage.value = "";
   }, 3000);
-
-  isMoveModalOpen.value = false;
-  itemToMove.value = null;
 };
 
 const confirmMoveItem = () => {
@@ -6138,16 +6216,31 @@ const recentFolderOptions = computed(() => {
 });
 
 watch(moveFolderSearchQuery, () => {
-  moveModalFocusedIndex.value = 0;
   moveFolderDisplayLimit.value = 60;
+  if (!isMoveModalOpen.value) return;
+  moveModalFocusedIndex.value = findFirstSelectableMoveIndex(filteredFolderOptions.value);
 });
 
+watch(
+  () => (isMoveModalOpen.value ? filteredFolderOptions.value : null),
+  (options) => {
+    if (!options) return;
+    const current = options[moveModalFocusedIndex.value];
+    if (!current || current.disabled) {
+      moveModalFocusedIndex.value = findFirstSelectableMoveIndex(options);
+    }
+  }
+);
+
 const onMoveModalKeydown = (e: KeyboardEvent) => {
+  if (e.isComposing || e.keyCode === 229) return;
   if (e.key === "Escape") {
     e.preventDefault();
+    e.stopPropagation();
     closeMoveModal();
   } else if (e.key === "ArrowDown") {
     e.preventDefault();
+    e.stopPropagation();
     const len = filteredFolderOptions.value.length;
     if (len > 0) {
       let next = (moveModalFocusedIndex.value + 1) % len;
@@ -6165,6 +6258,7 @@ const onMoveModalKeydown = (e: KeyboardEvent) => {
     }
   } else if (e.key === "ArrowUp") {
     e.preventDefault();
+    e.stopPropagation();
     const len = filteredFolderOptions.value.length;
     if (len > 0) {
       let prev = (moveModalFocusedIndex.value - 1 + len) % len;
@@ -6179,11 +6273,24 @@ const onMoveModalKeydown = (e: KeyboardEvent) => {
     }
   } else if (e.key === "Enter") {
     e.preventDefault();
-    const opt = filteredFolderOptions.value[moveModalFocusedIndex.value];
-    if (opt && !opt.disabled) {
-      executeMoveItem(opt.id);
-    } else if (filteredFolderOptions.value.length === 0 && moveFolderSearchQuery.value.trim()) {
+    e.stopPropagation();
+    const options = filteredFolderOptions.value;
+    const focused = options[moveModalFocusedIndex.value];
+    if (focused && !focused.disabled) {
+      executeMoveItem(focused.id);
+      return;
+    }
+    const firstEnabled = options.find(opt => !opt.disabled);
+    if (firstEnabled) {
+      executeMoveItem(firstEnabled.id);
+      return;
+    }
+    if (options.length === 0 && moveFolderSearchQuery.value.trim()) {
       createFolderAndMove(moveFolderSearchQuery.value.trim());
+      return;
+    }
+    if (focused && focused.isCurrent) {
+      closeMoveModal();
     }
   }
 };
@@ -13889,6 +13996,10 @@ const filterListenByTagFromExplorer = (tag: string) => {
 };
 
 const openAddChannelModalWithDetails = (name: string, username: string, parentId: string = "") => {
+  listenModalCallerTab.value = activeTab.value;
+  listenModalSavedScrollY.value = window.scrollY || document.documentElement.scrollTop || 0;
+  listenModalTriggerElement.value =
+    (document.activeElement as HTMLElement) || document.getElementById('explorer-listen-status-panel');
   isEditingListenItem.value = false;
   newTagInput.value = "";
   editingTagIndex.value = null;
@@ -31961,8 +32072,10 @@ onUnmounted(() => {
       </div>
 
       <!-- Optimized Fast Move Picker Modal -->
+      <Teleport to="body">
       <div 
         v-if="isMoveModalOpen" 
+        tabindex="-1"
         class="fixed inset-0 z-[120] flex items-start sm:items-center justify-center p-3 sm:p-6 bg-gray-900/60 dark:bg-black/75 backdrop-blur-sm animate-in fade-in duration-150"
         @click.self="closeMoveModal"
         @keydown="onMoveModalKeydown"
@@ -31985,6 +32098,7 @@ onUnmounted(() => {
                 </div>
               </div>
               <button 
+                type="button"
                 @click="closeMoveModal" 
                 class="text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-700/60 rounded-xl p-2 cursor-pointer transition-colors"
                 :title="t('common.cancel')"
@@ -32002,10 +32116,10 @@ onUnmounted(() => {
                 type="text"
                 :placeholder="t('listen.searchDestinationFolder')"
                 class="w-full pl-10 pr-9 py-2.5 bg-gray-50 dark:bg-gray-900/70 border border-gray-200 dark:border-gray-700 rounded-2xl text-xs sm:text-sm text-gray-900 dark:text-gray-100 placeholder-gray-400 dark:placeholder-gray-500 focus:outline-hidden focus:ring-2 focus:ring-teal-500/50 focus:border-teal-500 transition-all font-medium"
-                @keydown="onMoveModalKeydown"
               />
               <button
                 v-if="moveFolderSearchQuery"
+                type="button"
                 @click="moveFolderSearchQuery = ''"
                 class="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 p-0.5 cursor-pointer"
               >
@@ -32089,7 +32203,7 @@ onUnmounted(() => {
                 v-for="(folderOpt, idx) in visibleFolderOptions"
                 :key="folderOpt.id ?? 'root'"
                 :id="'move-folder-opt-' + idx"
-                @click="!folderOpt.disabled && executeMoveItem(folderOpt.id)"
+                @click="folderOpt.isCurrent ? closeMoveModal() : (!folderOpt.disabled && executeMoveItem(folderOpt.id))"
                 @pointerenter="onFolderRowHover(idx, folderOpt.disabled)"
                 class="group flex items-center justify-between px-3.5 py-2.5 rounded-2xl text-xs font-semibold border transition-colors duration-75 select-none"
                 style="content-visibility: auto; contain-intrinsic-size: 0 44px;"
@@ -32183,26 +32297,29 @@ onUnmounted(() => {
           </div>
         </div>
       </div>
+      </Teleport>
 
       <!-- Add/Edit Directory Item Modal Popup -->
+      <Teleport to="body">
       <div 
         v-if="isListenModalOpen" 
-        class="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-gray-900/60 backdrop-blur-sm"
-        @click.self="isListenModalOpen = false"
+        tabindex="-1"
+        class="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-gray-900/60 backdrop-blur-sm"
+        @click.self="closeListenModal"
+        @keydown.esc.stop.prevent="closeListenModal"
       >
-        <div class="w-full max-w-lg bg-white dark:bg-gray-800 rounded-3xl overflow-hidden shadow-2xl border border-gray-150 dark:border-gray-700 animate-in fade-in zoom-in duration-300">
-          <div class="p-6">
-            <div class="flex items-center justify-between mb-4 border-b border-gray-150 dark:border-gray-700 pb-3">
-              <h3 class="text-base sm:text-lg font-extrabold text-gray-900 dark:text-white flex items-center gap-2">
-                <component :is="listenItemForm.isFolder ? FolderOpen : Radio" class="h-5 w-5 text-teal-500" />
-                <span>{{ isEditingListenItem ? t('listen.modifyConfigurations') : listenItemForm.isFolder ? t('listen.addWatchDirectory') : t('listen.addTelemetryMonitor') }}</span>
-              </h3>
-              <button @click="isListenModalOpen = false" class="text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 rounded-lg p-1">
-                <X class="h-5 w-5" />
-              </button>
-            </div>
+        <div class="w-full max-w-lg max-h-[90vh] bg-white dark:bg-gray-800 rounded-3xl overflow-hidden shadow-2xl border border-gray-150 dark:border-gray-700 animate-in fade-in zoom-in duration-300 flex flex-col">
+          <div class="px-6 pt-6 pb-3 flex items-center justify-between border-b border-gray-150 dark:border-gray-700 shrink-0">
+            <h3 class="text-base sm:text-lg font-extrabold text-gray-900 dark:text-white flex items-center gap-2">
+              <component :is="listenItemForm.isFolder ? FolderOpen : Radio" class="h-5 w-5 text-teal-500" />
+              <span>{{ isEditingListenItem ? t('listen.modifyConfigurations') : listenItemForm.isFolder ? t('listen.addWatchDirectory') : t('listen.addTelemetryMonitor') }}</span>
+            </h3>
+            <button type="button" @click="closeListenModal" class="text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 rounded-lg p-1 cursor-pointer">
+              <X class="h-5 w-5" />
+            </button>
+          </div>
 
-            <div class="space-y-4">
+          <div class="p-6 overflow-y-auto flex-1 space-y-4">
               <!-- Name inputs -->
               <div>
                 <label class="block text-xs font-bold text-gray-400 uppercase tracking-wider mb-1.5">{{ t('listen.nodeNameLabel') }}</label>
@@ -32455,27 +32572,29 @@ onUnmounted(() => {
                   class="w-full px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-750 bg-transparent text-sm text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-teal-500/20 focus:border-teal-500"
                 ></textarea>
               </div>
-            </div>
+          </div>
 
-            <!-- Footer Buttons -->
-            <div class="mt-6 flex items-center justify-end gap-2.5 border-t border-gray-150 dark:border-gray-700 pt-4">
-              <button
-                @click="isListenModalOpen = false"
-                class="px-4 py-2 border border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-700/50 rounded-xl text-sm font-semibold text-gray-750 dark:text-gray-300 transition-colors"
-                >
-                {{ t('common.cancel') }}
-              </button>
-              <button
-                @click="saveListenItemForm"
-                :disabled="!listenItemForm.name.trim()"
-                class="px-5 py-2.5 bg-teal-600 hover:bg-teal-700 disabled:opacity-50 text-white rounded-xl text-sm font-bold shadow-md shadow-teal-500/10 transition-colors"
-              >
-                {{ t('listen.confirmSave') }}
-              </button>
-            </div>
+          <!-- Footer Buttons -->
+          <div class="px-6 py-4 flex items-center justify-end gap-2.5 border-t border-gray-150 dark:border-gray-700 shrink-0 bg-white dark:bg-gray-800">
+            <button
+              type="button"
+              @click="closeListenModal"
+              class="px-4 py-2 border border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-700/50 rounded-xl text-sm font-semibold text-gray-750 dark:text-gray-300 transition-colors cursor-pointer"
+            >
+              {{ t('common.cancel') }}
+            </button>
+            <button
+              type="button"
+              @click.prevent="saveListenItemForm"
+              :disabled="!(listenItemForm.name || '').trim()"
+              class="px-5 py-2.5 bg-teal-600 hover:bg-teal-700 disabled:opacity-50 text-white rounded-xl text-sm font-bold shadow-md shadow-teal-500/10 transition-colors cursor-pointer"
+            >
+              {{ t('listen.confirmSave') }}
+            </button>
           </div>
         </div>
       </div>
+      </Teleport>
 
       <!-- Custom Delete Confirmation Modal -->
       <div 
