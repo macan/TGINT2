@@ -65,8 +65,11 @@ import {
   getChannelsByHandles,
   getChannelByHandle,
   clearTypesCache,
+  clearChannelsStoreOnly,
   getTypesDbStats,
   getCachedChannelsCount,
+  cleanChannelHandle,
+  normalizeChannelKey,
   type TypesCacheMeta,
   type CompactChannelRecord,
   type ClassifiedChannel
@@ -442,17 +445,18 @@ const selectedInspectionItem = ref<ClassifiedChannel | null>(null);
 const isDrawerOpen = ref(false);
 
 const openDrawer = async (item: ClassifiedChannel) => {
-  let fullItem = hydratedPageMap.get(item.channel) || item;
+  const mapKey = normalizeChannelKey(item.channel);
+  let fullItem = hydratedPageMap.get(mapKey) || item;
   if (!fullItem.readValueLegend || Object.keys(fullItem.topicProbs || {}).length <= 1) {
     const fromDb = await getChannelByHandle(item.channel);
     if (fromDb) {
       fullItem = fromDb;
-      hydratedPageMap.set(item.channel, fromDb);
+      hydratedPageMap.set(mapKey, fromDb);
     }
   }
   selectedInspectionItem.value = fullItem;
   isDrawerOpen.value = true;
-  fetchChannelJobMeta(item.channel);
+  fetchChannelJobMeta(fullItem.channel);
 };
 
 const closeDrawer = () => {
@@ -586,8 +590,11 @@ const parseLineToItem = (raw: string): ClassifiedChannel | null => {
     const latencyMs = Number(parsed.res.latency_ms || 0);
     const model = String(parsed.res.model || "kev-latest");
 
+    const originalChannel = cleanChannelHandle(parsed.channel);
+    if (!originalChannel) return null;
+
     return {
-      channel: parsed.channel,
+      channel: originalChannel,
       topic,
       topicConf,
       topicProbs,
@@ -777,7 +784,8 @@ const startStreaming = async (resume = false) => {
       const itemsToSave: ClassifiedChannel[] = [];
       for (let i = 0; i < batch.length; i++) {
         const item = batch[i];
-        const channelKey = item.channel.replace(/^@/, "").trim().toLowerCase();
+        const channelKey = normalizeChannelKey(item.channel);
+        if (!channelKey) continue;
         itemsToSave.push(item);
 
         const compactRec = toCompactRecord(item);
@@ -1111,7 +1119,8 @@ const startStreaming = async (resume = false) => {
           totalChannels: compactItems.value.length,
           cachedAt: Date.now(),
           lastCheckedAt: Date.now(),
-          isUsingLz4: isUsingLz4.value
+          isUsingLz4: isUsingLz4.value,
+          channelCasePreserved: true
         });
         cachedChannelsCount.value = await getCachedChannelsCount();
       } catch (metaErr) {
@@ -1433,14 +1442,16 @@ const startBackgroundSync = async (isResume = false) => {
         await batchSaveClassifiedChannels(toSave);
         for (const item of toSave) {
           const compact = toCompactRecord(item);
-          const idx = channelIndexMap.get(compact.channel);
+          const channelKey = normalizeChannelKey(compact.channel);
+          if (!channelKey) continue;
+          const idx = channelIndexMap.get(channelKey);
           if (idx !== undefined) {
             compactItems.value[idx] = compact;
           } else {
-            channelIndexMap.set(compact.channel, compactItems.value.length);
+            channelIndexMap.set(channelKey, compactItems.value.length);
             compactItems.value.push(compact);
           }
-          hydratedPageMap.set(compact.channel, item);
+          hydratedPageMap.set(channelKey, item);
         }
         cachedChannelsCount.value = compactItems.value.length;
       }
@@ -1550,7 +1561,8 @@ const startBackgroundSync = async (isResume = false) => {
       totalChannels: compactItems.value.length,
       cachedAt: Date.now(),
       lastCheckedAt: Date.now(),
-      isUsingLz4: isLz4
+      isUsingLz4: isLz4,
+      channelCasePreserved: true
     });
 
     cachedTotalBytes.value = syncLoadedBytes;
@@ -1627,20 +1639,131 @@ const handleClearCache = async () => {
   }
 };
 
-// Startup initialization: load from IndexedDB cache or start fresh stream
+// Rebuild classified_channels table locally from cached raw LZ4 blob (preserves exact channel casing without network re-download)
+const rebuildChannelsFromCachedLz4Blob = async (
+  blob: Blob,
+  existingMeta: TypesCacheMeta | null
+): Promise<boolean> => {
+  try {
+    const decoder = new TextDecoder("utf-8");
+    const rebuiltCompact: CompactChannelRecord[] = [];
+    const rebuiltIndexMap = new Map<string, number>();
+    const pendingBatch: ClassifiedChannel[] = [];
+    let remainder = "";
+
+    const flushRebuildBatch = async () => {
+      if (pendingBatch.length === 0) return;
+      const toSave = [...pendingBatch];
+      pendingBatch.length = 0;
+      await batchSaveClassifiedChannels(toSave);
+      for (const item of toSave) {
+        const compact = toCompactRecord(item);
+        const key = normalizeChannelKey(compact.channel);
+        if (!key) continue;
+        const existingIdx = rebuiltIndexMap.get(key);
+        if (existingIdx !== undefined) {
+          rebuiltCompact[existingIdx] = compact;
+        } else {
+          rebuiltIndexMap.set(key, rebuiltCompact.length);
+          rebuiltCompact.push(compact);
+        }
+      }
+      cachedChannelsCount.value = rebuiltCompact.length;
+      const msg = `Rebuilding local channel index (${rebuiltCompact.length.toLocaleString()} channels)...`;
+      cacheLoadingProgress.value = msg;
+      backgroundSyncStatus.value = "syncing";
+      backgroundSyncMessage.value = msg;
+    };
+
+    const lz4Decoder = new StreamingLz4FrameDecoder((decompBlock) => {
+      const chunkText = decoder.decode(decompBlock, { stream: true });
+      const lines = (remainder + chunkText).split("\n");
+      remainder = lines.pop() || "";
+      for (let i = 0; i < lines.length; i++) {
+        const rawLine = lines[i].trim();
+        if (!rawLine) continue;
+        const item = parseLineToItem(rawLine);
+        if (item) {
+          pendingBatch.push(item);
+        }
+      }
+    });
+
+    const CHUNK_SIZE = 512 * 1024; // 512 KB slices keep UI responsive
+    for (let offset = 0; offset < blob.size; offset += CHUNK_SIZE) {
+      const sliceBuf = await blob.slice(offset, Math.min(blob.size, offset + CHUNK_SIZE)).arrayBuffer();
+      lz4Decoder.append(new Uint8Array(sliceBuf));
+      if (pendingBatch.length >= 2500) {
+        await flushRebuildBatch();
+      }
+    }
+
+    lz4Decoder.finish();
+    const trailing = (remainder + decoder.decode()).trim();
+    if (trailing) {
+      const item = parseLineToItem(trailing);
+      if (item) {
+        pendingBatch.push(item);
+      }
+    }
+    await flushRebuildBatch();
+
+    if (!lz4Decoder.completed || rebuiltCompact.length === 0) {
+      console.warn("[Types Cache] Local LZ4 blob rebuild was incomplete; falling back to remote stream.");
+      return false;
+    }
+
+    compactItems.value = rebuiltCompact;
+    channelIndexMap.clear();
+    rebuiltIndexMap.forEach((idx, key) => channelIndexMap.set(key, idx));
+    hydratedPageMap.clear();
+    totalParsedLines.value = rebuiltCompact.length;
+    cachedChannelsCount.value = rebuiltCompact.length;
+    cachedTotalBytes.value = existingMeta?.contentLength ?? blob.size;
+    isUsingLz4.value = true;
+    isCompleted.value = true;
+    isCacheLoaded.value = true;
+
+    await saveTypesCacheMeta({
+      id: "classify_meta",
+      etag: existingMeta?.etag ?? null,
+      lastModified: existingMeta?.lastModified ?? null,
+      contentLength: existingMeta?.contentLength ?? blob.size,
+      totalChannels: rebuiltCompact.length,
+      cachedAt: existingMeta?.cachedAt ?? Date.now(),
+      lastCheckedAt: Date.now(),
+      isUsingLz4: true,
+      channelCasePreserved: true
+    });
+
+    console.log(
+      `[Types Cache] Rebuilt ${rebuiltCompact.length.toLocaleString()} original-case channels locally from cached LZ4 blob.`
+    );
+    return true;
+  } catch (err) {
+    console.warn("[Types Cache] Failed to rebuild from cached LZ4 blob:", err);
+    return false;
+  }
+};
+
+// Startup initialization: load from IndexedDB cache, rebuild from cached LZ4 blob on v2 upgrade, or start fresh stream
 const checkAndInitializeFromCache = async () => {
   try {
     isCheckingCache.value = true;
     cacheLoadingProgress.value = "Inspecting local database...";
-    const stats = await getTypesDbStats();
+    const [stats, meta] = await Promise.all([getTypesDbStats(), getTypesCacheMeta()]);
     cachedChannelsCount.value = stats.channelCount;
 
-    if (stats.channelCount > 0) {
+    if (stats.channelCount > 0 && stats.channelCasePreserved) {
       cacheLoadingProgress.value = `Loading ${stats.channelCount.toLocaleString()} channels from IndexedDB...`;
       const { records } = await loadAllCompactRecords();
       compactItems.value = records;
+      channelIndexMap.clear();
       for (let i = 0; i < records.length; i++) {
-        channelIndexMap.set(records[i].channel, i);
+        const key = normalizeChannelKey(records[i].channel);
+        if (key) {
+          channelIndexMap.set(key, i);
+        }
       }
       totalParsedLines.value = records.length;
       cachedTotalBytes.value = stats.contentLength;
@@ -1651,13 +1774,42 @@ const checkAndInitializeFromCache = async () => {
 
       // Asynchronously revalidate remote dataset in background
       scheduleBackgroundRevalidation(stats.etag, stats.lastSyncTime);
-    } else {
-      // First time without local cache:
-      // Set memoryLimit to Unlimited per user comment:
-      // "For the first time without local cache, you should load the lz4 stream without item limits (e.g. change from 100,000 to unlimited)."
-      memoryLimit.value = Infinity;
-      startStreaming(false);
+      return;
     }
+
+    // Either upgraded from v1 (classified_channels wiped to fix lowercased names)
+    // or legacy non-case-preserved records exist: rebuild locally from cached LZ4 blob if available.
+    if (stats.channelCount > 0 && !stats.channelCasePreserved) {
+      await clearChannelsStoreOnly();
+      cachedChannelsCount.value = 0;
+    }
+
+    if (stats.hasLz4Blob) {
+      const cachedBlob = await getLz4Blob();
+      if (cachedBlob && cachedBlob.size > 0) {
+        cacheLoadingProgress.value = "Rebuilding local channel index with original casing...";
+        const rebuilt = await rebuildChannelsFromCachedLz4Blob(cachedBlob, meta);
+        if (rebuilt) {
+          scheduleBackgroundRevalidation(meta?.etag ?? null, meta?.cachedAt ?? null);
+          return;
+        }
+      }
+      // Cached blob was unreadable/incomplete — wipe stale cache before re-streaming
+      backgroundSyncStatus.value = "";
+      backgroundSyncMessage.value = "";
+      await clearTypesCache();
+    } else if (meta) {
+      // Old metadata existed without an LZ4 blob (e.g. raw NDJSON v1 cache) — clear before rebuilding
+      backgroundSyncStatus.value = "";
+      backgroundSyncMessage.value = "";
+      await clearTypesCache();
+    }
+
+    // First time without local cache (or rebuilding without cached LZ4 blob):
+    // Set memoryLimit to Unlimited per user comment:
+    // "For the first time without local cache, you should load the lz4 stream without item limits (e.g. change from 100,000 to unlimited)."
+    memoryLimit.value = Infinity;
+    startStreaming(false);
   } catch (err) {
     console.warn("Failed to initialize from cache, starting stream:", err);
     memoryLimit.value = Infinity;
@@ -1769,7 +1921,7 @@ const filteredItems = computed<CompactChannelRecord[]>(() => {
 
   return compactItems.value
     .filter((item) => {
-      const chKey = item.channel;
+      const chKey = normalizeChannelKey(item.channel);
       if (!chKey || seenChannels.has(chKey)) {
         return false;
       }
@@ -1818,7 +1970,7 @@ const paginatedCompactItems = computed<CompactChannelRecord[]>(() => {
 
 const paginatedItems = computed<ClassifiedChannel[]>(() => {
   return paginatedCompactItems.value.map((compact) => {
-    const full = hydratedPageMap.get(compact.channel);
+    const full = hydratedPageMap.get(normalizeChannelKey(compact.channel));
     if (full) return full;
     return {
       channel: compact.channel,
@@ -1843,14 +1995,14 @@ const paginatedItems = computed<ClassifiedChannel[]>(() => {
 
 const hydrateCurrentPage = async () => {
   const channels = paginatedCompactItems.value.map((c) => c.channel);
-  const missing = channels.filter((ch) => !hydratedPageMap.has(ch));
+  const missing = channels.filter((ch) => !hydratedPageMap.has(normalizeChannelKey(ch)));
   if (missing.length === 0) return;
 
   isHydratingPage.value = true;
   try {
     const fullRecords = await getChannelsByHandles(missing);
     for (const [ch, rec] of Object.entries(fullRecords)) {
-      hydratedPageMap.set(ch, rec);
+      hydratedPageMap.set(normalizeChannelKey(rec.channel || ch), rec);
     }
   } catch (err) {
     console.warn("Failed to hydrate current page:", err);

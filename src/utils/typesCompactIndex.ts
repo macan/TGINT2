@@ -3,7 +3,7 @@
  * Provides sub-millisecond evaluation across 100K+ channels with minimal memory overhead (~5MB).
  */
 
-import type { CompactChannelRecord, ClassifiedChannel } from "./indexedDbTypes";
+import { cleanChannelHandle, type CompactChannelRecord, type ClassifiedChannel } from "./indexedDbTypes";
 import type { ParsedFilterCriteria } from "./systemoneFilter";
 
 export interface FilterOptions {
@@ -23,7 +23,7 @@ export interface FilterOptions {
  */
 export function toCompactRecord(item: ClassifiedChannel): CompactChannelRecord {
   return {
-    channel: item.channel.replace(/^@/, "").trim().toLowerCase(),
+    channel: cleanChannelHandle(item.channel),
     topic: item.topic || "unknown",
     country: item.country || "unknown",
     topicConf: Number(item.topicConf || 0),
@@ -102,8 +102,8 @@ export function matchesCompactFilter(
     return false;
   }
 
-  // 1. Channel Search
-  if (searchQuery && !record.channel.includes(searchQuery)) {
+  // 1. Channel Search (case-insensitive against original-case channel handle)
+  if (searchQuery && !record.channel.toLowerCase().includes(searchQuery.toLowerCase())) {
     return false;
   }
 
@@ -172,7 +172,9 @@ export function compareCompactRecords(
   if (sortBy === "countryConf") return b.countryConf - a.countryConf;
   if (sortBy === "domesticDesc") return b.domestic - a.domestic;
   if (sortBy === "domesticAsc") return a.domestic - b.domestic;
-  if (sortBy === "channelAsc") return a.channel.localeCompare(b.channel);
+  if (sortBy === "channelAsc") {
+    return a.channel.localeCompare(b.channel, undefined, { sensitivity: "base" });
+  }
   if (sortBy === "latencyAsc") return a.latencyMs - b.latencyMs;
   return 0;
 }
