@@ -162,11 +162,16 @@ import {
   saveCachedPostVersionChain,
   extractPostVersionHint,
   evaluatePostVersionCacheState,
+  getCachedChannelVersionChain,
+  saveCachedChannelVersionChain,
+  extractChannelVersionHint,
+  evaluateChannelVersionCacheState,
   indexCachedVersionsBySet,
   spliceCachedChainSuffix,
 } from "./utils/indexedDbPostVersions";
 const AutoClassDistributionChart = defineAsyncComponent(() => import("./components/AutoClassDistributionChart.vue"));
 const PostViewsChartTab = defineAsyncComponent(() => import("./components/versionHistory/PostViewsChartTab.vue"));
+const ChannelMembersChartTab = defineAsyncComponent(() => import("./components/versionHistory/ChannelMembersChartTab.vue"));
 const TypesTab = defineAsyncComponent(() => import("./components/TypesTab.vue"));
 const ArticleReaderView = defineAsyncComponent(() => import("./components/ArticleReaderView.vue"));
 const ChannelAnalyticsWrapper = defineAsyncComponent(() => import("./components/ChannelAnalyticsWrapper.vue"));
@@ -478,8 +483,10 @@ const oldVersionsError = ref("");
 const oldVersionsList = ref<VersionItem[]>([]);
 const oldVersionsPostKey = ref("");
 const oldVersionsSourcePost = ref<any>(null);
+const oldVersionsChannelName = ref("");
+const oldVersionsSourceChannel = ref<any>(null);
 const isChannelVersionHistory = ref(false);
-const oldVersionsActiveTab = ref<"textDiff" | "jsonDiff" | "inspector" | "viewsChart">("textDiff");
+const oldVersionsActiveTab = ref<"textDiff" | "jsonDiff" | "inspector" | "viewsChart" | "membersChart">("textDiff");
 const selectedVersionAIndex = ref(0);
 const selectedVersionBIndex = ref(0);
 const singleVersionIndex = ref(0);
@@ -716,13 +723,41 @@ const fetchOldVersions = async (
 
 const fetchChannelOldVersions = async (
   channelIdentifier: string,
-  onProgress?: (results: VersionItem[]) => void
+  onProgress?: (results: VersionItem[]) => void,
+  options?: { channelMeta?: any; forceRefresh?: boolean }
 ): Promise<VersionItem[]> => {
-  const channelName = channelIdentifier;
+  const channelName = String(channelIdentifier || "").trim().replace(/^@/, "");
   if (!channelName) throw new Error("Channel name is missing.");
 
+  const cachedChain = await getCachedChannelVersionChain(channelName);
+  const paramHint = extractChannelVersionHint(options?.channelMeta);
+  const cacheDecision = options?.forceRefresh
+    ? "needs-rebuild"
+    : evaluateChannelVersionCacheState(cachedChain, paramHint);
+
+  // Instant zero-network hit when cached Set/PSet chain is complete and matches (or is ahead of) incoming metadata
+  if (
+    (cacheDecision === "exact-hit" || cacheDecision === "cache-is-newer") &&
+    cachedChain &&
+    cachedChain.versions.length > 0
+  ) {
+    const cachedResults: VersionItem[] = cachedChain.versions.map((v, idx) => ({
+      versionIndex: idx + 1,
+      set: v.set,
+      pset: v.pset,
+      propAll: v.propAll,
+      data: v.data,
+      fetchedAt: v.fetchedAt,
+    }));
+    if (onProgress) onProgress(cachedResults);
+    return cachedResults;
+  }
+
+  // Incremental prefix rebuild + intact Set->PSet tail splice (or full fetch on cache miss)
+  const cachedBySet = indexCachedVersionsBySet(cachedChain);
   const results: VersionItem[] = [];
-  const fetchedSet = new Set<string>();
+  const visitedSets = new Set<string>();
+  let chainCompleted = true;
 
   const url = `https://i.gogingko.net/api/v1/v/telegram-channel/${encodeURIComponent(channelName)}?_t=${Date.now()}`;
   const headers: Record<string, string> = {
@@ -734,8 +769,38 @@ const fetchChannelOldVersions = async (
     headers["x-gos-token"] = loginToken.value;
   }
 
-  const res1 = await fetch(url, { headers });
+  let res1: Response;
+  try {
+    res1 = await fetch(url, { headers });
+  } catch (networkErr) {
+    if (cachedChain && cachedChain.versions.length > 0) {
+      const fallbackList: VersionItem[] = cachedChain.versions.map((v, idx) => ({
+        versionIndex: idx + 1,
+        set: v.set,
+        pset: v.pset,
+        propAll: v.propAll,
+        data: v.data,
+        fetchedAt: v.fetchedAt,
+      }));
+      if (onProgress) onProgress(fallbackList);
+      return fallbackList;
+    }
+    throw networkErr;
+  }
+
   if (!res1.ok) {
+    if (cachedChain && cachedChain.versions.length > 0) {
+      const fallbackList: VersionItem[] = cachedChain.versions.map((v, idx) => ({
+        versionIndex: idx + 1,
+        set: v.set,
+        pset: v.pset,
+        propAll: v.propAll,
+        data: v.data,
+        fetchedAt: v.fetchedAt,
+      }));
+      if (onProgress) onProgress(fallbackList);
+      return fallbackList;
+    }
     throw new Error(`Failed to fetch channel version history (HTTP ${res1.status})`);
   }
 
@@ -744,10 +809,10 @@ const fetchChannelOldVersions = async (
   const propAllHeader1 = res1.headers.get("x-gos-prop-all");
   const propAll1 = parsePropAllHeader(propAllHeader1);
   const pset1 = propAll1["x-gos-pset"] || propAll1["pset"] || null;
-  const lastModified = res1.headers.get('Last-Modified');
+  const lastModified = res1.headers.get("Last-Modified");
 
   if (set1) {
-    fetchedSet.add(set1);
+    visitedSets.add(set1);
   }
 
   results.push({
@@ -760,10 +825,33 @@ const fetchChannelOldVersions = async (
   });
   if (onProgress) onProgress(results);
 
-  let currentPset = pset1;
-  let versionCounter = 2;
+  let currentPset: string | null = pset1;
 
-  while (currentPset && !fetchedSet.has(currentPset)) {
+  while (currentPset && !visitedSets.has(currentPset)) {
+    // Splice intact cached Set->PSet tail as soon as we rejoin any cached set
+    if (cachedBySet.has(currentPset)) {
+      const spliced = spliceCachedChainSuffix(currentPset, cachedBySet, visitedSets);
+      for (const node of spliced.nodes) {
+        results.push({
+          versionIndex: results.length + 1,
+          set: node.set,
+          pset: node.pset,
+          propAll: node.propAll,
+          data: node.data,
+          fetchedAt: node.fetchedAt,
+        });
+      }
+      if (onProgress) onProgress(results);
+
+      if (spliced.reachedEnd) {
+        currentPset = null;
+        break;
+      }
+      // Resume incomplete cached tail
+      currentPset = spliced.nextUncachedPset;
+      continue;
+    }
+
     const loopHeaders: Record<string, string> = {
       "x-gos-lookup-in-set": currentPset,
       "Cache-Control": "no-cache, no-store, must-revalidate",
@@ -773,9 +861,18 @@ const fetchChannelOldVersions = async (
       loopHeaders["x-gos-token"] = loginToken.value;
     }
 
-    const loopRes = await fetch(url, { headers: loopHeaders });
+    let loopRes: Response;
+    try {
+      loopRes = await fetch(url, { headers: loopHeaders });
+    } catch (loopErr) {
+      console.warn(`Channel version loop fetch failed for set ${currentPset}:`, loopErr);
+      chainCompleted = false;
+      break;
+    }
+
     if (!loopRes.ok) {
       console.warn(`Channel version loop fetch failed for set ${currentPset} (HTTP ${loopRes.status})`);
+      chainCompleted = false;
       break;
     }
 
@@ -784,15 +881,16 @@ const fetchChannelOldVersions = async (
     const loopPropAllHeader = loopRes.headers.get("x-gos-prop-all");
     const loopPropAll = parsePropAllHeader(loopPropAllHeader);
     const nextPset = loopPropAll["x-gos-pset"] || loopPropAll["pset"] || null;
-    const loopLastModified = loopRes.headers.get('Last-Modified');
+    const loopLastModified = loopRes.headers.get("Last-Modified");
 
+    visitedSets.add(currentPset);
     if (loopSet) {
-      fetchedSet.add(loopSet);
+      visitedSets.add(loopSet);
     }
 
     results.push({
-      versionIndex: versionCounter++,
-      set: loopSet,
+      versionIndex: results.length + 1,
+      set: loopSet || currentPset,
       pset: nextPset,
       propAll: loopPropAll,
       data: loopBody,
@@ -803,13 +901,27 @@ const fetchChannelOldVersions = async (
     currentPset = nextPset;
   }
 
-  return results;
+  const normalizedResults: VersionItem[] = results.map((item, idx) => ({
+    ...item,
+    versionIndex: idx + 1,
+  }));
+
+  await saveCachedChannelVersionChain(channelName, normalizedResults, chainCompleted);
+
+  return normalizedResults;
 };
 
-const openChannelOldVersionsModal = async (channelName: string) => {
+const loadChannelOldVersions = async (
+  channelName: string,
+  channelMeta?: any,
+  forceRefresh = false
+) => {
   const reqSeq = ++oldVersionsRequestSeq;
-  oldVersionsPostKey.value = `@${channelName}`;
+  const cleanName = String(channelName || "").trim().replace(/^@/, "");
+  oldVersionsPostKey.value = `@${cleanName}`;
   oldVersionsSourcePost.value = null;
+  oldVersionsChannelName.value = cleanName;
+  oldVersionsSourceChannel.value = channelMeta ?? null;
   isChannelVersionHistory.value = true;
   if (oldVersionsActiveTab.value === "viewsChart") {
     oldVersionsActiveTab.value = "textDiff";
@@ -817,16 +929,22 @@ const openChannelOldVersionsModal = async (channelName: string) => {
   showOldVersionsModal.value = true;
   isFetchingOldVersions.value = true;
   oldVersionsError.value = "";
-  oldVersionsList.value = [];
-  selectedVersionAIndex.value = 0;
-  selectedVersionBIndex.value = 0;
-  singleVersionIndex.value = 0;
+  if (!forceRefresh) {
+    oldVersionsList.value = [];
+    selectedVersionAIndex.value = 0;
+    selectedVersionBIndex.value = 0;
+    singleVersionIndex.value = 0;
+  }
 
   try {
-    const list = await fetchChannelOldVersions(channelName, (currentResults) => {
-      if (reqSeq !== oldVersionsRequestSeq) return;
-      oldVersionsList.value = [...currentResults];
-    });
+    const list = await fetchChannelOldVersions(
+      cleanName,
+      (currentResults) => {
+        if (reqSeq !== oldVersionsRequestSeq) return;
+        oldVersionsList.value = [...currentResults];
+      },
+      { channelMeta, forceRefresh }
+    );
     if (reqSeq !== oldVersionsRequestSeq) return;
     oldVersionsList.value = list;
     if (list.length > 1) {
@@ -835,6 +953,9 @@ const openChannelOldVersionsModal = async (channelName: string) => {
     } else {
       selectedVersionAIndex.value = 0;
       selectedVersionBIndex.value = 0;
+    }
+    if (singleVersionIndex.value >= list.length) {
+      singleVersionIndex.value = 0;
     }
   } catch (err: any) {
     if (reqSeq !== oldVersionsRequestSeq) return;
@@ -847,11 +968,20 @@ const openChannelOldVersionsModal = async (channelName: string) => {
   }
 };
 
+const openChannelOldVersionsModal = async (channelName: string, channelMeta?: any) => {
+  await loadChannelOldVersions(channelName, channelMeta, false);
+};
+
 const loadPostOldVersions = async (post: any, forceRefresh = false) => {
   const reqSeq = ++oldVersionsRequestSeq;
   oldVersionsPostKey.value = post.key || post.id || post.data?.id || "Unknown";
   oldVersionsSourcePost.value = post;
+  oldVersionsChannelName.value = "";
+  oldVersionsSourceChannel.value = null;
   isChannelVersionHistory.value = false;
+  if (oldVersionsActiveTab.value === "membersChart") {
+    oldVersionsActiveTab.value = "textDiff";
+  }
   showOldVersionsModal.value = true;
   isFetchingOldVersions.value = true;
   oldVersionsError.value = "";
@@ -898,9 +1028,15 @@ const openOldVersionsModal = async (post: any) => {
   await loadPostOldVersions(post, false);
 };
 
-const refreshCurrentPostVersions = async () => {
-  if (isChannelVersionHistory.value || !oldVersionsSourcePost.value || isFetchingOldVersions.value) return;
-  await loadPostOldVersions(oldVersionsSourcePost.value, true);
+const refreshCurrentVersionHistory = async () => {
+  if (isFetchingOldVersions.value) return;
+  if (isChannelVersionHistory.value) {
+    if (!oldVersionsChannelName.value) return;
+    await loadChannelOldVersions(oldVersionsChannelName.value, oldVersionsSourceChannel.value, true);
+  } else {
+    if (!oldVersionsSourcePost.value) return;
+    await loadPostOldVersions(oldVersionsSourcePost.value, true);
+  }
 };
 
 const getPostMessageText = (data: any): string => {
@@ -17044,6 +17180,16 @@ const searchChannel = async () => {
 
     let metaData = await metaRes.json();
     if (currentReqId !== explorerRequestId) return;
+    const gosSet = metaRes.headers?.get?.("x-gos-set") || null;
+    const gosPropAll = parsePropAllHeader(metaRes.headers?.get?.("x-gos-prop-all") || null);
+    const gosPset = gosPropAll["x-gos-pset"] || gosPropAll["pset"] || null;
+    const gosLastModified = metaRes.headers?.get?.("Last-Modified") || null;
+    if (metaData && typeof metaData === "object") {
+      metaData._gosSet = gosSet;
+      metaData._gosPropAll = gosPropAll;
+      metaData._gosPset = gosPset;
+      metaData._gosLastModified = gosLastModified;
+    }
     const match = String(metaData.photo).match(/cdn(\d+)/);
     if (match) {
         metaData.cdnNumber = match[1];
@@ -20857,11 +21003,25 @@ onUnmounted(() => {
                     <TrendingUp class="w-3.5 h-3.5" />
                     <span>{{ t('diff.viewsChart') }}</span>
                   </button>
+
+                  <button
+                    v-if="isChannelVersionHistory"
+                    @click="oldVersionsActiveTab = 'membersChart'"
+                    :class="[
+                      'px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0',
+                      oldVersionsActiveTab === 'membersChart'
+                        ? 'bg-white dark:bg-gray-800 text-amber-600 dark:text-amber-400 shadow-xs'
+                        : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
+                    ]"
+                  >
+                    <Users class="w-3.5 h-3.5" />
+                    <span>{{ t('diff.membersChart') }}</span>
+                  </button>
                 </div>
 
                 <button
-                  v-if="!isChannelVersionHistory && oldVersionsSourcePost"
-                  @click="refreshCurrentPostVersions"
+                  v-if="(!isChannelVersionHistory && oldVersionsSourcePost) || (isChannelVersionHistory && oldVersionsChannelName)"
+                  @click="refreshCurrentVersionHistory"
                   :disabled="isFetchingOldVersions"
                   title="Check for newer versions"
                   class="p-2 text-gray-500 hover:text-amber-600 dark:text-gray-400 dark:hover:text-amber-400 hover:bg-gray-200/60 dark:hover:bg-gray-700/60 rounded-xl transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
@@ -21111,11 +21271,19 @@ onUnmounted(() => {
                   </div>
                 </div>
 
-                <!-- Views Trend & Prediction Chart Tab -->
+                <!-- Views Trend & Prediction Chart Tab (Post Version History) -->
                 <PostViewsChartTab
                   v-else-if="oldVersionsActiveTab === 'viewsChart' && !isChannelVersionHistory"
                   :versions="oldVersionsList"
                   :source-post="oldVersionsSourcePost"
+                  :is-dark="isDark"
+                  @inspect-version="(idx) => { singleVersionIndex = idx; oldVersionsActiveTab = 'inspector'; }"
+                />
+
+                <!-- Members Trend & Forecast Chart Tab (Profile Version History) -->
+                <ChannelMembersChartTab
+                  v-else-if="oldVersionsActiveTab === 'membersChart' && isChannelVersionHistory"
+                  :versions="oldVersionsList"
                   :is-dark="isDark"
                   @inspect-version="(idx) => { singleVersionIndex = idx; oldVersionsActiveTab = 'inspector'; }"
                 />
@@ -22402,7 +22570,7 @@ onUnmounted(() => {
                       <Send class="h-3.5 w-3.5 text-sky-500" />
                       <span>TG</span>
                     </a>
-                    <button @click="openChannelOldVersionsModal(metadata.username || metadata.name || channelName)" class="flex items-center gap-1.5 px-3 py-1.5 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/50 dark:hover:bg-amber-900/60 text-amber-700 dark:text-amber-300 rounded-xl border border-amber-200 dark:border-amber-800/60 text-xs font-bold transition-all cursor-pointer shadow-3xs" :title="t('explorer.oldVersions')">
+                    <button @click="openChannelOldVersionsModal(metadata.username || metadata.name || channelName, metadata)" class="flex items-center gap-1.5 px-3 py-1.5 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/50 dark:hover:bg-amber-900/60 text-amber-700 dark:text-amber-300 rounded-xl border border-amber-200 dark:border-amber-800/60 text-xs font-bold transition-all cursor-pointer shadow-3xs" :title="t('explorer.oldVersions')">
                       <History class="h-3.5 w-3.5 text-amber-500" />
                       <span>{{ t('explorer.oldVersions') }}</span>
                     </button>

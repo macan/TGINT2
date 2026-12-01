@@ -1,16 +1,18 @@
 /**
- * IndexedDB cache for Post Version History Set/PSet chains.
+ * IndexedDB cache for Post & Channel Profile Version History Set/PSet chains.
  *
- * Database: GingkoPostVersionsDB (version 1)
- * Object store: 'post_version_chains' (keyPath: 'postId')
+ * Database: GingkoPostVersionsDB (version 2)
+ * Object stores:
+ *   1. 'post_version_chains'    (keyPath: 'postId')
+ *   2. 'channel_version_chains' (keyPath: 'channelKey')
  *
- * Each post's version history forms a singly-linked chain from newest to oldest:
+ * Each item's version history forms a singly-linked chain from newest to oldest:
  *   head (set_1, pset = set_2) -> (set_2, pset = set_3) -> ... -> oldest (set_N, pset = null)
  *
  * Caching strategy:
  * - Instant zero-network hit when cached chain is complete and matches (or is newer than)
- *   the incoming post parameter's Set/PSet metadata.
- * - Incremental prefix rebuild when the post parameter carries a newer Set/PSet (or on manual refresh):
+ *   the incoming parameter's Set/PSet metadata.
+ * - Incremental prefix rebuild when the parameter carries a newer Set/PSet (or on manual refresh):
  *   fetches only the newly created versions from server HEAD until `pset` rejoins any cached `set`,
  *   then splices the intact cached Set->PSet tail in strict chain order.
  * - Incomplete chains (e.g., interrupted fetch) automatically resume fetching the missing older tail.
@@ -19,9 +21,11 @@
 import { parseTimestampMs, parseViewsCount } from './postViewsTrajectory';
 
 export const POST_VERSIONS_DB_NAME = 'GingkoPostVersionsDB';
-export const POST_VERSIONS_DB_VERSION = 1;
+export const POST_VERSIONS_DB_VERSION = 2;
 export const STORE_POST_VERSION_CHAINS = 'post_version_chains';
+export const STORE_CHANNEL_VERSION_CHAINS = 'channel_version_chains';
 const MAX_CACHED_POST_CHAINS = 2000;
+const MAX_CACHED_CHANNEL_CHAINS = 1000;
 
 export interface CachedVersionNode {
   versionIndex: number;
@@ -44,11 +48,31 @@ export interface CachedPostVersionChain {
   lastAccessedAt: number;
 }
 
+export interface CachedChannelVersionChain {
+  channelKey: string;
+  channelName: string;
+  headSet: string | null;
+  headPset: string | null;
+  tailSet: string | null;
+  tailPset: string | null;
+  isComplete: boolean;
+  versions: CachedVersionNode[];
+  updatedAt: number;
+  lastAccessedAt: number;
+}
+
 export interface PostVersionHint {
   set: string | null;
   pset: string | null;
   mtimeMs: number | null;
   views: number | null;
+}
+
+export interface ChannelVersionHint {
+  set: string | null;
+  pset: string | null;
+  mtimeMs: number | null;
+  members: number | null;
 }
 
 export type CacheMatchDecision =
@@ -70,6 +94,10 @@ function toPlainClone<T>(val: T): T {
   } catch {
     return val;
   }
+}
+
+export function normalizeChannelCacheKey(channelName: string): string {
+  return String(channelName || '').trim().replace(/^@/, '').toLowerCase();
 }
 
 export function initPostVersionsDB(): Promise<IDBDatabase> {
@@ -96,6 +124,13 @@ export function initPostVersionsDB(): Promise<IDBDatabase> {
         });
         store.createIndex('by_last_accessed', 'lastAccessedAt', { unique: false });
         store.createIndex('by_updated_at', 'updatedAt', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORE_CHANNEL_VERSION_CHAINS)) {
+        const channelStore = db.createObjectStore(STORE_CHANNEL_VERSION_CHAINS, {
+          keyPath: 'channelKey',
+        });
+        channelStore.createIndex('by_last_accessed', 'lastAccessedAt', { unique: false });
+        channelStore.createIndex('by_updated_at', 'updatedAt', { unique: false });
       }
     };
 
@@ -138,8 +173,7 @@ export async function getCachedPostVersionChain(
     });
 
     if (record) {
-      // Touch lastAccessedAt in background for LRU retention
-      touchChainAccessTime(db, record).catch(() => {});
+      touchRecordAccessTime(db, STORE_POST_VERSION_CHAINS, record).catch(() => {});
     }
     return record;
   } catch (err) {
@@ -148,17 +182,42 @@ export async function getCachedPostVersionChain(
   }
 }
 
-async function touchChainAccessTime(
+export async function getCachedChannelVersionChain(
+  channelName: string
+): Promise<CachedChannelVersionChain | null> {
+  const channelKey = normalizeChannelCacheKey(channelName);
+  if (!channelKey) return null;
+  try {
+    const db = await initPostVersionsDB();
+    const record = await new Promise<CachedChannelVersionChain | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_CHANNEL_VERSION_CHAINS, 'readonly');
+      const store = tx.objectStore(STORE_CHANNEL_VERSION_CHAINS);
+      const req = store.get(channelKey);
+      req.onsuccess = () => resolve((req.result as CachedChannelVersionChain) || null);
+      req.onerror = () => reject(req.error);
+    });
+
+    if (record) {
+      touchRecordAccessTime(db, STORE_CHANNEL_VERSION_CHAINS, record).catch(() => {});
+    }
+    return record;
+  } catch (err) {
+    console.warn('[ChannelVersionsCache] Failed to read cached channel version chain:', err);
+    return null;
+  }
+}
+
+async function touchRecordAccessTime<T extends { lastAccessedAt: number }>(
   db: IDBDatabase,
-  record: CachedPostVersionChain
+  storeName: string,
+  record: T
 ): Promise<void> {
   const now = Date.now();
-  // Avoid redundant writes if accessed within last 60s
   if (now - (record.lastAccessedAt || 0) < 60_000) return;
   await new Promise<void>((resolve) => {
     try {
-      const tx = db.transaction(STORE_POST_VERSION_CHAINS, 'readwrite');
-      const store = tx.objectStore(STORE_POST_VERSION_CHAINS);
+      const tx = db.transaction(storeName, 'readwrite');
+      const store = tx.objectStore(storeName);
       store.put({ ...toPlainClone(record), lastAccessedAt: now });
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
@@ -166,6 +225,17 @@ async function touchChainAccessTime(
       resolve();
     }
   });
+}
+
+function normalizeVersionNodes(versions: CachedVersionNode[]): CachedVersionNode[] {
+  return versions.map((v, idx) => ({
+    versionIndex: idx + 1,
+    set: v.set ? String(v.set) : null,
+    pset: v.pset ? String(v.pset) : null,
+    propAll: toPlainClone(v.propAll ?? {}),
+    data: toPlainClone(v.data ?? {}),
+    fetchedAt: v.fetchedAt != null ? String(v.fetchedAt) : null,
+  }));
 }
 
 export async function saveCachedPostVersionChain(
@@ -177,15 +247,7 @@ export async function saveCachedPostVersionChain(
 
   try {
     const db = await initPostVersionsDB();
-    const normalized: CachedVersionNode[] = versions.map((v, idx) => ({
-      versionIndex: idx + 1,
-      set: v.set ? String(v.set) : null,
-      pset: v.pset ? String(v.pset) : null,
-      propAll: toPlainClone(v.propAll ?? {}),
-      data: toPlainClone(v.data ?? {}),
-      fetchedAt: v.fetchedAt != null ? String(v.fetchedAt) : null,
-    }));
-
+    const normalized = normalizeVersionNodes(versions);
     const head = normalized[0];
     const tail = normalized[normalized.length - 1];
     const now = Date.now();
@@ -211,18 +273,68 @@ export async function saveCachedPostVersionChain(
       tx.onerror = () => reject(tx.error);
     });
 
-    // Enforce bounded LRU cache asynchronously
-    pruneOldestChainsIfNeeded(db).catch(() => {});
+    pruneOldestStoreChainsIfNeeded(db, STORE_POST_VERSION_CHAINS, MAX_CACHED_POST_CHAINS).catch(() => {});
   } catch (err) {
     console.warn('[PostVersionsCache] Failed to save cached version chain:', err);
   }
 }
 
-async function pruneOldestChainsIfNeeded(db: IDBDatabase): Promise<void> {
+export async function saveCachedChannelVersionChain(
+  channelName: string,
+  versions: CachedVersionNode[],
+  isComplete: boolean
+): Promise<void> {
+  const channelKey = normalizeChannelCacheKey(channelName);
+  if (!channelKey || !Array.isArray(versions) || versions.length === 0) return;
+
+  try {
+    const db = await initPostVersionsDB();
+    const normalized = normalizeVersionNodes(versions);
+    const head = normalized[0];
+    const tail = normalized[normalized.length - 1];
+    const now = Date.now();
+
+    const record: CachedChannelVersionChain = {
+      channelKey,
+      channelName: String(channelName).trim().replace(/^@/, ''),
+      headSet: head?.set ?? null,
+      headPset: head?.pset ?? null,
+      tailSet: tail?.set ?? null,
+      tailPset: tail?.pset ?? null,
+      isComplete: Boolean(isComplete),
+      versions: normalized,
+      updatedAt: now,
+      lastAccessedAt: now,
+    };
+
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_CHANNEL_VERSION_CHAINS, 'readwrite');
+      const store = tx.objectStore(STORE_CHANNEL_VERSION_CHAINS);
+      const req = store.put(record);
+      req.onerror = () => reject(req.error);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+
+    pruneOldestStoreChainsIfNeeded(
+      db,
+      STORE_CHANNEL_VERSION_CHAINS,
+      MAX_CACHED_CHANNEL_CHAINS
+    ).catch(() => {});
+  } catch (err) {
+    console.warn('[ChannelVersionsCache] Failed to save cached channel version chain:', err);
+  }
+}
+
+async function pruneOldestStoreChainsIfNeeded(
+  db: IDBDatabase,
+  storeName: string,
+  maxItems: number
+): Promise<void> {
   const count = await new Promise<number>((resolve) => {
     try {
-      const tx = db.transaction(STORE_POST_VERSION_CHAINS, 'readonly');
-      const req = tx.objectStore(STORE_POST_VERSION_CHAINS).count();
+      const tx = db.transaction(storeName, 'readonly');
+      const req = tx.objectStore(storeName).count();
       req.onsuccess = () => resolve(req.result || 0);
       req.onerror = () => resolve(0);
     } catch {
@@ -230,13 +342,13 @@ async function pruneOldestChainsIfNeeded(db: IDBDatabase): Promise<void> {
     }
   });
 
-  if (count <= MAX_CACHED_POST_CHAINS) return;
-  const toDelete = count - Math.floor(MAX_CACHED_POST_CHAINS * 0.85);
+  if (count <= maxItems) return;
+  const toDelete = count - Math.floor(maxItems * 0.85);
 
   await new Promise<void>((resolve) => {
     try {
-      const tx = db.transaction(STORE_POST_VERSION_CHAINS, 'readwrite');
-      const index = tx.objectStore(STORE_POST_VERSION_CHAINS).index('by_last_accessed');
+      const tx = db.transaction(storeName, 'readwrite');
+      const index = tx.objectStore(storeName).index('by_last_accessed');
       let deleted = 0;
       const cursorReq = index.openCursor();
       cursorReq.onsuccess = () => {
@@ -261,6 +373,22 @@ export async function deleteCachedPostVersionChain(postId: string): Promise<void
     await new Promise<void>((resolve) => {
       const tx = db.transaction(STORE_POST_VERSION_CHAINS, 'readwrite');
       tx.objectStore(STORE_POST_VERSION_CHAINS).delete(postId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Ignore
+  }
+}
+
+export async function deleteCachedChannelVersionChain(channelName: string): Promise<void> {
+  const channelKey = normalizeChannelCacheKey(channelName);
+  if (!channelKey) return;
+  try {
+    const db = await initPostVersionsDB();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_CHANNEL_VERSION_CHAINS, 'readwrite');
+      tx.objectStore(STORE_CHANNEL_VERSION_CHAINS).delete(channelKey);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     });
@@ -303,6 +431,27 @@ function normalizeSetId(val: unknown): string | null {
   if (val === null || val === undefined) return null;
   const str = String(val).trim();
   return str.length > 0 ? str : null;
+}
+
+function parseMemberLikeCount(obj: any): number | null {
+  if (!obj || typeof obj !== 'object') return null;
+  const candidates = [
+    obj.members,
+    obj.subscribers,
+    obj.participants_count,
+    obj.members_count,
+    obj.member_count,
+    obj.subscribers_count,
+    obj.data?.members,
+    obj.data?.subscribers,
+    obj.data?.participants_count,
+    obj.data?.members_count,
+  ];
+  for (const c of candidates) {
+    const n = parseViewsCount(c);
+    if (n !== null) return n;
+  }
+  return null;
 }
 
 /**
@@ -370,10 +519,71 @@ export function extractPostVersionHint(post: any): PostVersionHint {
 }
 
 /**
+ * Extracts Set, PSet, mtime/Last-Modified, and member count hints from channel metadata
+ * passed to `openChannelOldVersionsModal(channelName, channelMeta)`.
+ */
+export function extractChannelVersionHint(channelMeta: any): ChannelVersionHint {
+  if (!channelMeta || typeof channelMeta !== 'object') {
+    return { set: null, pset: null, mtimeMs: null, members: null };
+  }
+
+  const propSources = [
+    channelMeta._gosPropAll,
+    channelMeta.prop,
+    channelMeta.propAll,
+    channelMeta.data?.prop,
+    channelMeta.data?.['x-gos-prop-all'],
+    channelMeta['x-gos-prop-all'],
+  ];
+
+  let propSet: string | null = null;
+  let propPset: string | null = null;
+
+  for (const src of propSources) {
+    if (!src) continue;
+    const parsed = parsePropLike(src);
+    if (!propSet) {
+      propSet = normalizeSetId(parsed['x-gos-set'] ?? parsed['set']);
+    }
+    if (!propPset) {
+      propPset = normalizeSetId(parsed['x-gos-pset'] ?? parsed['pset']);
+    }
+  }
+
+  const set =
+    normalizeSetId(
+      channelMeta._gosSet ??
+        channelMeta.set ??
+        channelMeta['x-gos-set'] ??
+        channelMeta.data?.set ??
+        propSet
+    ) ?? null;
+
+  const pset =
+    normalizeSetId(
+      channelMeta._gosPset ??
+        channelMeta.pset ??
+        channelMeta['x-gos-pset'] ??
+        channelMeta.data?.pset ??
+        propPset
+    ) ?? null;
+
+  const mtimeMs =
+    parseTimestampMs(channelMeta._gosLastModified) ??
+    parseTimestampMs(channelMeta.mtime) ??
+    parseTimestampMs(channelMeta.data?.mtime) ??
+    null;
+
+  const members = parseMemberLikeCount(channelMeta);
+
+  return { set, pset, mtimeMs, members };
+}
+
+/**
  * Indexes cached version nodes by their `set` ID while preserving strict Set -> PSet chain integrity.
  */
 export function indexCachedVersionsBySet(
-  cached: CachedPostVersionChain | null
+  cached: { versions?: CachedVersionNode[] } | null
 ): Map<string, CachedVersionNode> {
   const bySet = new Map<string, CachedVersionNode>();
   if (!cached || !Array.isArray(cached.versions)) return bySet;
@@ -438,20 +648,24 @@ export function spliceCachedChainSuffix(
   };
 }
 
-/**
- * Evaluates whether the cached chain can be served immediately without network calls,
- * or whether an incremental rebuild from server HEAD is needed because the post parameter
- * carries a newer Set/PSet (or newer snapshot metadata).
- */
-export function evaluatePostVersionCacheState(
-  cached: CachedPostVersionChain | null,
-  hint: PostVersionHint
+function evaluateVersionChainCacheGeneric(
+  cached: {
+    headSet: string | null;
+    headPset: string | null;
+    isComplete: boolean;
+    versions: CachedVersionNode[];
+  } | null,
+  hint: {
+    set: string | null;
+    pset: string | null;
+    mtimeMs: number | null;
+    metricDiffers: boolean;
+  }
 ): CacheMatchDecision {
   if (!cached || !Array.isArray(cached.versions) || cached.versions.length === 0) {
     return 'miss';
   }
 
-  // Incomplete cached chain must resume to fetch missing older tail (while still reusing cached nodes)
   if (!cached.isComplete) {
     return 'needs-rebuild';
   }
@@ -466,16 +680,11 @@ export function evaluatePostVersionCacheState(
     parseTimestampMs(head?.propAll?.mtime) ??
     parseTimestampMs(head?.fetchedAt);
 
-  const headViews =
-    parseViewsCount(head?.data?.views) ??
-    parseViewsCount(head?.data?.data?.views);
-
-  // Check if incoming post looks strictly fresher in mtime or views
   const paramLooksNewerByMeta =
     (hint.mtimeMs !== null && headMtimeMs !== null && hint.mtimeMs > headMtimeMs + 1000) ||
-    (hint.views !== null && headViews !== null && hint.views > headViews);
+    hint.metricDiffers;
 
-  // 1) If parameter supplies an explicit Set ID
+  // 1) Explicit Set ID provided
   if (hint.set !== null) {
     if (hint.set === headSet) {
       if (hint.pset !== null && headPset !== null && hint.pset !== headPset) {
@@ -484,39 +693,78 @@ export function evaluatePostVersionCacheState(
       return paramLooksNewerByMeta ? 'needs-rebuild' : 'exact-hit';
     }
 
-    // Check if the incoming post card is an OLDER snapshot already contained inside our newer cached chain
     const inChain = cached.versions.some((v) => normalizeSetId(v.set) === hint.set);
     if (inChain && !paramLooksNewerByMeta) {
       return 'cache-is-newer';
     }
-
-    // Genuinely new Set -> rebuild the new prefix
     return 'needs-rebuild';
   }
 
-  // 2) If parameter supplies PSet (common on Listen/Search post cards via `post.prop['x-gos-pset']`)
+  // 2) Parent Set ID (PSet) provided
   if (hint.pset !== null) {
     if (hint.pset === headPset) {
       return paramLooksNewerByMeta ? 'needs-rebuild' : 'exact-hit';
     }
 
-    // If hint.pset matches the cached head's OWN `set`, the incoming post is strictly 1 version newer!
     if (hint.pset === headSet) {
       return 'needs-rebuild';
     }
 
-    // If hint.pset is an older ancestor already in our chain AND metadata isn't newer, cached chain is already ahead
     const isOlderCachedAncestor = cached.versions.some(
-      (v, idx) => idx > 0 && (normalizeSetId(v.pset) === hint.pset || normalizeSetId(v.set) === hint.pset)
+      (v, idx) =>
+        idx > 0 &&
+        (normalizeSetId(v.pset) === hint.pset || normalizeSetId(v.set) === hint.pset)
     );
     if (isOlderCachedAncestor && !paramLooksNewerByMeta) {
       return 'cache-is-newer';
     }
 
-    // New PSet not matching our cached head -> rebuild new prefix
     return 'needs-rebuild';
   }
 
-  // 3) No Set/PSet hint on parameter at all: verify against server head (1 request, reuses entire cached suffix)
+  // 3) No Set/PSet hint on parameter -> verify server HEAD (1 request, reuses cached tail)
   return 'needs-rebuild';
+}
+
+/**
+ * Evaluates whether a cached post version chain can be served immediately without network calls.
+ */
+export function evaluatePostVersionCacheState(
+  cached: CachedPostVersionChain | null,
+  hint: PostVersionHint
+): CacheMatchDecision {
+  const head = cached?.versions?.[0];
+  const headViews =
+    parseViewsCount(head?.data?.views) ??
+    parseViewsCount(head?.data?.data?.views);
+  const metricDiffers =
+    hint.views !== null && headViews !== null && hint.views > headViews;
+
+  return evaluateVersionChainCacheGeneric(cached, {
+    set: hint.set,
+    pset: hint.pset,
+    mtimeMs: hint.mtimeMs,
+    metricDiffers,
+  });
+}
+
+/**
+ * Evaluates whether a cached channel profile version chain can be served immediately without network calls.
+ * Note: channel members can both increase AND decrease, so any member count delta triggers incremental sync.
+ */
+export function evaluateChannelVersionCacheState(
+  cached: CachedChannelVersionChain | null,
+  hint: ChannelVersionHint
+): CacheMatchDecision {
+  const head = cached?.versions?.[0];
+  const headMembers = parseMemberLikeCount(head?.data);
+  const metricDiffers =
+    hint.members !== null && headMembers !== null && hint.members !== headMembers;
+
+  return evaluateVersionChainCacheGeneric(cached, {
+    set: hint.set,
+    pset: hint.pset,
+    mtimeMs: hint.mtimeMs,
+    metricDiffers,
+  });
 }
