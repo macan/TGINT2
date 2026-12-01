@@ -157,7 +157,16 @@ import {
   batchSaveFreshnessMetaIndexedDB,
   type ListenFreshnessMetaRecord
 } from "./utils/indexedDbPosts";
+import {
+  getCachedPostVersionChain,
+  saveCachedPostVersionChain,
+  extractPostVersionHint,
+  evaluatePostVersionCacheState,
+  indexCachedVersionsBySet,
+  spliceCachedChainSuffix,
+} from "./utils/indexedDbPostVersions";
 const AutoClassDistributionChart = defineAsyncComponent(() => import("./components/AutoClassDistributionChart.vue"));
+const PostViewsChartTab = defineAsyncComponent(() => import("./components/versionHistory/PostViewsChartTab.vue"));
 const TypesTab = defineAsyncComponent(() => import("./components/TypesTab.vue"));
 const ArticleReaderView = defineAsyncComponent(() => import("./components/ArticleReaderView.vue"));
 const ChannelAnalyticsWrapper = defineAsyncComponent(() => import("./components/ChannelAnalyticsWrapper.vue"));
@@ -468,8 +477,9 @@ const isFetchingOldVersions = ref(false);
 const oldVersionsError = ref("");
 const oldVersionsList = ref<VersionItem[]>([]);
 const oldVersionsPostKey = ref("");
+const oldVersionsSourcePost = ref<any>(null);
 const isChannelVersionHistory = ref(false);
-const oldVersionsActiveTab = ref<"textDiff" | "jsonDiff" | "inspector">("textDiff");
+const oldVersionsActiveTab = ref<"textDiff" | "jsonDiff" | "inspector" | "viewsChart">("textDiff");
 const selectedVersionAIndex = ref(0);
 const selectedVersionBIndex = ref(0);
 const singleVersionIndex = ref(0);
@@ -497,15 +507,45 @@ const parsePropAllHeader = (headerVal: string | null): any => {
   }
 };
 
+let oldVersionsRequestSeq = 0;
+
 const fetchOldVersions = async (
   post: any,
-  onProgress?: (results: VersionItem[]) => void
+  onProgress?: (results: VersionItem[]) => void,
+  options?: { forceRefresh?: boolean }
 ): Promise<VersionItem[]> => {
-  const postId = post.key || post.id || post.data?.id;
+  const postId = String(post.key || post.id || post.data?.id || "").trim();
   if (!postId) throw new Error("Post ID is missing.");
 
+  const cachedChain = await getCachedPostVersionChain(postId);
+  const paramHint = extractPostVersionHint(post);
+  const cacheDecision = options?.forceRefresh
+    ? "needs-rebuild"
+    : evaluatePostVersionCacheState(cachedChain, paramHint);
+
+  // Instant zero-network hit when cached Set/PSet chain is complete and up to date
+  if (
+    (cacheDecision === "exact-hit" || cacheDecision === "cache-is-newer") &&
+    cachedChain &&
+    cachedChain.versions.length > 0
+  ) {
+    const cachedResults: VersionItem[] = cachedChain.versions.map((v, idx) => ({
+      versionIndex: idx + 1,
+      set: v.set,
+      pset: v.pset,
+      propAll: v.propAll,
+      data: v.data,
+      fetchedAt: v.fetchedAt,
+    }));
+    if (onProgress) onProgress(cachedResults);
+    return cachedResults;
+  }
+
+  // Incremental prefix rebuild + intact Set->PSet tail splice (or full fetch on cache miss)
+  const cachedBySet = indexCachedVersionsBySet(cachedChain);
   const results: VersionItem[] = [];
-  const fetchedSet = new Set<string>();
+  const visitedSets = new Set<string>();
+  let chainCompleted = true;
 
   // 1. call http endpoint https://i.gogingko.net/api/v1/v/telegram-post/POST_ID with header 'x-gos-intent: 13'
   const url = `https://i.gogingko.net/api/v1/v/telegram-post/${encodeURIComponent(postId)}?_t=${Date.now()}`;
@@ -518,8 +558,39 @@ const fetchOldVersions = async (
     headers["x-gos-token"] = loginToken.value;
   }
 
-  const res1 = await fetch(url, { headers });
+  let res1: Response;
+  try {
+    res1 = await fetch(url, { headers });
+  } catch (networkErr) {
+    // Graceful fallback to cached chain if offline or transient network failure
+    if (cachedChain && cachedChain.versions.length > 0) {
+      const fallbackList: VersionItem[] = cachedChain.versions.map((v, idx) => ({
+        versionIndex: idx + 1,
+        set: v.set,
+        pset: v.pset,
+        propAll: v.propAll,
+        data: v.data,
+        fetchedAt: v.fetchedAt,
+      }));
+      if (onProgress) onProgress(fallbackList);
+      return fallbackList;
+    }
+    throw networkErr;
+  }
+
   if (!res1.ok) {
+    if (cachedChain && cachedChain.versions.length > 0) {
+      const fallbackList: VersionItem[] = cachedChain.versions.map((v, idx) => ({
+        versionIndex: idx + 1,
+        set: v.set,
+        pset: v.pset,
+        propAll: v.propAll,
+        data: v.data,
+        fetchedAt: v.fetchedAt,
+      }));
+      if (onProgress) onProgress(fallbackList);
+      return fallbackList;
+    }
     throw new Error(`Failed to fetch version history (HTTP ${res1.status})`);
   }
 
@@ -527,16 +598,15 @@ const fetchOldVersions = async (
   const body1 = await res1.json();
 
   // 3. parse response headers: 'x-gos-set' and 'x-gos-prop-all'
-  console.log(Object.fromEntries(res1.headers.entries()));
   const set1 = res1.headers.get("x-gos-set");
   const propAllHeader1 = res1.headers.get("x-gos-prop-all");
   const propAll1 = parsePropAllHeader(propAllHeader1);
   const pset1 = propAll1["x-gos-pset"] || propAll1["pset"] || null;
-  const lastModified = res1.headers.get('Last-Modified');
+  const lastModified = res1.headers.get("Last-Modified");
 
-  // 4. add 'x-gos-set' value to fetched set
+  // 4. add 'x-gos-set' value to visited set
   if (set1) {
-    fetchedSet.add(set1);
+    visitedSets.add(set1);
   }
 
   results.push({
@@ -548,14 +618,36 @@ const fetchOldVersions = async (
     fetchedAt: lastModified,
   });
   if (onProgress) onProgress(results);
-  console.log(results);
 
-  // 5. start a loop when 'x-gos-pset' is not in fetched set
-  let currentPset = pset1;
-  let versionCounter = 2;
+  // 5. Walk parent sets (pset) backwards, splicing onto the intact cached Set->PSet tail as soon as a cached set is reached
+  let currentPset: string | null = pset1;
 
-  while (currentPset && !fetchedSet.has(currentPset)) {
-    // 5.1 call endpoint with header 'x-gos-lookup-in-set'
+  while (currentPset && !visitedSets.has(currentPset)) {
+    // Check if the remainder (or an intact sub-chain) is already cached in IndexedDB
+    if (cachedBySet.has(currentPset)) {
+      const spliced = spliceCachedChainSuffix(currentPset, cachedBySet, visitedSets);
+      for (const node of spliced.nodes) {
+        results.push({
+          versionIndex: results.length + 1,
+          set: node.set,
+          pset: node.pset,
+          propAll: node.propAll,
+          data: node.data,
+          fetchedAt: node.fetchedAt,
+        });
+      }
+      if (onProgress) onProgress(results);
+
+      if (spliced.reachedEnd) {
+        currentPset = null;
+        break;
+      }
+      // Cached chain was incomplete at the tail -> resume fetching only the missing older tail
+      currentPset = spliced.nextUncachedPset;
+      continue;
+    }
+
+    // 5.1 call endpoint with header 'x-gos-lookup-in-set' for uncached version
     const loopHeaders: Record<string, string> = {
       "x-gos-lookup-in-set": currentPset,
       "Cache-Control": "no-cache, no-store, must-revalidate",
@@ -565,9 +657,18 @@ const fetchOldVersions = async (
       loopHeaders["x-gos-token"] = loginToken.value;
     }
 
-    const loopRes = await fetch(url, { headers: loopHeaders });
+    let loopRes: Response;
+    try {
+      loopRes = await fetch(url, { headers: loopHeaders });
+    } catch (loopErr) {
+      console.warn(`Version loop fetch failed for set ${currentPset}:`, loopErr);
+      chainCompleted = false;
+      break;
+    }
+
     if (!loopRes.ok) {
       console.warn(`Version loop fetch failed for set ${currentPset} (HTTP ${loopRes.status})`);
+      chainCompleted = false;
       break;
     }
 
@@ -579,16 +680,17 @@ const fetchOldVersions = async (
     const loopPropAllHeader = loopRes.headers.get("x-gos-prop-all");
     const loopPropAll = parsePropAllHeader(loopPropAllHeader);
     const nextPset = loopPropAll["x-gos-pset"] || loopPropAll["pset"] || null;
-    const loopLastModified = loopRes.headers.get('Last-Modified');
+    const loopLastModified = loopRes.headers.get("Last-Modified");
 
-    // 5.4 add 'x-gos-set' value to fetched set
+    // 5.4 mark both lookup key and returned set as visited to guard against cycles
+    visitedSets.add(currentPset);
     if (loopSet) {
-      fetchedSet.add(loopSet);
+      visitedSets.add(loopSet);
     }
 
     results.push({
-      versionIndex: versionCounter++,
-      set: loopSet,
+      versionIndex: results.length + 1,
+      set: loopSet || currentPset,
       pset: nextPset,
       propAll: loopPropAll,
       data: loopBody,
@@ -596,13 +698,20 @@ const fetchOldVersions = async (
     });
     if (onProgress) onProgress(results);
 
-    // 5.5 make 'x-gos-pset' the new loop check value
+    // 5.5 advance to next parent set
     currentPset = nextPset;
   }
 
-  // 6. return result array
-  console.log(results);
-  return results;
+  // Strictly re-index 1..N (newest -> oldest) in exact Set->PSet chain order
+  const normalizedResults: VersionItem[] = results.map((item, idx) => ({
+    ...item,
+    versionIndex: idx + 1,
+  }));
+
+  // Persist rebuilt/updated chain to IndexedDB
+  await saveCachedPostVersionChain(postId, normalizedResults, chainCompleted);
+
+  return normalizedResults;
 };
 
 const fetchChannelOldVersions = async (
@@ -698,8 +807,13 @@ const fetchChannelOldVersions = async (
 };
 
 const openChannelOldVersionsModal = async (channelName: string) => {
+  const reqSeq = ++oldVersionsRequestSeq;
   oldVersionsPostKey.value = `@${channelName}`;
+  oldVersionsSourcePost.value = null;
   isChannelVersionHistory.value = true;
+  if (oldVersionsActiveTab.value === "viewsChart") {
+    oldVersionsActiveTab.value = "textDiff";
+  }
   showOldVersionsModal.value = true;
   isFetchingOldVersions.value = true;
   oldVersionsError.value = "";
@@ -710,8 +824,10 @@ const openChannelOldVersionsModal = async (channelName: string) => {
 
   try {
     const list = await fetchChannelOldVersions(channelName, (currentResults) => {
+      if (reqSeq !== oldVersionsRequestSeq) return;
       oldVersionsList.value = [...currentResults];
     });
+    if (reqSeq !== oldVersionsRequestSeq) return;
     oldVersionsList.value = list;
     if (list.length > 1) {
       selectedVersionAIndex.value = list.length - 1;
@@ -721,28 +837,41 @@ const openChannelOldVersionsModal = async (channelName: string) => {
       selectedVersionBIndex.value = 0;
     }
   } catch (err: any) {
+    if (reqSeq !== oldVersionsRequestSeq) return;
     console.error("Failed to load channel old versions:", err);
     oldVersionsError.value = err.message || "Failed to load channel version history.";
   } finally {
-    isFetchingOldVersions.value = false;
+    if (reqSeq === oldVersionsRequestSeq) {
+      isFetchingOldVersions.value = false;
+    }
   }
 };
 
-const openOldVersionsModal = async (post: any) => {
+const loadPostOldVersions = async (post: any, forceRefresh = false) => {
+  const reqSeq = ++oldVersionsRequestSeq;
   oldVersionsPostKey.value = post.key || post.id || post.data?.id || "Unknown";
+  oldVersionsSourcePost.value = post;
   isChannelVersionHistory.value = false;
   showOldVersionsModal.value = true;
   isFetchingOldVersions.value = true;
   oldVersionsError.value = "";
-  oldVersionsList.value = [];
-  selectedVersionAIndex.value = 0;
-  selectedVersionBIndex.value = 0;
-  singleVersionIndex.value = 0;
+  if (!forceRefresh) {
+    oldVersionsList.value = [];
+    selectedVersionAIndex.value = 0;
+    selectedVersionBIndex.value = 0;
+    singleVersionIndex.value = 0;
+  }
 
   try {
-    const list = await fetchOldVersions(post, (currentResults) => {
-      oldVersionsList.value = [...currentResults];
-    });
+    const list = await fetchOldVersions(
+      post,
+      (currentResults) => {
+        if (reqSeq !== oldVersionsRequestSeq) return;
+        oldVersionsList.value = [...currentResults];
+      },
+      { forceRefresh }
+    );
+    if (reqSeq !== oldVersionsRequestSeq) return;
     oldVersionsList.value = list;
     if (list.length > 1) {
       selectedVersionAIndex.value = list.length - 1;
@@ -751,12 +880,27 @@ const openOldVersionsModal = async (post: any) => {
       selectedVersionAIndex.value = 0;
       selectedVersionBIndex.value = 0;
     }
+    if (singleVersionIndex.value >= list.length) {
+      singleVersionIndex.value = 0;
+    }
   } catch (err: any) {
+    if (reqSeq !== oldVersionsRequestSeq) return;
     console.error("Failed to load old versions:", err);
     oldVersionsError.value = err.message || "Failed to load version history.";
   } finally {
-    isFetchingOldVersions.value = false;
+    if (reqSeq === oldVersionsRequestSeq) {
+      isFetchingOldVersions.value = false;
+    }
   }
+};
+
+const openOldVersionsModal = async (post: any) => {
+  await loadPostOldVersions(post, false);
+};
+
+const refreshCurrentPostVersions = async () => {
+  if (isChannelVersionHistory.value || !oldVersionsSourcePost.value || isFetchingOldVersions.value) return;
+  await loadPostOldVersions(oldVersionsSourcePost.value, true);
 };
 
 const getPostMessageText = (data: any): string => {
@@ -20617,10 +20761,10 @@ onUnmounted(() => {
         <Teleport to="body">
           <div
             v-if="showOldVersionsModal"
-            class="fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-5 md:p-8 bg-black/75 backdrop-blur-md transition-all animate-in fade-in duration-200"
+            class="fixed inset-0 z-[9999] flex items-center justify-center p-2 sm:p-3 md:p-4 bg-black/75 backdrop-blur-md transition-all animate-in fade-in duration-200"
           >
             <div
-              class="w-full max-w-5xl h-[90vh] max-h-[90vh] bg-white dark:bg-gray-850 rounded-3xl border border-gray-200 dark:border-gray-700/80 shadow-2xl flex flex-col overflow-hidden my-auto"
+              class="w-full max-w-7xl h-[94vh] max-h-[94vh] bg-white dark:bg-gray-850 rounded-3xl border border-gray-200 dark:border-gray-700/80 shadow-2xl flex flex-col overflow-hidden my-auto"
             >
             <!-- Modal Header -->
             <div
@@ -20664,7 +20808,7 @@ onUnmounted(() => {
                   <button
                     @click="oldVersionsActiveTab = 'textDiff'"
                     :class="[
-                      'px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 cursor-pointer',
+                      'px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0',
                       oldVersionsActiveTab === 'textDiff'
                         ? 'bg-white dark:bg-gray-800 text-amber-600 dark:text-amber-400 shadow-xs'
                         : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
@@ -20677,7 +20821,7 @@ onUnmounted(() => {
                   <button
                     @click="oldVersionsActiveTab = 'jsonDiff'"
                     :class="[
-                      'px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 cursor-pointer',
+                      'px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0',
                       oldVersionsActiveTab === 'jsonDiff'
                         ? 'bg-white dark:bg-gray-800 text-amber-600 dark:text-amber-400 shadow-xs'
                         : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
@@ -20690,7 +20834,7 @@ onUnmounted(() => {
                   <button
                     @click="oldVersionsActiveTab = 'inspector'"
                     :class="[
-                      'px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 cursor-pointer',
+                      'px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0',
                       oldVersionsActiveTab === 'inspector'
                         ? 'bg-white dark:bg-gray-800 text-amber-600 dark:text-amber-400 shadow-xs'
                         : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
@@ -20699,7 +20843,31 @@ onUnmounted(() => {
                     <FileText class="w-3.5 h-3.5" />
                     <span>Version List</span>
                   </button>
+
+                  <button
+                    v-if="!isChannelVersionHistory"
+                    @click="oldVersionsActiveTab = 'viewsChart'"
+                    :class="[
+                      'px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0',
+                      oldVersionsActiveTab === 'viewsChart'
+                        ? 'bg-white dark:bg-gray-800 text-amber-600 dark:text-amber-400 shadow-xs'
+                        : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
+                    ]"
+                  >
+                    <TrendingUp class="w-3.5 h-3.5" />
+                    <span>{{ t('diff.viewsChart') }}</span>
+                  </button>
                 </div>
+
+                <button
+                  v-if="!isChannelVersionHistory && oldVersionsSourcePost"
+                  @click="refreshCurrentPostVersions"
+                  :disabled="isFetchingOldVersions"
+                  title="Check for newer versions"
+                  class="p-2 text-gray-500 hover:text-amber-600 dark:text-gray-400 dark:hover:text-amber-400 hover:bg-gray-200/60 dark:hover:bg-gray-700/60 rounded-xl transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <RefreshCw class="w-4 h-4" :class="isFetchingOldVersions ? 'animate-spin' : ''" />
+                </button>
 
                 <button
                   @click="showOldVersionsModal = false"
@@ -20942,6 +21110,15 @@ onUnmounted(() => {
                     </div>
                   </div>
                 </div>
+
+                <!-- Views Trend & Prediction Chart Tab -->
+                <PostViewsChartTab
+                  v-else-if="oldVersionsActiveTab === 'viewsChart' && !isChannelVersionHistory"
+                  :versions="oldVersionsList"
+                  :source-post="oldVersionsSourcePost"
+                  :is-dark="isDark"
+                  @inspect-version="(idx) => { singleVersionIndex = idx; oldVersionsActiveTab = 'inspector'; }"
+                />
               </div>
             </div>
           </div>
