@@ -11061,7 +11061,7 @@ const addToWorkspace = () => {
     }
 
     const m = metadata.value;
-    const username = m.username || m.name || channelName.value;
+    const username = m.username || m.name || currentChannelName.value;
     
     // Check if node already exists
     if (username && workspaceGraph.value.getElementById(username).length > 0) {
@@ -11071,7 +11071,7 @@ const addToWorkspace = () => {
         return;
     }
 
-    const label = m.title || m.name || channelName.value;
+    const label = m.title || m.name || currentChannelName.value;
     
     // Facts array
     const facts = [];
@@ -12743,7 +12743,7 @@ const channelClassification = ref<{
 } | null>(null);
 
 const classifyChannelWithSystemOne = async (targetChannelName?: string) => {
-  const target = targetChannelName || currentChannelName.value || channelName.value;
+  const target = targetChannelName || currentChannelName.value;
   if (!target) return;
   if (posts.value.length <= 10) return;
 
@@ -12789,7 +12789,7 @@ const isFetchingChannelLanguage = ref(false);
 let languageLookupRequestId = 0;
 
 const loadChannelLanguage = async (targetChannel?: string) => {
-  const target = targetChannel || metadata.value?.username || metadata.value?.name || currentChannelName.value || channelName.value;
+  const target = targetChannel || metadata.value?.username || metadata.value?.name || currentChannelName.value;
   if (!target) {
     channelLanguage.value = null;
     return;
@@ -12821,7 +12821,7 @@ const loadChannelLanguage = async (targetChannel?: string) => {
 };
 
 watch(
-  () => metadata.value ? (metadata.value.username || metadata.value.name || currentChannelName.value || channelName.value) : null,
+  () => metadata.value ? (metadata.value.username || metadata.value.name || currentChannelName.value) : null,
   (newTarget) => {
     if (newTarget) {
       loadChannelLanguage(newTarget);
@@ -14307,7 +14307,6 @@ const checkExplorerListenDirectory = () => {
   const targetChannel = (
     metadata.value?.username ||
     currentChannelName.value ||
-    channelName.value ||
     ""
   ).trim();
 
@@ -14323,7 +14322,7 @@ const checkExplorerListenDirectory = () => {
 };
 
 watch(
-  [metadata, channelName, currentChannelName, listenDirectory],
+  [metadata, currentChannelName, listenDirectory],
   () => {
     checkExplorerListenDirectory();
   },
@@ -15479,6 +15478,72 @@ const toggleDark = () => {
   isDark.value = !isDark.value;
 };
 
+const isPrivateChannelTarget = (channelId: string | null | undefined, meta?: any): boolean => {
+  const clean = String(channelId || "").trim().replace(/^@/, "");
+  if (!clean) return false;
+  if (
+    clean.startsWith("-100") ||
+    clean.startsWith("+") ||
+    /^-?\d+$/.test(clean) ||
+    /(?:^|\/)(?:joinchat\/|\+|c\/\d+)/i.test(clean)
+  ) {
+    return true;
+  }
+  if (meta && typeof meta === "object") {
+    if (meta.is_private === true || meta.private === true) return true;
+    const metaHandle = String(meta.username || meta.name || "").trim().replace(/^@/, "");
+    if (
+      metaHandle &&
+      (metaHandle.startsWith("-100") || metaHandle.startsWith("+") || /^-?\d+$/.test(metaHandle))
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const explorerLinkedChannel = computed<{ target: string; displayLabel: string } | null>(() => {
+  const meta = metadata.value;
+  if (!meta || !isPrivateChannelTarget(currentChannelName.value, meta)) {
+    return null;
+  }
+  const raw = meta.linked_channel;
+  if (raw === null || raw === undefined || raw === false || raw === 0) {
+    return null;
+  }
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw === 0) return null;
+    const str = String(raw);
+    return { target: str, displayLabel: str };
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim().replace(/^@/, "");
+    if (!trimmed || trimmed === "0" || trimmed.toLowerCase() === "null" || trimmed.toLowerCase() === "none") {
+      return null;
+    }
+    return { target: trimmed, displayLabel: trimmed };
+  }
+  if (typeof raw === "object") {
+    const candidate = raw.username ?? raw.id ?? raw.channel ?? raw.name;
+    if (candidate === null || candidate === undefined || candidate === "" || candidate === 0) {
+      return null;
+    }
+    const target = String(candidate).trim().replace(/^@/, "");
+    if (!target || target === "0") return null;
+    const displayLabel = String(raw.title || raw.username || target).trim();
+    return { target, displayLabel };
+  }
+  return null;
+});
+
+const exploreLinkedChannel = () => {
+  if (!explorerLinkedChannel.value) return;
+  const target = explorerLinkedChannel.value.target;
+  if (!target) return;
+  channelName.value = target;
+  searchChannel();
+};
+
 const isScrapingDisabled = ref(false);
 const isRepeatScheduleMode = ref(false);
 let longPressTimer: ReturnType<typeof setTimeout> | null = null;
@@ -15505,7 +15570,13 @@ const handleScrapeClick = async () => {
 };
 
 const scheduleScrape = async () => {
-  if (!currentChannelName.value || isScrapingDisabled.value) return;
+  if (
+    !currentChannelName.value ||
+    isScrapingDisabled.value ||
+    isPrivateChannelTarget(currentChannelName.value, metadata.value)
+  ) {
+    return;
+  }
   try {
     const headers: Record<string, string> = {};
     if (loginToken.value) {
@@ -15525,7 +15596,9 @@ const scheduleScrape = async () => {
 
     isScrapingDisabled.value = true;
     setTimeout(() => {
-      isScrapingDisabled.value = false;
+      if (!isPrivateChannelTarget(currentChannelName.value, metadata.value)) {
+        isScrapingDisabled.value = false;
+      }
     }, 5000);
   } catch (err: any) {
     console.warn("Failed to schedule scrape:", err);
@@ -15533,7 +15606,13 @@ const scheduleScrape = async () => {
 };
 
 const scheduleScrapeRepeatly = async () => {
-  if (!currentChannelName.value || isScrapingDisabled.value) return;
+  if (
+    !currentChannelName.value ||
+    isScrapingDisabled.value ||
+    isPrivateChannelTarget(currentChannelName.value, metadata.value)
+  ) {
+    return;
+  }
   try {
     const headers: Record<string, string> = {};
     if (loginToken.value) {
@@ -15557,7 +15636,9 @@ const scheduleScrapeRepeatly = async () => {
 
     isScrapingDisabled.value = true;
     setTimeout(() => {
-      isScrapingDisabled.value = false;
+      if (!isPrivateChannelTarget(currentChannelName.value, metadata.value)) {
+        isScrapingDisabled.value = false;
+      }
     }, 5000);
   } catch (err: any) {
     console.warn("Failed to schedule scrape repeatly:", err);
@@ -17065,11 +17146,7 @@ const searchChannel = async () => {
     isNumName.value = false;
   }
 
-  if (name.startsWith('-100') || name.startsWith('+')) {
-    isScrapingDisabled.value = true;
-  } else {
-    isScrapingDisabled.value = false;
-  }
+  isScrapingDisabled.value = isPrivateChannelTarget(name);
 
   try {
     let metaRes = await fetch(
@@ -17085,6 +17162,19 @@ const searchChannel = async () => {
         { signal: abortSignal }
       );
       if (currentReqId !== explorerRequestId) return;
+    } else if (metaRes.status === 404 && isNumName.value && !name.startsWith('-100') && !name.startsWith('-')) {
+      const prefixedName = `-100${name}`;
+      const prefixedRes = await fetch(
+        `https://i.gogingko.net/api/v1/v/telegram-channel/${prefixedName}`,
+        { signal: abortSignal }
+      );
+      if (currentReqId !== explorerRequestId) return;
+      if (prefixedRes.ok) {
+        name = prefixedName;
+        currentChannelName.value = name;
+        isScrapingDisabled.value = true;
+        metaRes = prefixedRes;
+      }
     }
     // try to lookup the resolve cache, even metaRes.stats is ok
     const resolveRes = await fetch(`https://i.gogingko.net/api/v1/z/test2/dict_tg_resolve/${name}`, { signal: abortSignal });
@@ -17095,6 +17185,7 @@ const searchChannel = async () => {
       if (data.state == 0 && data.gso?.result) {
         name = data.gso.result;
         currentChannelName.value = name;
+        isScrapingDisabled.value = isPrivateChannelTarget(name);
         metaRes = await fetch(
           `https://i.gogingko.net/api/v1/v/telegram-channel/${name}`,
           { signal: abortSignal }
@@ -17230,6 +17321,7 @@ const searchChannel = async () => {
         if (isNumName.value && !name.startsWith('-100')) {
           name = `-100${name}`;
           currentChannelName.value = name;
+          isScrapingDisabled.value = true;
           postsRes = await fetch(
             `https://i.gogingko.net/api/v1/last/${name}?n=25`, {
               headers: {
@@ -17253,6 +17345,7 @@ const searchChannel = async () => {
             if (data.state == 0 && data.gso?.result) {
               name = data.gso.result;
               currentChannelName.value = name;
+              isScrapingDisabled.value = isPrivateChannelTarget(name, metadata.value);
               postsRes = await fetch(
                 `https://i.gogingko.net/api/v1/last/${name}?n=25`, {
                   headers: {
@@ -17297,10 +17390,16 @@ const searchChannel = async () => {
       }
 
       await nextTick();
+      const isPrivateExplorerChannel = isPrivateChannelTarget(currentChannelName.value, metadata.value);
+      if (isPrivateExplorerChannel) {
+        isScrapingDisabled.value = true;
+      }
       if (
         posts.value.length > 0 &&
         isLoginTokenValid.value &&
-        postsTimelineStats.value?.isDelayed
+        postsTimelineStats.value?.isDelayed &&
+        !isPrivateExplorerChannel &&
+        !isScrapingDisabled.value
       ) {
         toastMessage.value = `Activity lagging. Automatically scheduled once for ${currentChannelName.value}.`;
         toastType.value = "info";
@@ -22497,8 +22596,36 @@ onUnmounted(() => {
                     class="font-bold text-xs mb-3 flex items-center gap-2 tracking-wide"
                     :class="currentChannelName.startsWith('-100') ? 'text-amber-600 dark:text-amber-400' : 'text-teal-600 dark:text-teal-400'"
                   >
-                    <span>@{{ metadata.username || metadata.name || channelName }}</span>
+                    <span>@{{ metadata.username || metadata.name || currentChannelName }}</span>
                   </p>
+
+                  <!-- Linked Chat Group Flag / Quick Explore (Private Channels with linked_channel) -->
+                  <div v-if="explorerLinkedChannel" class="mb-3.5">
+                    <button
+                      type="button"
+                      @click="exploreLinkedChannel"
+                      class="group w-full flex items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl bg-gradient-to-r from-indigo-50/95 via-violet-50/80 to-indigo-50/70 hover:from-indigo-100 hover:to-violet-100/90 dark:from-indigo-950/55 dark:via-violet-950/40 dark:to-indigo-950/45 dark:hover:from-indigo-900/65 dark:hover:to-violet-900/55 border border-indigo-200/90 dark:border-indigo-700/60 text-left transition-all duration-200 cursor-pointer shadow-3xs hover:shadow-xs"
+                      :title="t('explorer.exploreLinkedChatGroup', { channel: explorerLinkedChannel.displayLabel })"
+                    >
+                      <div class="flex items-center gap-2.5 min-w-0">
+                        <div class="w-7 h-7 rounded-lg bg-indigo-100 dark:bg-indigo-900/70 border border-indigo-200/80 dark:border-indigo-700/60 flex items-center justify-center shrink-0 text-indigo-600 dark:text-indigo-300 group-hover:scale-105 transition-transform">
+                          <MessageSquare class="h-3.5 w-3.5" />
+                        </div>
+                        <div class="min-w-0">
+                          <div class="text-[10px] font-black uppercase tracking-wider text-indigo-600 dark:text-indigo-400 leading-tight">
+                            {{ t('explorer.linkedChatGroup') }}
+                          </div>
+                          <div class="text-xs font-bold font-mono text-gray-800 dark:text-gray-100 truncate leading-snug mt-0.5">
+                            {{ explorerLinkedChannel.displayLabel }}
+                          </div>
+                        </div>
+                      </div>
+                      <div class="flex items-center gap-1 shrink-0 text-[11px] font-bold text-indigo-600 dark:text-indigo-300 group-hover:text-indigo-700 dark:group-hover:text-indigo-200">
+                        <span>{{ t('explorer.exploreLinkedAction') }}</span>
+                        <ChevronRight class="h-3.5 w-3.5 transition-transform duration-200 group-hover:translate-x-0.5" />
+                      </div>
+                    </button>
+                  </div>
 
                   <!-- Channel Classification Badge (SystemOne AI) & Channel Language Tag Div -->
                   <div v-if="channelClassification || isClassifyingChannel || channelLanguage || isFetchingChannelLanguage" class="mb-4 flex items-center gap-2 flex-wrap">
@@ -22556,21 +22683,21 @@ onUnmounted(() => {
                       <Layout class="h-3.5 w-3.5 text-teal-500" />
                       <span>{{ t('explorer.workspace') }}</span>
                     </button>
-                    <button @click="searchOnGoogle(metadata.username || metadata.name || channelName)" class="flex items-center gap-1.5 px-3 py-1.5 bg-blue-50 hover:bg-blue-100 dark:bg-blue-950/50 dark:hover:bg-blue-900/60 text-blue-700 dark:text-blue-300 rounded-xl border border-blue-200 dark:border-blue-800/60 text-xs font-bold transition-all cursor-pointer shadow-3xs" title="Google">
+                    <button @click="searchOnGoogle(metadata.username || metadata.name || currentChannelName)" class="flex items-center gap-1.5 px-3 py-1.5 bg-blue-50 hover:bg-blue-100 dark:bg-blue-950/50 dark:hover:bg-blue-900/60 text-blue-700 dark:text-blue-300 rounded-xl border border-blue-200 dark:border-blue-800/60 text-xs font-bold transition-all cursor-pointer shadow-3xs" title="Google">
                       <Globe class="h-3.5 w-3.5 text-blue-500" />
                       <span>Google</span>
                     </button>
                     <a
-                      :href="`https://t.me/${getCleanHandle(metadata.username || metadata.name || channelName)}`"
+                      :href="`https://t.me/${getCleanHandle(metadata.username || metadata.name || currentChannelName)}`"
                       target="_blank"
                       rel="noopener noreferrer"
                       class="flex items-center gap-1.5 px-3 py-1.5 bg-sky-50 hover:bg-sky-100 dark:bg-sky-950/50 dark:hover:bg-sky-900/60 text-sky-700 dark:text-sky-300 rounded-xl border border-sky-200 dark:border-sky-800/60 text-xs font-bold transition-all cursor-pointer shadow-3xs no-underline"
-                      :title="`Open https://t.me/${getCleanHandle(metadata.username || metadata.name || channelName)} in Telegram`"
+                      :title="`Open https://t.me/${getCleanHandle(metadata.username || metadata.name || currentChannelName)} in Telegram`"
                     >
                       <Send class="h-3.5 w-3.5 text-sky-500" />
                       <span>TG</span>
                     </a>
-                    <button @click="openChannelOldVersionsModal(metadata.username || metadata.name || channelName, metadata)" class="flex items-center gap-1.5 px-3 py-1.5 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/50 dark:hover:bg-amber-900/60 text-amber-700 dark:text-amber-300 rounded-xl border border-amber-200 dark:border-amber-800/60 text-xs font-bold transition-all cursor-pointer shadow-3xs" :title="t('explorer.oldVersions')">
+                    <button @click="openChannelOldVersionsModal(metadata.username || metadata.name || currentChannelName, metadata)" class="flex items-center gap-1.5 px-3 py-1.5 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/50 dark:hover:bg-amber-900/60 text-amber-700 dark:text-amber-300 rounded-xl border border-amber-200 dark:border-amber-800/60 text-xs font-bold transition-all cursor-pointer shadow-3xs" :title="t('explorer.oldVersions')">
                       <History class="h-3.5 w-3.5 text-amber-500" />
                       <span>{{ t('explorer.oldVersions') }}</span>
                     </button>
@@ -22653,7 +22780,7 @@ onUnmounted(() => {
                         <template v-else>
                           <button
                             type="button"
-                            @click="addChannelToListenDirectory(metadata.title || channelName, metadata.username || channelName)"
+                            @click="addChannelToListenDirectory(metadata.title || currentChannelName, metadata.username || currentChannelName)"
                             class="px-2.5 py-1 rounded-xl text-[11px] font-bold bg-teal-600 hover:bg-teal-500 text-white flex items-center gap-1 transition-all shadow-3xs cursor-pointer"
                             :title="t('search.addToListenDirectory')"
                           >
@@ -22794,7 +22921,7 @@ onUnmounted(() => {
                       </span>
                       <button
                         type="button"
-                        @click="openAddChannelModalWithDetails(metadata.title || channelName, metadata.username || channelName)"
+                        @click="openAddChannelModalWithDetails(metadata.title || currentChannelName, metadata.username || currentChannelName)"
                         class="text-teal-600 dark:text-teal-400 hover:underline font-bold cursor-pointer"
                         :title="t('explorer.addToListenManually')"
                       >
@@ -24771,8 +24898,8 @@ onUnmounted(() => {
                     :posts="visibleFilteredPosts"
                     :has-more="hasMorePosts || postsRenderLimit < filteredPosts.length"
                     :is-loading-more="isLoadingMore"
-                    :channel-name="channelName || ''"
-                    :channel-title="metadata?.title || metadata?.name || channelName || ''"
+                    :channel-name="currentChannelName || ''"
+                    :channel-title="metadata?.title || metadata?.name || currentChannelName || ''"
                     :channel-avatar="(metadata?.photo && metadata.photo.startsWith('data:')) ? metadata.photo : (metadata?.avatar || metadata?.photo)"
                     :metadata="metadata"
                     :get-safe-post-content="getSafePostContent"
@@ -24791,7 +24918,7 @@ onUnmounted(() => {
                 <div v-else-if="viewMode === 'analytics'" class="pb-12">
                   <ChannelAnalyticsWrapper
                     :posts="posts"
-                    :channel-name="channelName || currentChannelName || ''"
+                    :channel-name="currentChannelName || ''"
                     :metadata="metadata"
                     :is-dark="isDark"
                     @open-post-modal="openPostModal"
@@ -26214,7 +26341,7 @@ onUnmounted(() => {
                           class="text-sm font-extrabold text-gray-900 dark:text-white hover:text-teal-600 dark:hover:text-teal-400 transition-colors text-left truncate max-w-[220px]"
                           @click="searchXUser(selectedPost.data?.author || selectedPost.data?.user || metadata?.name)"
                         >
-                          {{ selectedPost.data?.author || selectedPost.data?.user || metadata?.title || metadata?.name || channelName }}
+                          {{ selectedPost.data?.author || selectedPost.data?.user || metadata?.title || metadata?.name || currentChannelName }}
                         </button>
                         <span
                           v-if="getToolName(selectedPost)"
