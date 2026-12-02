@@ -158,6 +158,170 @@ Output MUST be a valid JSON array of clusters:
   }
 });
 
+// Explorer Feed Briefing summarization using gemini-3.1-flash-lite
+app.all('/api/gemini/briefing', async (req, res) => {
+  res.header('Allow', 'POST, HEAD, OPTIONS');
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
+  if (req.method === 'HEAD') {
+    return res.status(200).end();
+  }
+  if (req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  try {
+    const {
+      channelName,
+      channelTitle,
+      posts: rawPosts,
+      language = 'en',
+      apiKey: customKey,
+    } = req.body || {};
+
+    const ai = getGeminiClient(customKey);
+    if (!ai) {
+      return res.status(400).json({
+        error: 'Gemini API key is not configured. Provide a Gemini API key or use the local neural model.',
+      });
+    }
+
+    if (!Array.isArray(rawPosts) || rawPosts.length === 0) {
+      return res.status(400).json({ error: 'No posts provided for briefing.' });
+    }
+
+    const inputPosts = rawPosts
+      .slice(0, 45)
+      .map((p: any, idx: number) => ({
+        index: typeof p?.index === 'number' ? p.index : idx,
+        date: p?.date ? String(p.date) : '',
+        views: typeof p?.views === 'number' ? p.views : undefined,
+        forwards: typeof p?.forwards === 'number' ? p.forwards : undefined,
+        text: String(p?.text || '').replace(/\s+/g, ' ').trim().slice(0, 600),
+      }))
+      .filter((p) => p.text.length > 0);
+
+    if (inputPosts.length === 0) {
+      return res.status(400).json({ error: 'No textual content found in posts.' });
+    }
+
+    const langMap: Record<string, string> = {
+      en: 'English',
+      'zh-CN': 'Simplified Chinese',
+      'zh-TW': 'Traditional Chinese',
+      es: 'Spanish',
+      ja: 'Japanese',
+      ru: 'Russian',
+    };
+    const targetLanguage = langMap[String(language)] || 'English';
+    const channelLabel = String(channelTitle || channelName || 'this Telegram channel').slice(0, 120);
+
+    const systemInstruction = `You are a concise, high-signal intelligence editor writing an executive briefing for the Telegram channel "${channelLabel}".
+Write the primary output fields strictly in ${targetLanguage}.
+Rules:
+1. Ground every claim strictly in the provided posts. Never fabricate events, numbers, or names.
+2. "headline": One crisp editorial headline (8–16 words) capturing the central narrative across the fetched posts.
+3. "overview": A cohesive 2–3 sentence summary covering the main developments and trajectory of the feed.
+4. "keyTakeaways": 3 to 5 distinct, high-value bullet takeaways (each 1 concise sentence, non-redundant). For each takeaway, provide:
+   - "point": the concise factual takeaway
+   - "topic": a short 1–3 word topic label
+   - "postIndices": 1 to 3 exact integer "index" values from the input posts that support this takeaway.
+5. "dominantThemes": 3 to 5 concise recurring subjects, entities, or themes (each 1–3 words).
+6. "tone": A brief 2–4 word editorial tone label (e.g., "Analytical & technical", "Breaking news", "Community updates").
+7. Bilingual Chinese translation: Whenever "headline", "overview", or a takeaway's "point"/"topic" is NOT written in Chinese (e.g., English, Russian, Japanese, Spanish, Arabic, etc.), ALSO provide a natural, accurate Simplified Chinese translation in "headlineZh", "overviewZh", "pointZh", and "topicZh". If the primary text is already written in Chinese, set the corresponding "*Zh" field to an empty string "".`;
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-3.1-flash-lite',
+      contents: [
+        {
+          role: 'user',
+          parts: [{ text: JSON.stringify({ channel: channelLabel, posts: inputPosts }) }],
+        },
+      ],
+      config: {
+        systemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            headline: { type: Type.STRING },
+            headlineZh: { type: Type.STRING },
+            overview: { type: Type.STRING },
+            overviewZh: { type: Type.STRING },
+            keyTakeaways: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  point: { type: Type.STRING },
+                  pointZh: { type: Type.STRING },
+                  topic: { type: Type.STRING },
+                  topicZh: { type: Type.STRING },
+                  postIndices: {
+                    type: Type.ARRAY,
+                    items: { type: Type.INTEGER },
+                  },
+                },
+                required: ['point', 'pointZh', 'topic', 'topicZh', 'postIndices'],
+              },
+            },
+            dominantThemes: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
+            tone: { type: Type.STRING },
+          },
+          required: ['headline', 'headlineZh', 'overview', 'overviewZh', 'keyTakeaways', 'dominantThemes', 'tone'],
+        },
+      },
+    });
+
+    const rawText = (response.text || '{}').trim();
+    const parsed = JSON.parse(rawText);
+
+    res.json({
+      model: 'gemini-3.1-flash-lite',
+      briefing: {
+        headline: typeof parsed?.headline === 'string' ? parsed.headline.trim() : '',
+        headlineZh: typeof parsed?.headlineZh === 'string' ? parsed.headlineZh.trim() : '',
+        overview: typeof parsed?.overview === 'string' ? parsed.overview.trim() : '',
+        overviewZh: typeof parsed?.overviewZh === 'string' ? parsed.overviewZh.trim() : '',
+        keyTakeaways: Array.isArray(parsed?.keyTakeaways)
+          ? parsed.keyTakeaways
+              .filter((t: any) => t && typeof t.point === 'string' && t.point.trim())
+              .slice(0, 6)
+              .map((t: any) => ({
+                point: String(t.point).trim(),
+                pointZh: typeof t.pointZh === 'string' ? t.pointZh.trim() : '',
+                topic: typeof t.topic === 'string' ? t.topic.trim() : '',
+                topicZh: typeof t.topicZh === 'string' ? t.topicZh.trim() : '',
+                postIndices: Array.isArray(t.postIndices)
+                  ? t.postIndices.filter((n: any) => Number.isInteger(n)).slice(0, 4)
+                  : [],
+              }))
+          : [],
+        dominantThemes: Array.isArray(parsed?.dominantThemes)
+          ? parsed.dominantThemes
+              .map((s: any) => (typeof s === 'string' ? s.trim() : ''))
+              .filter(Boolean)
+              .slice(0, 6)
+          : [],
+        tone: typeof parsed?.tone === 'string' ? parsed.tone.trim() : '',
+      },
+    });
+  } catch (error: any) {
+    console.error('Gemini briefing error:', error);
+    const status =
+      typeof error?.status === 'number' && error.status >= 400 && error.status < 600
+        ? error.status
+        : 500;
+    res.status(status).json({
+      error: error?.message || 'Failed to generate briefing with Gemini 3.1 Flash Lite',
+    });
+  }
+});
+
 // Structured 10-class NER & timestamped 10-class relation extraction using gemini-4-hydrogen
 // Supports both POST and GET (plus HEAD/OPTIONS) to prevent 405 Method Not Allowed behind Cloudflare Workers / reverse proxies
 app.all('/api/gemini/ner', async (req, res) => {

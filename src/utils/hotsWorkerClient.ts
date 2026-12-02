@@ -429,6 +429,93 @@ export async function warmupHotsEmbedModel(
   });
 }
 
+/**
+ * Reuses the singleton multilingual MiniLM ONNX Web Worker (`hotsEmbed.worker.ts`)
+ * to embed small batches of Explorer posts off the main thread without spawning
+ * a second ONNX/WASM runtime.
+ */
+export async function embedBriefingItemsWithCachedModel(
+  items: HotsEmbedPostInput[],
+  signal?: AbortSignal,
+  executor: HotsEmbedExecutorPreference = 'auto'
+): Promise<{
+  vectors: Array<{ postKey: string; vector: Float32Array }>;
+  provider: 'webgpu' | 'wasm';
+  cachedHits: number;
+  newlyEmbedded: number;
+}> {
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+  const w = getOrCreateEmbedWorker();
+  if (!w) {
+    throw new Error('Embedding Web Worker unavailable');
+  }
+  if (items.length === 0) {
+    return {
+      vectors: [],
+      provider: lastKnownEmbedProvider || 'wasm',
+      cachedHits: 0,
+      newlyEmbedded: 0,
+    };
+  }
+
+  const rpcId = ++embedRpcCounter;
+
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      w.removeEventListener('message', onMsg);
+      w.removeEventListener('error', onErr);
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    const onAbort = () => {
+      cleanup();
+      reject(new DOMException('Briefing embedding aborted', 'AbortError'));
+    };
+
+    const onErr = (ev: ErrorEvent) => {
+      cleanup();
+      reject(new Error(ev.message || 'Embedding worker failed'));
+    };
+
+    const onMsg = (ev: MessageEvent<HotsEmbedWorkerOutMessage>) => {
+      const m = ev.data;
+      if (!m || m.type === 'progress') return;
+      if (m.id !== rpcId) return;
+
+      if (m.type === 'embed-done') {
+        lastKnownEmbedProvider = m.provider;
+        cleanup();
+        resolve({
+          vectors: m.vectors,
+          provider: m.provider,
+          cachedHits: m.cachedHits,
+          newlyEmbedded: m.newlyEmbedded,
+        });
+      } else if (m.type === 'error') {
+        cleanup();
+        if (m.aborted) {
+          reject(new DOMException('Embedding aborted', 'AbortError'));
+        } else {
+          reject(new Error(m.message));
+        }
+      }
+    };
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+    w.addEventListener('message', onMsg);
+    w.addEventListener('error', onErr);
+    w.postMessage({
+      id: rpcId,
+      type: 'embed-batch',
+      items,
+      executor,
+      includeSpamScores: false,
+    } satisfies HotsEmbedWorkerInMessage);
+  });
+}
+
 async function computePostEmbeddingsInWorker(
   posts: HotPostItem[],
   executor: HotsEmbedExecutorPreference,

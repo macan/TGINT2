@@ -182,6 +182,8 @@ import DateRangePicker from "./components/listen/DateRangePicker.vue";
 import ExplorerNerWidget from "./components/explorer/ExplorerNerWidget.vue";
 import type { NerPostSummary } from "./components/explorer/ExplorerNerModal.vue";
 const ExplorerNerModal = defineAsyncComponent(() => import("./components/explorer/ExplorerNerModal.vue"));
+const ExplorerBriefingWidget = defineAsyncComponent(() => import("./components/explorer/ExplorerBriefingWidget.vue"));
+const InboundObjectsStatisticsWidget = defineAsyncComponent(() => import("./components/monitor/InboundObjectsStatisticsWidget.vue"));
 import MemoryQuickToggle from "./components/memory/MemoryQuickToggle.vue";
 import MemoryToast from "./components/memory/MemoryToast.vue";
 const MemoryMonitorWidget = defineAsyncComponent(() => import("./components/memory/MemoryMonitorWidget.vue"));
@@ -1508,29 +1510,56 @@ const fetchNamespaceStats = async () => {
   }
 };
 
-const fetchCounters = async () => {
+const fetchCounters = async (
+  targetDate?: Date | string,
+  externalSignal?: AbortSignal
+): Promise<Record<string, number> | null> => {
+  const isSpecificDate = typeof targetDate === "string" || targetDate instanceof Date;
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 15000);
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timeoutId);
+      return null;
+    }
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
   try {
-    const yyyymmdd = format(new Date(), "yyyyMMdd");
+    const yyyymmdd = isSpecificDate
+      ? typeof targetDate === "string"
+        ? targetDate
+        : format(targetDate, "yyyyMMdd")
+      : format(new Date(), "yyyyMMdd");
     const response = await fetch(`https://i.gogingko.net/api/v1/v/counter/${yyyymmdd}`, {
       signal: controller.signal,
     });
     if (response.ok) {
       const newCounters = await response.json();
-      for (const type in newCounters) {
-        const oldVal = counters.value[type] || 0;
-        const newVal = newCounters[type];
-        frequencies.value[type] = Math.max(0, (newVal - oldVal) / 30);
+      if (!isSpecificDate) {
+        for (const type in newCounters) {
+          const oldVal = counters.value[type] || 0;
+          const newVal = newCounters[type];
+          frequencies.value[type] = Math.max(0, (newVal - oldVal) / 30);
+        }
+        counters.value = newCounters;
       }
-      counters.value = newCounters;
+      return newCounters && typeof newCounters === "object" ? newCounters : {};
     }
+    if (response.status === 404) {
+      return {};
+    }
+    return null;
   } catch (err: any) {
     if (!isAbortError(err)) {
       console.warn("[Telemetry] Failed to fetch counters:", err);
     }
+    return null;
   } finally {
     clearTimeout(timeoutId);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
   }
 };
 
@@ -23910,6 +23939,15 @@ onUnmounted(() => {
                   </div>
                 </div>
 
+                <!-- Explorer Feed Briefing Widget (Non-blocking Local Neural / Gemini 3.1 Flash Lite) -->
+                <ExplorerBriefingWidget
+                  v-if="posts.length > 0 && viewMode !== 'timeline'"
+                  :posts="posts"
+                  :current-channel-name="currentChannelName"
+                  :channel-title="metadata?.title || metadata?.name || currentChannelName"
+                  @jump-to-post="scrollToPost"
+                />
+
                 <!-- Active NER Entity / Relation Filter Banner -->
                 <div
                   v-if="activeNerFeedFilter"
@@ -27562,6 +27600,13 @@ onUnmounted(() => {
             </div>
           </div>
         </div>
+
+        <!-- Inbound Objects Statistics (7d / 14d Daily Counter Series Chart) -->
+        <InboundObjectsStatisticsWidget
+          :fetch-counters="fetchCounters"
+          :today-counters="counters"
+          :is-active="activeTab === 'monitor'"
+        />
 
         <!-- Global Memory (记忆) Favorite Directory Widget -->
         <MemoryMonitorWidget @jump-to-explorer="jumpToExplorerFromMemory" />
