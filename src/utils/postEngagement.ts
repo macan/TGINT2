@@ -18,6 +18,12 @@
  *    - Minimum cognitive orientation threshold
  */
 
+import {
+  loadMigratedJsonItem,
+  saveMigratedJsonItem,
+  removeMigratedItem,
+} from './appIndexedDbStorage';
+
 export interface ExpectedReadTimeBreakdown {
   textTime: number;
   heightTime: number;
@@ -448,7 +454,8 @@ export class PostEngagementTracker {
   }
 
   /**
-   * Loads saved engagement statistics from localStorage
+   * Loads saved engagement statistics (sync legacy fallback if not yet migrated,
+   * followed by async IndexedDB hydration & automatic localStorage cleanup).
    */
   private loadFromStorage() {
     if (typeof window === 'undefined') return;
@@ -456,30 +463,53 @@ export class PostEngagementTracker {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
         const parsed: Record<string, PostViewStats> = JSON.parse(raw);
-        const entries = Object.values(parsed);
-        const pruned = pruneStatsForStorage(entries);
-        pruned.forEach((val) => {
-          if (val && val.postKey) {
-            val.substanceFactor = calculateContentSubstanceFactor(val.breakdown, val.textSnippet);
-            if (val.effectiveViewTimeSeconds > 0 && val.expectedReadTimeSeconds > 0) {
-              val.engagementScore = calculatePostEngagementScore(
-                val.effectiveViewTimeSeconds,
-                val.expectedReadTimeSeconds,
-                val.breakdown,
-                val.textSnippet
-              );
-            }
-            this.statsMap.set(val.postKey, val);
-          }
-        });
+        this.mergeLoadedStats(parsed);
       }
     } catch (e) {
       console.warn('[PostEngagementTracker] Failed to load cached stats:', e);
     }
+
+    void this.hydrateFromIndexedDB();
+  }
+
+  private mergeLoadedStats(parsed: Record<string, PostViewStats> | null | undefined) {
+    if (!parsed || typeof parsed !== 'object') return;
+    const entries = Object.values(parsed);
+    const pruned = pruneStatsForStorage(entries);
+    pruned.forEach((val) => {
+      if (val && val.postKey) {
+        const existing = this.statsMap.get(val.postKey);
+        if (existing && (existing.lastViewedAt || 0) >= (val.lastViewedAt || 0)) {
+          return;
+        }
+        val.substanceFactor = calculateContentSubstanceFactor(val.breakdown, val.textSnippet);
+        if (val.effectiveViewTimeSeconds > 0 && val.expectedReadTimeSeconds > 0) {
+          val.engagementScore = calculatePostEngagementScore(
+            val.effectiveViewTimeSeconds,
+            val.expectedReadTimeSeconds,
+            val.breakdown,
+            val.textSnippet
+          );
+        }
+        this.statsMap.set(val.postKey, val);
+      }
+    });
+  }
+
+  private async hydrateFromIndexedDB() {
+    try {
+      const stored = await loadMigratedJsonItem<Record<string, PostViewStats>>(STORAGE_KEY);
+      if (stored && typeof stored === 'object') {
+        this.mergeLoadedStats(stored);
+        this.notifyListeners();
+      }
+    } catch (e) {
+      console.warn('[PostEngagementTracker] Failed to hydrate stats from IndexedDB:', e);
+    }
   }
 
   /**
-   * Persists engagement stats to localStorage with debouncing
+   * Persists engagement stats to IndexedDB with debouncing (avoiding localStorage quota exhaustion)
    */
   private scheduleSave() {
     if (typeof window === 'undefined') return;
@@ -487,12 +517,10 @@ export class PostEngagementTracker {
 
     this.saveDebounceTimer = setTimeout(() => {
       this.saveDebounceTimer = null;
-      try {
-        const exportObj = this.getPrunedExportObject();
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(exportObj));
-      } catch (e) {
+      const exportObj = this.getPrunedExportObject();
+      void saveMigratedJsonItem(STORAGE_KEY, exportObj).catch((e) => {
         console.warn('[PostEngagementTracker] Storage save error:', e);
-      }
+      });
     }, 2500);
   }
 
@@ -528,12 +556,10 @@ export class PostEngagementTracker {
 
   private flushImmediateSave() {
     if (typeof window === 'undefined') return;
-    try {
-      const exportObj = this.getPrunedExportObject();
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(exportObj));
-    } catch {
+    const exportObj = this.getPrunedExportObject();
+    void saveMigratedJsonItem(STORAGE_KEY, exportObj).catch(() => {
       // Ignore
-    }
+    });
   }
 
   /**
@@ -905,11 +931,9 @@ export class PostEngagementTracker {
     this.statsMap.clear();
     this.elementMap.clear();
     if (typeof window !== 'undefined') {
-      try {
-        localStorage.removeItem(STORAGE_KEY);
-      } catch {
+      void removeMigratedItem(STORAGE_KEY).catch(() => {
         // Ignore
-      }
+      });
     }
     this.notifyListeners();
   }

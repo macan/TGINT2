@@ -967,6 +967,7 @@ export default {
       noChinesePostsFound: "No se encontraron publicaciones en chino en este rango de fechas.",
       noChinesePostsHint: "Cambia a la pestaña Global para ver publicaciones en todos los idiomas o selecciona un rango más amplio.",
       switchToGlobal: "Cambiar a Global",
+      noSubstantiveTopics: "No se encontraron temas relevantes en este rango. Los mensajes cortos y las publicaciones solo multimedia se filtran automáticamente.",
       refresh: "Recalcular",
       postDetail: "Detalles de la Publicación",
       close: "Cerrar",

@@ -169,6 +169,19 @@ import {
   indexCachedVersionsBySet,
   spliceCachedChainSuffix,
 } from "./utils/indexedDbPostVersions";
+import {
+  expandListenTreeFromStorage,
+  compactTimelineBucketCache,
+  readLegacyListenDirectorySync,
+  loadListenDirectoryFromStorage,
+  saveListenDirectoryToStorage,
+  loadMigratedJsonItem,
+  saveMigratedJsonItem,
+  removeMigratedItem,
+  getAppStorageKeysByPrefix,
+  runAutoLocalStorageUpgrade,
+  GRAPH_DATA_STORAGE_KEY,
+} from "./utils/appIndexedDbStorage";
 const AutoClassDistributionChart = defineAsyncComponent(() => import("./components/AutoClassDistributionChart.vue"));
 const PostViewsChartTab = defineAsyncComponent(() => import("./components/versionHistory/PostViewsChartTab.vue"));
 const ChannelMembersChartTab = defineAsyncComponent(() => import("./components/versionHistory/ChannelMembersChartTab.vue"));
@@ -4034,41 +4047,19 @@ const formatFileSize = (bytes: number): string => {
 };
 
 const normalizeListenTreeConfig = (nodes: ListenItem[]): ListenItem[] => {
-  if (!Array.isArray(nodes)) return [];
-  return nodes.map((node) => {
-    if (!node || typeof node !== "object") return node;
-    if (node.isFolder) {
-      const normalizedFolder: ListenItem = {
-        ...node,
-        children: Array.isArray(node.children) ? normalizeListenTreeConfig(node.children) : []
-      };
-      delete normalizedFolder.enableHotTopics;
-      delete normalizedFolder.enableScrape;
-      return normalizedFolder;
-    }
-    return {
-      ...node,
-      enableHotTopics: node.enableHotTopics !== false,
-      enableScrape: node.enableScrape !== false
-    };
-  });
+  return expandListenTreeFromStorage(nodes);
 };
 
-const loadListenDirectory = () => {
-  const cached = localStorage.getItem("listen_directory_tree");
-  if (cached) {
-    try {
-      const parsed = JSON.parse(cached);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        listenDirectory.value = normalizeListenTreeConfig(parsed.tree || []);
-        listenDirectoryTimestamp.value = typeof parsed.timestamp === "number" ? parsed.timestamp : 0;
-      } else if (Array.isArray(parsed)) {
-        listenDirectory.value = normalizeListenTreeConfig(parsed);
-        listenDirectoryTimestamp.value = 0;
-      }
-    } catch (e) {
-      console.error("Failed to load listen_directory_tree", e);
-    }
+let listenDirectoryWriteEpoch = 0;
+
+const loadListenDirectory = async () => {
+  const startEpoch = listenDirectoryWriteEpoch;
+
+  // 1. Instant 0ms sync read if legacy localStorage copy is still present prior to upgrade
+  const legacySync = readLegacyListenDirectorySync();
+  if (legacySync) {
+    listenDirectory.value = normalizeListenTreeConfig(legacySync.tree);
+    listenDirectoryTimestamp.value = legacySync.timestamp;
   }
 
   try {
@@ -4079,9 +4070,26 @@ const loadListenDirectory = () => {
   } catch (e) {
     console.warn("Failed to load last_listen_export_meta", e);
   }
+
+  // 2. Load from IndexedDB (auto-upgrades any legacy localStorage copy and frees localStorage quota)
+  try {
+    const stored = await loadListenDirectoryFromStorage();
+    if (stored && listenDirectoryWriteEpoch === startEpoch) {
+      listenDirectory.value = normalizeListenTreeConfig(stored.tree);
+      listenDirectoryTimestamp.value = stored.timestamp;
+      // Refresh leaf freshness once the real directory tree is hydrated from IndexedDB
+      loadAllListenPostsFreshnessFromIndexedDB();
+      if (listenLayoutMode.value === "flexible") {
+        initFlexibleWorkdesk();
+      }
+    }
+  } catch (e) {
+    console.error("Failed to load listen_directory_tree from IndexedDB", e);
+  }
 };
 
 const saveListenDirectory = (customTimestamp: number | null = null) => {
+  listenDirectoryWriteEpoch++;
   listenDirectoryTimestamp.value = customTimestamp !== null ? customTimestamp : Date.now();
   const normalizedTree = normalizeListenTreeConfig(listenDirectory.value);
   listenDirectory.value = normalizedTree;
@@ -4089,11 +4097,9 @@ const saveListenDirectory = (customTimestamp: number | null = null) => {
     tree: normalizedTree,
     timestamp: listenDirectoryTimestamp.value
   };
-  try {
-    localStorage.setItem("listen_directory_tree", JSON.stringify(data));
-  } catch (err) {
-    console.warn("Failed to persist listen_directory_tree to localStorage:", err);
-  }
+  void saveListenDirectoryToStorage(data).catch((err) => {
+    console.warn("Failed to persist listen_directory_tree to IndexedDB:", err);
+  });
 };
 
 const copyListenDirectoryToClipboard = async () => {
@@ -6953,15 +6959,17 @@ const updateItemFreshness = (nodeId: string, posts: any[]) => {
 
 const FRESHNESS_LOCAL_CACHE_KEY = "gingko_listen_freshness_cache";
 
-// Restore cached freshness from localStorage immediately on init
-try {
-  const cachedFreshness = localStorage.getItem(FRESHNESS_LOCAL_CACHE_KEY);
-  if (cachedFreshness) {
-    listenItemsFreshnessMap.value = JSON.parse(cachedFreshness);
+// Restore cached freshness from IndexedDB (auto-upgrading any legacy localStorage copy)
+void loadMigratedJsonItem<Record<string, ListenItemFreshness>>(FRESHNESS_LOCAL_CACHE_KEY).then(
+  (cachedFreshness) => {
+    if (cachedFreshness && typeof cachedFreshness === "object") {
+      listenItemsFreshnessMap.value = {
+        ...cachedFreshness,
+        ...listenItemsFreshnessMap.value,
+      };
+    }
   }
-} catch {
-  // Ignore
-}
+);
 
 let hasLoadedListenFreshnessOnce = false;
 
@@ -7006,9 +7014,7 @@ const loadAllListenPostsFreshnessFromIndexedDB = async () => {
     // Immediately update reactive map with everything resolved so far in < 2ms!
     listenItemsFreshnessMap.value = { ...freshness };
     hasLoadedListenFreshnessOnce = true;
-    try {
-      localStorage.setItem(FRESHNESS_LOCAL_CACHE_KEY, JSON.stringify(freshness));
-    } catch {}
+    void saveMigratedJsonItem(FRESHNESS_LOCAL_CACHE_KEY, freshness);
 
     // 2. Non-blocking background incremental backfill for any new or unindexed leaf items
     if (missingLeaves.length > 0) {
@@ -7052,9 +7058,7 @@ const loadAllListenPostsFreshnessFromIndexedDB = async () => {
       }
 
       listenItemsFreshnessMap.value = { ...freshness };
-      try {
-        localStorage.setItem(FRESHNESS_LOCAL_CACHE_KEY, JSON.stringify(freshness));
-      } catch {}
+      void saveMigratedJsonItem(FRESHNESS_LOCAL_CACHE_KEY, freshness);
     }
   } catch (err) {
     console.error("Failed to load listen posts freshness from IndexedDB:", err);
@@ -9933,12 +9937,12 @@ const handleVisualIndexLoadedBatch = () => {
 };
 
 const fetchChannels = async (forceFetch: boolean = false) => {
+    const cacheKey = 'telegram' + activeChannelOrUser.value;
     if (!forceFetch) {
-        const cached = localStorage.getItem('telegram' + activeChannelOrUser.value);
-        if (cached) {
-            const parsed = JSON.parse(cached);
-            channels.value = parsed;
-            visualProfileSearch.enqueueProfilesForVisualIndexing(parsed, activeChannelOrUser.value);
+        const cached = await loadMigratedJsonItem<any[]>(cacheKey);
+        if (Array.isArray(cached) && cached.length > 0) {
+            channels.value = cached;
+            visualProfileSearch.enqueueProfilesForVisualIndexing(cached, activeChannelOrUser.value);
             return;
         }
     }
@@ -9984,7 +9988,7 @@ const fetchChannels = async (forceFetch: boolean = false) => {
             });
             const results = await Promise.all(channelPromises);
             channels.value = results;
-            localStorage.setItem('telegram' + activeChannelOrUser.value, JSON.stringify(results));
+            void saveMigratedJsonItem(cacheKey, results);
             visualProfileSearch.enqueueProfilesForVisualIndexing(results, activeChannelOrUser.value);
         }
     } catch (e) {
@@ -10148,8 +10152,8 @@ const saveGraph = async () => {
         }
     } else {
         if (!workspaceGraph.value) return;
-        const data = JSON.stringify(workspaceGraph.value.json());
-        localStorage.setItem('graphData', data);
+        const graphJson = workspaceGraph.value.json();
+        await saveMigratedJsonItem(GRAPH_DATA_STORAGE_KEY, graphJson);
         toastMessage.value = t('workspace.graphSaved');
         toastType.value = 'success';
         setTimeout(() => { toastMessage.value = ""; }, 3000);
@@ -10214,11 +10218,12 @@ const loadGraph = async () => {
              setTimeout(() => { toastMessage.value = ""; }, 3000);
         }
     } else {
-        const data = localStorage.getItem('graphData');
-        if (data && workspaceGraph.value) {
+        const storedGraph = await loadMigratedJsonItem<any>(GRAPH_DATA_STORAGE_KEY);
+        const parsedGraph = typeof storedGraph === 'string' ? JSON.parse(storedGraph) : storedGraph;
+        if (parsedGraph && workspaceGraph.value) {
             // Clear existing elements in cytoscape before loading the new graph structure
             workspaceGraph.value.elements().remove();
-            workspaceGraph.value.json(JSON.parse(data));
+            workspaceGraph.value.json(parsedGraph);
             toastMessage.value = t('workspace.graphLoaded');
             toastType.value = 'success';
             setTimeout(() => { toastMessage.value = ""; }, 3000);
@@ -10252,7 +10257,7 @@ const clearGraph = () => {
         workspaceGraph.value.destroy();
         workspaceGraph.value = null;
     }
-    localStorage.removeItem('graphData');
+    void removeMigratedItem(GRAPH_DATA_STORAGE_KEY);
     initGraph();
 };
 
@@ -10375,12 +10380,13 @@ const analyzeGraph = async () => {
         } else {
           analysisResultOfGraph.value = data.reply;
         }
-        // save the analysis result to localStorage
+        // save the analysis result to IndexedDB
         const personNodes = workspaceGraph.value.nodes('[type="person"]');
         if (personNodes.length === 1) {
-          localStorage.setItem(`profile-person-${personNodes[0].data('label')}-${new Date().toISOString().slice(0, 13)}`, JSON.stringify(data));
+          const personProfileKey = `profile-person-${personNodes[0].data('label')}-${new Date().toISOString().slice(0, 13)}`;
+          void saveMigratedJsonItem(personProfileKey, data).then(() => loadSavedProfiles());
           if (loginToken.value) {
-            await saveProfileRemotely(`profile-person-${personNodes[0].data('label')}-${new Date().toISOString().slice(0, 13)}`, loginToken.value, JSON.stringify(data));
+            await saveProfileRemotely(personProfileKey, loginToken.value, JSON.stringify(data));
           }
         }
     } catch (error) {
@@ -10903,8 +10909,9 @@ const initGraph = async () => {
     }
     
     if (!elements) {
-        const savedGraph = localStorage.getItem('graphData');
-        elements = savedGraph ? JSON.parse(savedGraph).elements : [
+        const storedGraph = await loadMigratedJsonItem<any>(GRAPH_DATA_STORAGE_KEY);
+        const parsedGraph = typeof storedGraph === 'string' ? JSON.parse(storedGraph) : storedGraph;
+        elements = parsedGraph?.elements ? parsedGraph.elements : [
             { data: { id: 'a', label: 'Person A', type: 'person' } },
         ];
     }
@@ -11698,12 +11705,9 @@ const generateFinalTable = async () => {
     }
     // sometimes the response need more time to wait and return only the qid
     finalTableHtml.value = md.render(data.reply);
-    // save the results to localStorage
+    // save the results to IndexedDB
     const profileName = `profile-${searchMode.value}-${autoChannelName.value.trim().replace(/^@/, "")}-${new Date().toISOString().slice(0, 16)}`;
-    localStorage.setItem(
-      profileName,
-      JSON.stringify(data)
-    );
+    void saveMigratedJsonItem(profileName, data).then(() => loadSavedProfiles());
     if (loginToken.value) {
         await saveProfileRemotely(profileName, loginToken.value, data);
     }
@@ -12418,9 +12422,13 @@ onMounted(() => {
   postEngagementTracker.sweepAndBindElements();
 
   if (!isShareCardView.value) {
-    loadSavedProfiles();
+    // Automatically upgrade any large legacy localStorage items to IndexedDB and free quota
+    void runAutoLocalStorageUpgrade().then(() => {
+      void loadSavedProfiles();
+    });
+    void loadSavedProfiles();
     loadLogin();
-    loadListenDirectory();
+    void loadListenDirectory();
     syncListenLabelsWithIndexedDB();
     document.addEventListener("click", handleDocumentClickForSortMenu);
 
@@ -12986,17 +12994,14 @@ const getBucketCacheKey = (bucketKey: string, bucket?: any) => {
   return `${targetChannel}_${bucketKey}`;
 };
 
-const loadTimelineBucketClassificationsFromStorage = () => {
+const loadTimelineBucketClassificationsFromStorage = async () => {
   try {
-    const raw = localStorage.getItem(TIMELINE_BUCKET_CACHE_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === "object") {
-        timelineBucketClassifications.value = {
-          ...parsed,
-          ...timelineBucketClassifications.value
-        };
-      }
+    const parsed = await loadMigratedJsonItem<Record<string, any>>(TIMELINE_BUCKET_CACHE_STORAGE_KEY);
+    if (parsed && typeof parsed === "object") {
+      timelineBucketClassifications.value = {
+        ...parsed,
+        ...timelineBucketClassifications.value
+      };
     }
   } catch (e) {
     console.warn("Failed to load timeline bucket classifications from storage:", e);
@@ -13004,14 +13009,10 @@ const loadTimelineBucketClassificationsFromStorage = () => {
 };
 
 const saveTimelineBucketClassificationsToStorage = () => {
-  try {
-    localStorage.setItem(
-      TIMELINE_BUCKET_CACHE_STORAGE_KEY,
-      JSON.stringify(timelineBucketClassifications.value)
-    );
-  } catch (e) {
-    // ignore quota errors
-  }
+  const compacted = compactTimelineBucketCache(timelineBucketClassifications.value);
+  void saveMigratedJsonItem(TIMELINE_BUCKET_CACHE_STORAGE_KEY, compacted).catch(() => {
+    // ignore storage errors
+  });
 };
 
 const getBucketClassification = (item: any) => {
@@ -16011,14 +16012,15 @@ const fetchRemoteProfiles = async () => {
 };
 
 const handleSaveRemote = async (profileName: string) => {
-    const data = localStorage.getItem(profileName);
-    if (!data) {
+    const rawData = await loadMigratedJsonItem<any>(profileName);
+    if (!rawData) {
         toastMessage.value = "No data found to save.";
         toastType.value = "error";
         return;
     }
     try {
-        await saveProfileRemotely(profileName, loginToken.value, JSON.stringify(JSON.parse(data)));
+        const serialized = typeof rawData === "string" ? JSON.stringify(JSON.parse(rawData)) : JSON.stringify(rawData);
+        await saveProfileRemotely(profileName, loginToken.value, serialized);
         toastMessage.value = "Profile saved remotely!";
         toastType.value = "success";
         setTimeout(() => { toastMessage.value = ""; }, 3000);
@@ -16141,27 +16143,43 @@ const indexProfileToBackendInternal = async (profileName, contentValue) => {
   }
 };
 
-const loadSavedProfiles = () => {
+const loadSavedProfiles = async () => {
     const profiles = { channel: [] as string[], user: [] as string[], person: [] as string[] };
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (key?.startsWith('profile-')) {
-        const parts = key.split('-');
-        const type = parts[1];
-        const name = parts.slice(2).join('-');
-        if (type === 'channel' || type === 'user' || type === 'person') {
-            profiles[type as 'channel' | 'user' | 'person'].push(name);
+    const keySet = new Set<string>();
+
+    const idbKeys = await getAppStorageKeysByPrefix('profile-');
+    for (const k of idbKeys) {
+      keySet.add(k);
+    }
+
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key?.startsWith('profile-')) {
+          keySet.add(key);
         }
+      }
+    } catch {
+      // Ignore localStorage scan failures
+    }
+
+    for (const key of keySet) {
+      const parts = key.split('-');
+      const type = parts[1];
+      const name = parts.slice(2).join('-');
+      if (type === 'channel' || type === 'user' || type === 'person') {
+        profiles[type as 'channel' | 'user' | 'person'].push(name);
       }
     }
     savedProfiles.value = profiles;
 }
 
 const viewSavedProfile = async (type: string, name: string) => {
-    const data = localStorage.getItem(`profile-${type}-${name}`);
-    if (data) {
-        const parsed = JSON.parse(data);
-        savedProfileName.value = `profile-${type}-${name}`
+    const profileKey = `profile-${type}-${name}`;
+    const rawData = await loadMigratedJsonItem<any>(profileKey);
+    if (rawData) {
+        const parsed = typeof rawData === 'string' ? JSON.parse(rawData) : rawData;
+        savedProfileName.value = profileKey
         if (type == 'person') {
           if (parsed.token) {
             // try to fetch the final result from GOS

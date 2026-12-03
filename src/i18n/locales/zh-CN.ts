@@ -999,6 +999,7 @@ export default {
       noChinesePostsFound: "在此时间范围内未找到中文内容帖子。",
       noChinesePostsHint: "可切换到“全球”标签查看所有语言的帖子，或选择更长的时间范围。",
       switchToGlobal: "切换至全球",
+      noSubstantiveTopics: "在此时间范围内未找到实质性热门话题。简短消息和纯媒体帖子已被自动过滤。",
       refresh: "重新计算",
       postDetail: "帖子详情",
       close: "关闭",

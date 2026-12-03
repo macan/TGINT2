@@ -967,6 +967,7 @@ export default {
       noChinesePostsFound: "在此時間範圍內未找到中文內容貼文。",
       noChinesePostsHint: "可切換至「全球」分頁瀏覽所有語言的貼文，或選擇更長的時間範圍。",
       switchToGlobal: "切換至全球",
+      noSubstantiveTopics: "在此時間範圍內未找到實質性熱門話題。簡短訊息與純媒體貼文已被自動過濾。",
       refresh: "重新計算",
       postDetail: "貼文詳情",
       close: "關閉",

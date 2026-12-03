@@ -967,6 +967,7 @@ export default {
       noChinesePostsFound: "指定された期間内に中国語の投稿が見つかりませんでした。",
       noChinesePostsHint: "すべての言語の投稿を見るには「グローバル」タブに切り替えるか、より広い期間を選択してください。",
       switchToGlobal: "グローバルに切り替え",
+      noSubstantiveTopics: "この期間内に実質的なトピックは見つかりませんでした。短いメッセージやメディアのみの投稿は自動的に除外されます。",
       refresh: "再計算",
       postDetail: "投稿の詳細",
       close: "閉じる",

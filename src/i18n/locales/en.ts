@@ -1000,6 +1000,7 @@ export default {
       noChinesePostsFound: "No Chinese posts found in this date range.",
       noChinesePostsHint: "Switch to the Global tab to explore posts across all languages, or choose a wider date range.",
       switchToGlobal: "Switch to Global",
+      noSubstantiveTopics: "No substantive topics found in this range. Short messages and media-only posts are filtered out.",
       refresh: "Re-calculate",
       postDetail: "Post Details",
       close: "Close",
