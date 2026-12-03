@@ -19,6 +19,7 @@ import {
   type HotsClusterMode,
   type HotsDateRange,
   type HotsEngineProgress,
+  type HotsLanguageScope,
   processListenHotsData,
 } from './hotsEngine';
 import {
@@ -52,6 +53,7 @@ import type {
 
 export type {
   HotsClusterMode,
+  HotsLanguageScope,
   HotsEmbedExecutorPreference,
   HotsSpamFilterMode,
   HotsSpamSensitivity,
@@ -67,6 +69,7 @@ export interface HotsNeuralCacheStatus extends HotsEmbedModelCacheStatus {
 export interface ComputeHotsBackgroundOptions {
   cachedChannels: { nodeId: string; posts: any[] }[];
   dateRange: HotsDateRange;
+  languageScope?: HotsLanguageScope;
   geminiApiKey?: string;
   useAiMode?: boolean;
   clusterMode?: HotsClusterMode;
@@ -105,14 +108,15 @@ export function getHotsCacheKey(
   modeOrAi: boolean | HotsClusterMode,
   dayKey: string = getLocalCalendarDayKey(),
   spamFilterMode: HotsSpamFilterMode = 'local',
-  spamSensitivity: HotsSpamSensitivity = 'balanced'
+  spamSensitivity: HotsSpamSensitivity = 'balanced',
+  languageScope: HotsLanguageScope = 'global'
 ): string {
   const mode: HotsClusterMode =
     typeof modeOrAi === 'boolean' ? (modeOrAi ? 'ai' : 'rule') : modeOrAi;
   const spamSuffix = `${spamFilterMode}_${spamSensitivity}`;
   return isRelativeCalendarDateRange(dateRange)
-    ? `${dateRange}_${mode}_${spamSuffix}_${dayKey}`
-    : `${dateRange}_${mode}_${spamSuffix}`;
+    ? `${dateRange}_${languageScope}_${mode}_${spamSuffix}_${dayKey}`
+    : `${dateRange}_${languageScope}_${mode}_${spamSuffix}`;
 }
 
 export function pruneStaleDayHotsCache(currentDayKey: string = getLocalCalendarDayKey()): number {
@@ -132,11 +136,19 @@ export function getCachedHotsAnalysis(
   dateRange: HotsDateRange,
   modeOrAi: boolean | HotsClusterMode,
   spamFilterMode: HotsSpamFilterMode = 'local',
-  spamSensitivity: HotsSpamSensitivity = 'balanced'
+  spamSensitivity: HotsSpamSensitivity = 'balanced',
+  languageScope: HotsLanguageScope = 'global'
 ): HotsAnalysisResult | undefined {
   const todayKey = getLocalCalendarDayKey();
   pruneStaleDayHotsCache(todayKey);
-  const key = getHotsCacheKey(dateRange, modeOrAi, todayKey, spamFilterMode, spamSensitivity);
+  const key = getHotsCacheKey(
+    dateRange,
+    modeOrAi,
+    todayKey,
+    spamFilterMode,
+    spamSensitivity,
+    languageScope
+  );
   const cached = hotsMemoryCache.get(key);
   if (!cached) return undefined;
   if (
@@ -154,14 +166,23 @@ export function setCachedHotsAnalysis(
   result: HotsAnalysisResult,
   modeOrAi: boolean | HotsClusterMode,
   spamFilterMode: HotsSpamFilterMode = 'local',
-  spamSensitivity: HotsSpamSensitivity = 'balanced'
+  spamSensitivity: HotsSpamSensitivity = 'balanced',
+  languageScope?: HotsLanguageScope
 ): void {
   const dayKey = result.computedAt
     ? getLocalCalendarDayKey(new Date(result.computedAt))
     : getLocalCalendarDayKey();
+  const effectiveScope: HotsLanguageScope = languageScope || result.languageScope || 'global';
   pruneStaleDayHotsCache(getLocalCalendarDayKey());
   hotsMemoryCache.set(
-    getHotsCacheKey(result.dateRange, modeOrAi, dayKey, spamFilterMode, spamSensitivity),
+    getHotsCacheKey(
+      result.dateRange,
+      modeOrAi,
+      dayKey,
+      spamFilterMode,
+      spamSensitivity,
+      effectiveScope
+    ),
     result
   );
 }
@@ -989,6 +1010,7 @@ async function runStage1Compute(options: {
   requestId: number;
   cleanChannels: Array<{ nodeId: string; posts: any[] }>;
   dateRange: HotsDateRange;
+  languageScope?: HotsLanguageScope;
   geminiApiKey?: string;
   clusterMode: HotsClusterMode;
   skipTopicClustering?: boolean;
@@ -1004,6 +1026,7 @@ async function runStage1Compute(options: {
     requestId,
     cleanChannels,
     dateRange,
+    languageScope = 'global',
     geminiApiKey,
     clusterMode,
     skipTopicClustering = false,
@@ -1057,6 +1080,7 @@ async function runStage1Compute(options: {
           processListenHotsData({
             cachedChannels: cleanChannels,
             dateRange,
+            languageScope,
             geminiApiKey,
             useAiMode: stage1Mode === 'ai',
             clusterMode: stage1Mode,
@@ -1079,6 +1103,7 @@ async function runStage1Compute(options: {
         processListenHotsData({
           cachedChannels: cleanChannels,
           dateRange,
+          languageScope,
           geminiApiKey,
           useAiMode: stage1Mode === 'ai',
           clusterMode: stage1Mode,
@@ -1102,6 +1127,7 @@ async function runStage1Compute(options: {
           payload: {
             cachedChannels: cleanChannels,
             dateRange,
+            languageScope,
             geminiApiKey,
             useAiMode: stage1Mode === 'ai',
             clusterMode: stage1Mode,
@@ -1118,6 +1144,7 @@ async function runStage1Compute(options: {
         processListenHotsData({
           cachedChannels: cleanChannels,
           dateRange,
+          languageScope,
           geminiApiKey,
           useAiMode: stage1Mode === 'ai',
           clusterMode: stage1Mode,
@@ -1139,6 +1166,7 @@ async function runStage1Compute(options: {
   return processListenHotsData({
     cachedChannels: cleanChannels,
     dateRange,
+    languageScope,
     geminiApiKey,
     useAiMode: stage1Mode === 'ai',
     clusterMode: stage1Mode,
@@ -1259,6 +1287,7 @@ export async function computeListenHotsInBackground(
   const {
     cachedChannels,
     dateRange,
+    languageScope = 'global',
     geminiApiKey,
     useAiMode = false,
     clusterMode: explicitMode,
@@ -1322,6 +1351,7 @@ export async function computeListenHotsInBackground(
     requestId,
     cleanChannels,
     dateRange,
+    languageScope,
     geminiApiKey,
     clusterMode,
     skipTopicClustering: neuralReadyToRun,
@@ -1393,6 +1423,7 @@ export async function computeListenHotsInBackground(
               requestId,
               cleanChannels,
               dateRange,
+              languageScope,
               geminiApiKey,
               clusterMode,
               skipTopicClustering: false,
@@ -1404,6 +1435,7 @@ export async function computeListenHotsInBackground(
             });
             const finalClean: HotsAnalysisResult = {
               ...reclustered,
+              languageScope,
               spamPostsCount: spamRefined.allFilteredSpam.length,
               filteredSpamPosts: spamRefined.allFilteredSpam,
               substantivePosts: spamRefined.cleanPosts,
@@ -1416,7 +1448,13 @@ export async function computeListenHotsInBackground(
               percent: 100,
               message: 'Finished calculating hot intelligence.',
             });
-            setCachedHotsAnalysis(finalClean, clusterMode, spamFilterMode, spamSensitivity);
+            setCachedHotsAnalysis(
+              finalClean,
+              clusterMode,
+              spamFilterMode,
+              spamSensitivity,
+              languageScope
+            );
             return finalClean;
           }
         }
@@ -1432,6 +1470,7 @@ export async function computeListenHotsInBackground(
       clusterMode === 'neural'
         ? {
             ...stage1Result,
+            languageScope,
             hotTopics: [],
             clusterModeUsed: 'neural',
             spamFilterModeUsed: spamFilterMode,
@@ -1440,6 +1479,7 @@ export async function computeListenHotsInBackground(
           }
         : {
             ...stage1Result,
+            languageScope,
             spamFilterModeUsed: spamFilterMode,
           };
     reportProgress({
@@ -1447,7 +1487,13 @@ export async function computeListenHotsInBackground(
       percent: 100,
       message: 'Finished calculating hot intelligence.',
     });
-    setCachedHotsAnalysis(completedResult, clusterMode, spamFilterMode, spamSensitivity);
+    setCachedHotsAnalysis(
+      completedResult,
+      clusterMode,
+      spamFilterMode,
+      spamSensitivity,
+      languageScope
+    );
     return completedResult;
   }
 
@@ -1461,10 +1507,11 @@ export async function computeListenHotsInBackground(
     });
     const previewRes: HotsAnalysisResult = {
       ...stage1Result,
+      languageScope,
       clusterModeUsed: 'rule',
       spamFilterModeUsed: spamFilterMode,
     };
-    setCachedHotsAnalysis(previewRes, 'rule', spamFilterMode, spamSensitivity);
+    setCachedHotsAnalysis(previewRes, 'rule', spamFilterMode, spamSensitivity, languageScope);
     reportProgress({
       step: 'done',
       percent: 100,
@@ -1507,8 +1554,10 @@ export async function computeListenHotsInBackground(
         if (requestId !== currentRequestId) return;
 
         if (partialTopics.length > 0) {
-          await attachChineseTranslationsForForeignTitles(partialTopics);
-          if (requestId !== currentRequestId) return;
+          if (languageScope !== 'zh') {
+            await attachChineseTranslationsForForeignTitles(partialTopics);
+            if (requestId !== currentRequestId) return;
+          }
           latestProgressiveTopics = partialTopics;
           onPartialResult?.({
             hotPosts: stage1Result.hotPosts,
@@ -1600,7 +1649,7 @@ export async function computeListenHotsInBackground(
       throw new DOMException('Superseded', 'AbortError');
     }
 
-    if (neuralTopics.length > 0) {
+    if (neuralTopics.length > 0 && languageScope !== 'zh') {
       reportProgress({
         step: 'clustering',
         stage: 'stage2',
@@ -1616,6 +1665,7 @@ export async function computeListenHotsInBackground(
 
     const finalResult: HotsAnalysisResult = {
       ...stage1Result,
+      languageScope,
       hotTopics: neuralTopics,
       substantivePosts: clusteringPosts,
       substantivePostsCount: clusteringPosts.length,
@@ -1636,7 +1686,7 @@ export async function computeListenHotsInBackground(
       cachedHits: embedRes.cachedHits,
     });
 
-    setCachedHotsAnalysis(finalResult, 'neural', spamFilterMode, spamSensitivity);
+    setCachedHotsAnalysis(finalResult, 'neural', spamFilterMode, spamSensitivity, languageScope);
     return finalResult;
   } catch (err: unknown) {
     pendingPartialSnap = null;
@@ -1651,9 +1701,16 @@ export async function computeListenHotsInBackground(
     const preservedTopics =
       latestProgressiveTopics.length > 0
         ? latestProgressiveTopics
-        : getCachedHotsAnalysis(dateRange, 'neural', spamFilterMode, spamSensitivity)?.hotTopics || [];
+        : getCachedHotsAnalysis(
+            dateRange,
+            'neural',
+            spamFilterMode,
+            spamSensitivity,
+            languageScope
+          )?.hotTopics || [];
     const fallbackResult: HotsAnalysisResult = {
       ...stage1Result,
+      languageScope,
       hotTopics: preservedTopics,
       clusterModeUsed: 'neural',
       spamFilterModeUsed: spamFilterMode,

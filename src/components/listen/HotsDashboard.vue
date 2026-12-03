@@ -43,11 +43,13 @@ import {
   ShieldCheck,
   ShieldAlert,
   ShieldOff,
-  Bell
+  Bell,
+  Languages
 } from "lucide-vue-next";
 import {
   HotsDateRange,
   HotsClusterMode,
+  HotsLanguageScope,
   HotPostItem,
   HotTopicCluster,
   HotChannelItem,
@@ -134,6 +136,14 @@ const {
 
 const DATE_RANGE_STORAGE_KEY = "listen_hots_date_range";
 const DATE_RANGE_DAY_STORAGE_KEY = "listen_hots_date_range_day";
+const LANGUAGE_SCOPE_STORAGE_KEY = "listen_hots_language_scope";
+
+function resolveInitialLanguageScope(): HotsLanguageScope {
+  const saved = localStorage.getItem(LANGUAGE_SCOPE_STORAGE_KEY);
+  return saved === "zh" ? "zh" : "global";
+}
+
+const selectedLanguageScope = ref<HotsLanguageScope>(resolveInitialLanguageScope());
 
 const activeCalendarDayKey = ref<string>(getLocalCalendarDayKey());
 const dayRolloverNotice = ref<string>("");
@@ -587,10 +597,11 @@ let activeAnalysisRunKey = "";
 
 async function runAnalysis(force: boolean = false, allowModelDownload: boolean = false) {
   const targetRange = selectedDateRange.value;
+  const activeLangScope = selectedLanguageScope.value;
   const activeMode = effectiveClusterMode.value;
   const activeSpamMode = spamFilterMode.value;
   const activeSpamSens = spamSensitivity.value;
-  const runKey = `${targetRange}:${activeMode}:${activeSpamMode}:${activeSpamSens}`;
+  const runKey = `${targetRange}:${activeLangScope}:${activeMode}:${activeSpamMode}:${activeSpamSens}`;
 
   if (isComputing.value && !force && activeAnalysisRunKey === runKey) return;
 
@@ -603,10 +614,17 @@ async function runAnalysis(force: boolean = false, allowModelDownload: boolean =
     pruneStaleDayHotsCache(currentDayKey);
   }
 
-  const cached = getCachedHotsAnalysis(targetRange, activeMode, activeSpamMode, activeSpamSens);
+  const cached = getCachedHotsAnalysis(
+    targetRange,
+    activeMode,
+    activeSpamMode,
+    activeSpamSens,
+    activeLangScope
+  );
   const existingIsSameWindow = Boolean(
     analysisResult.value &&
     analysisResult.value.dateRange === targetRange &&
+    (analysisResult.value.languageScope || "global") === activeLangScope &&
     (!isRelativeCalendarDateRange(targetRange) ||
       !analysisResult.value.computedAt ||
       getLocalCalendarDayKey(new Date(analysisResult.value.computedAt)) === currentDayKey)
@@ -619,7 +637,7 @@ async function runAnalysis(force: boolean = false, allowModelDownload: boolean =
 
   if (cached && !force) {
     analysisResult.value = cached;
-    if (cached.hotTopics?.length) {
+    if (cached.hotTopics?.length && activeLangScope === "global") {
       evaluateFromHotsClusters(cached.hotTopics, cached.dateRange);
     }
   } else if (existingMatchesMode) {
@@ -658,6 +676,7 @@ async function runAnalysis(force: boolean = false, allowModelDownload: boolean =
     if (cachedChannels.length === 0) {
       analysisResult.value = {
         dateRange: targetRange,
+        languageScope: activeLangScope,
         timeWindow: { start: bounds.start, end: bounds.end },
         totalPostsAnalyzed: 0,
         filteredPostsCount: 0,
@@ -716,6 +735,7 @@ async function runAnalysis(force: boolean = false, allowModelDownload: boolean =
     const res = await computeListenHotsInBackground({
       cachedChannels,
       dateRange: targetRange,
+      languageScope: activeLangScope,
       geminiApiKey: geminiApiKey.value,
       useAiMode: activeMode === "ai",
       clusterMode: activeMode,
@@ -756,6 +776,7 @@ async function runAnalysis(force: boolean = false, allowModelDownload: boolean =
         const existingCanKeepTopics = Boolean(
           analysisResult.value &&
           analysisResult.value.dateRange === targetRange &&
+          (analysisResult.value.languageScope || "global") === activeLangScope &&
           analysisResult.value.clusterModeUsed === activeMode
         );
         const nextTopics = allowIncomingTopics
@@ -772,6 +793,7 @@ async function runAnalysis(force: boolean = false, allowModelDownload: boolean =
         if (!analysisResult.value) {
           analysisResult.value = {
             dateRange: targetRange,
+            languageScope: activeLangScope,
             timeWindow: { start: bounds.start, end: bounds.end },
             totalPostsAnalyzed: partial.totalPostsAnalyzed,
             filteredPostsCount: partial.filteredPostsCount,
@@ -793,6 +815,7 @@ async function runAnalysis(force: boolean = false, allowModelDownload: boolean =
           analysisResult.value = {
             ...analysisResult.value,
             dateRange: targetRange,
+            languageScope: activeLangScope,
             timeWindow: { start: bounds.start, end: bounds.end },
             totalPostsAnalyzed: partial.totalPostsAnalyzed,
             filteredPostsCount: partial.filteredPostsCount,
@@ -821,7 +844,7 @@ async function runAnalysis(force: boolean = false, allowModelDownload: boolean =
 
     analysisResult.value = res;
     syncInspectedTopic(res.hotTopics);
-    if (res.hotTopics?.length) {
+    if (res.hotTopics?.length && activeLangScope === "global") {
       evaluateFromHotsClusters(res.hotTopics, res.dateRange);
     }
 
@@ -903,6 +926,17 @@ function handleDateRangeChange(range: HotsDateRange) {
   localStorage.setItem(DATE_RANGE_STORAGE_KEY, range);
   localStorage.setItem(DATE_RANGE_DAY_STORAGE_KEY, currentDayKey);
   runAnalysis(dayChanged);
+}
+
+function handleLanguageScopeChange(scope: HotsLanguageScope) {
+  if (selectedLanguageScope.value === scope) return;
+  clearPendingRecalculation();
+  selectedLanguageScope.value = scope;
+  localStorage.setItem(LANGUAGE_SCOPE_STORAGE_KEY, scope);
+  inspectedTopic.value = null;
+  inspectedPost.value = null;
+  needsNeuralModelDownload.value = null;
+  runAnalysis();
 }
 
 function selectClusterMode(mode: HotsClusterMode) {
@@ -1446,11 +1480,12 @@ onMounted(() => {
         selectedDateRange.value,
         effectiveClusterMode.value,
         spamFilterMode.value,
-        spamSensitivity.value
+        spamSensitivity.value,
+        selectedLanguageScope.value
       );
   if (cached) {
     analysisResult.value = cached;
-    if (cached.hotTopics?.length) {
+    if (cached.hotTopics?.length && selectedLanguageScope.value === "global") {
       evaluateFromHotsClusters(cached.hotTopics, cached.dateRange);
     }
   }
@@ -1889,6 +1924,58 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <!-- Language Scope Tab Bar (Global vs Chinese) -->
+    <div class="w-full border-b border-gray-200/80 dark:border-gray-700/80 flex items-center justify-between gap-4 flex-wrap">
+      <div
+        role="tablist"
+        :aria-label="t('listen.hots.scopeTabsAria') || 'Content language scope'"
+        class="flex items-center gap-1 -mb-px"
+      >
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="selectedLanguageScope === 'global'"
+          @click="handleLanguageScopeChange('global')"
+          class="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-bold border-b-2 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          :class="[
+            selectedLanguageScope === 'global'
+              ? 'border-teal-600 dark:border-teal-400 text-teal-700 dark:text-teal-300'
+              : 'border-transparent text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white hover:border-gray-300 dark:hover:border-gray-600'
+          ]"
+        >
+          <Globe class="h-4 w-4 shrink-0" />
+          <span>{{ t('listen.hots.scopeGlobal') || 'Global' }}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="selectedLanguageScope === 'zh'"
+          @click="handleLanguageScopeChange('zh')"
+          class="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-bold border-b-2 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          :class="[
+            selectedLanguageScope === 'zh'
+              ? 'border-teal-600 dark:border-teal-400 text-teal-700 dark:text-teal-300'
+              : 'border-transparent text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white hover:border-gray-300 dark:hover:border-gray-600'
+          ]"
+        >
+          <Languages class="h-4 w-4 shrink-0" />
+          <span>{{ t('listen.hots.scopeChinese') || 'Chinese' }}</span>
+        </button>
+      </div>
+
+      <div class="flex items-center gap-2 text-xs text-gray-500 dark:text-gray-400 pb-2 sm:pb-0">
+        <span>
+          {{
+            selectedLanguageScope === 'zh'
+              ? (t('listen.hots.scopeChineseHint') || 'Chinese content posts only')
+              : (t('listen.hots.scopeGlobalHint') || 'All languages combined')
+          }}
+        </span>
+        <span aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
+        <span class="font-mono tabular-nums text-gray-600 dark:text-gray-300">{{ activeDateRangeSummary }}</span>
+      </div>
+    </div>
+
     <!-- Automatic Wall-Clock Date Rollover Notice -->
     <div
       v-if="dayRolloverNotice"
@@ -1937,14 +2024,32 @@ onUnmounted(() => {
       class="bg-white dark:bg-gray-800 rounded-3xl border border-gray-200/80 dark:border-gray-700/80 p-12 text-center flex flex-col items-center justify-center max-w-xl mx-auto space-y-3"
     >
       <div class="h-12 w-12 rounded-2xl bg-gray-100 dark:bg-gray-700/50 flex items-center justify-center text-gray-400 dark:text-gray-500">
-        <Clock class="h-6 w-6" />
+        <Languages v-if="selectedLanguageScope === 'zh'" class="h-6 w-6" />
+        <Clock v-else class="h-6 w-6" />
       </div>
       <h4 class="text-base font-bold text-gray-900 dark:text-white">
-        {{ t('listen.hots.noPostsFound') || 'No cached posts found in this date range.' }}
+        {{
+          selectedLanguageScope === 'zh'
+            ? (t('listen.hots.noChinesePostsFound') || 'No Chinese posts found in this date range.')
+            : (t('listen.hots.noPostsFound') || 'No cached posts found in this date range.')
+        }}
       </h4>
       <p class="text-xs text-gray-500 dark:text-gray-400 leading-relaxed max-w-md">
-        {{ t('listen.hots.noPostsHint') || 'Enable background sync or click Sync All in the top bar to fetch recent posts into your local cache.' }}
+        {{
+          selectedLanguageScope === 'zh'
+            ? (t('listen.hots.noChinesePostsHint') || 'Switch to the Global tab to explore posts across all languages, or choose a wider date range.')
+            : (t('listen.hots.noPostsHint') || 'Enable background sync or click Sync All in the top bar to fetch recent posts into your local cache.')
+        }}
       </p>
+      <button
+        v-if="selectedLanguageScope === 'zh'"
+        type="button"
+        @click="handleLanguageScopeChange('global')"
+        class="mt-1 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-teal-600 hover:bg-teal-700 text-white transition-colors cursor-pointer whitespace-nowrap"
+      >
+        <Globe class="h-3.5 w-3.5" />
+        <span>{{ t('listen.hots.switchToGlobal') || 'Switch to Global' }}</span>
+      </button>
     </div>
 
     <!-- Trend Line Chart: Volume of Posts Over Time (Recharts) -->

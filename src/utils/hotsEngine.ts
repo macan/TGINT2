@@ -38,6 +38,7 @@ export type {
 };
 export type HotsDateRange = 'today' | 'yesterday' | '3days' | 'week' | 'all';
 export type HotsClusterMode = 'rule' | 'neural' | 'ai';
+export type HotsLanguageScope = 'global' | 'zh';
 
 export interface StructuredLinkPreview {
   url?: string;
@@ -326,6 +327,7 @@ export interface HotsEngineProgress {
 
 export interface HotsAnalysisResult {
   dateRange: HotsDateRange;
+  languageScope?: HotsLanguageScope;
   timeWindow: { start: number; end: number };
   totalPostsAnalyzed: number;
   filteredPostsCount: number;
@@ -3292,6 +3294,70 @@ export async function clusterWithGeminiAI(
   /** Backward-compatible alias: returns true for any non-Chinese title (including English). */
   export const isNonEnglishNonChinese = isNonChineseTitle;
 
+  /**
+   * Determines whether a post's content (sanitized text and optional link preview title/description)
+   * is primarily Chinese (Simplified or Traditional), while excluding Japanese (Kana-dominant),
+   * Korean (Hangul-dominant), Cyrillic/Arabic/other-script, and predominantly Latin posts.
+   */
+  export function isChinesePostContent(
+    text: string,
+    linkPreview?: Pick<StructuredLinkPreview, 'title' | 'description'>
+  ): boolean {
+    const parts: string[] = [];
+    if (text && typeof text === 'string') parts.push(text);
+    if (linkPreview?.title && typeof linkPreview.title === 'string') parts.push(linkPreview.title);
+    if (linkPreview?.description && typeof linkPreview.description === 'string') {
+      parts.push(linkPreview.description);
+    }
+    if (parts.length === 0) return false;
+
+    const cleaned = parts
+      .join(' ')
+      .replace(/<[^>]*>?/gm, ' ')
+      .replace(/https?:\/\/\S+/gi, ' ')
+      .replace(/\bwww\.\S+/gi, ' ')
+      .replace(/@[a-zA-Z0-9_]+/g, ' ')
+      .trim();
+
+    if (cleaned.length < 2) return false;
+
+    const hanCount = (cleaned.match(/[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/g) || []).length;
+    if (hanCount < 2) return false;
+
+    // Exclude Japanese posts (Kanji + Hiragana/Katakana) while tolerating an isolated borrowed glyph in long Chinese text
+    const kanaCount = (cleaned.match(/[\u3040-\u309F\u30A0-\u30FF\u31F0-\u31FF]/g) || []).length;
+    if (
+      (kanaCount >= 2 && hanCount < 8) ||
+      (kanaCount >= 3 && kanaCount / Math.max(1, hanCount + kanaCount) >= 0.12)
+    ) {
+      return false;
+    }
+
+    // Exclude Korean posts that happen to contain Hanja
+    const hangulCount = (cleaned.match(/[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]/g) || []).length;
+    if (hangulCount >= 2 && hangulCount / Math.max(1, hanCount + hangulCount) >= 0.15) {
+      return false;
+    }
+
+    // Exclude Cyrillic, Arabic, Thai, Hebrew, Greek, Devanagari, etc. posts quoting a few Chinese chars
+    const otherNonLatinCount = (
+      cleaned.match(
+        /[\u0400-\u04FF\u0600-\u06FF\u0E00-\u0E7F\u0590-\u05FF\u0370-\u03FF\u0900-\u097F\u0980-\u09FF\u1000-\u109F]/g
+      ) || []
+    ).length;
+    if (otherNonLatinCount >= 4 && hanCount < otherNonLatinCount) {
+      return false;
+    }
+
+    const totalLetters = (cleaned.match(/\p{L}/gu) || []).length;
+    if (totalLetters === 0) return false;
+    const hanRatio = hanCount / totalLetters;
+
+    // Accept substantive Chinese posts even with mixed English brands/tickers, and concise Chinese posts
+    if (hanCount >= 4 && hanRatio >= 0.15) return true;
+    return hanRatio >= 0.35;
+  }
+
   export const INITIAL_TITLE_TRANSLATE_LIMIT = 15;
   const MAX_TITLE_CACHE_SIZE = 2000;
   const titleZhTranslationCache = new Map<string, string>();
@@ -3529,6 +3595,7 @@ function yieldToMain(): Promise<void> {
 export async function processListenHotsData(options: {
   cachedChannels: { nodeId: string; posts: any[] }[];
   dateRange: HotsDateRange;
+  languageScope?: HotsLanguageScope;
   geminiApiKey?: string;
   useAiMode?: boolean;
   clusterMode?: HotsClusterMode;
@@ -3557,6 +3624,7 @@ export async function processListenHotsData(options: {
   const {
     cachedChannels,
     dateRange,
+    languageScope = 'global',
     geminiApiKey,
     useAiMode,
     skipTopicClustering = false,
@@ -3696,6 +3764,10 @@ export async function processListenHotsData(options: {
       }
       if (linkPreview?.description) {
         linkPreview.description = sanitizeTitle(linkPreview.description);
+      }
+
+      if (languageScope === 'zh' && !isChinesePostContent(text, linkPreview)) {
+        continue;
       }
 
       // Media check
@@ -3944,6 +4016,7 @@ export async function processListenHotsData(options: {
 
     return {
       dateRange,
+      languageScope,
       timeWindow: bounds,
       totalPostsAnalyzed,
       filteredPostsCount: inRangePosts.length,
@@ -4016,7 +4089,7 @@ export async function processListenHotsData(options: {
   }
 
   // 5. Translate all non-Chinese topic titles (including English) into Chinese
-  if (hotTopics.length > 0) {
+  if (hotTopics.length > 0 && languageScope !== 'zh') {
     onProgress?.({
       step: 'clustering',
       stage: clusterMode === 'ai' ? 'stage2' : 'stage1',
@@ -4036,6 +4109,7 @@ export async function processListenHotsData(options: {
 
   return {
     dateRange,
+    languageScope,
     timeWindow: bounds,
     totalPostsAnalyzed,
     filteredPostsCount: inRangePosts.length,

@@ -15,6 +15,7 @@ import {
   type HotsClusterMode,
   type HotsDateRange,
   type HotsEngineProgress,
+  type HotsLanguageScope,
   type HotsSpamFilterMode,
   type HotsSpamSensitivity,
 } from '../utils/hotsEngine';
@@ -22,6 +23,7 @@ import {
 export interface HotsWorkerRequestPayload {
   cachedChannels: { nodeId: string; posts: any[] }[];
   dateRange: HotsDateRange;
+  languageScope?: HotsLanguageScope;
   geminiApiKey?: string;
   useAiMode?: boolean;
   clusterMode?: HotsClusterMode;
