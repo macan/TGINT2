@@ -17,6 +17,11 @@ import {
   type HotsAnalysisResult,
   type HotsDateRange,
   type HotsRemoteHeatmapMeta,
+  computePostQualityScore,
+  extractPostForwards,
+  extractPostLinkPreview,
+  extractPostReplies,
+  extractPostText,
   getDateRangeBounds,
 } from './hotsEngine';
 import { normalizeSentimentLabel } from './hotsSentiment';
@@ -108,6 +113,8 @@ export interface RemoteTopicAnalysis {
 export interface RemoteTopicSamplePost {
   post_key?: string;
   channel_key?: string;
+  post_id?: number | string;
+  owner?: string;
   channel_name?: string;
   folder_path?: string;
   root_folder?: string;
@@ -115,10 +122,21 @@ export interface RemoteTopicSamplePost {
   views?: number;
   views_raw?: string;
   reactions_count?: number;
+  reactions?: unknown;
+  outlinks_count?: number;
+  outlinks?: string[];
+  forward_from?: unknown;
   published_at?: number;
+  published_iso?: string;
   similarity?: number;
   preview?: string;
   content?: string;
+  photos?: unknown[];
+  videos?: unknown[];
+  documents?: unknown[];
+  media_types?: string[];
+  media_count?: number;
+  raw_data?: Record<string, unknown> | string | null;
 }
 
 export interface RemoteHotsTopic {
@@ -164,21 +182,34 @@ export interface RemoteHotsTopic {
 
 export interface RemoteHotsPost {
   id?: number | string;
+  post_id?: number | string;
   run_id?: number;
   timescale?: string;
   rank?: number;
   post_key?: string;
   channel_key?: string;
+  owner?: string;
   channel_name?: string;
   folder_path?: string;
   root_folder?: string;
   views?: number;
   views_raw?: string;
   reactions_count?: number;
+  reactions?: unknown;
+  outlinks_count?: number;
+  outlinks?: string[];
+  forward_from?: unknown;
   published_at?: number;
+  published_iso?: string;
   url?: string;
   content_preview?: string;
   content?: string;
+  photos?: unknown[];
+  videos?: unknown[];
+  documents?: unknown[];
+  media_types?: string[];
+  media_count?: number;
+  raw_data?: Record<string, unknown> | string | null;
 }
 
 export interface RemoteHotsChannel {
@@ -430,42 +461,170 @@ export async function triggerRemoteHotsRecompute(
 // Transformers: Remote OpenAPI Payloads -> Mature HotsDashboard UI Types
 // ---------------------------------------------------------------------------
 
+function parseRemoteRawData(rawData: unknown): Record<string, any> | null {
+  if (!rawData) return null;
+  if (typeof rawData === 'object' && !Array.isArray(rawData)) {
+    return { ...(rawData as Record<string, any>) };
+  }
+  if (typeof rawData === 'string') {
+    const trimmed = rawData.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, any>;
+        }
+      } catch {
+        // ignore malformed raw_data JSON string
+      }
+    }
+  }
+  return null;
+}
+
 export function transformRemotePostItem(
   raw: RemoteHotsPost | RemoteTopicSamplePost,
   fallbackIndex = 0
 ): HotPostItem {
-  const channelKey = cleanChannelKey(raw.channel_key);
-  const channelTitle = (raw.channel_name || channelKey || 'Telegram Channel').trim();
+  const parsedRawData = parseRemoteRawData(raw.raw_data);
+
+  const channelKey = cleanChannelKey(
+    raw.channel_key ||
+      raw.owner ||
+      (typeof parsedRawData?.user === 'string' ? parsedRawData.user : undefined)
+  );
+  const channelTitle = (
+    raw.channel_name ||
+    (typeof parsedRawData?.author === 'string' && parsedRawData.author.trim()
+      ? parsedRawData.author
+      : '') ||
+    channelKey ||
+    'Telegram Channel'
+  ).trim();
   const postKey =
     (typeof raw.post_key === 'string' && raw.post_key.trim()) ||
-    `${channelKey || 'remote'}.${fallbackIndex + 1}`;
-  const postId = parsePostIdFromKeyOrUrl(postKey, raw.url, (raw as RemoteHotsPost).id ?? fallbackIndex + 1);
-  const dateMs = normalizeRemoteTimestampMs(raw.published_at);
-  const fullText = String(
-    (raw as RemoteTopicSamplePost).content ||
-      (raw as RemoteHotsPost).content_preview ||
-      (raw as RemoteTopicSamplePost).preview ||
-      ''
-  ).trim();
-  const cleanSnippet = fullText.replace(/\s+/g, ' ').trim().slice(0, 280);
+    `${channelKey || 'remote'}.${raw.post_id ?? fallbackIndex + 1}`;
+  const postId = parsePostIdFromKeyOrUrl(
+    postKey,
+    raw.url || (typeof parsedRawData?.url === 'string' ? parsedRawData.url : undefined),
+    raw.post_id ?? (raw as RemoteHotsPost).id ?? fallbackIndex + 1
+  );
+
+  // Resolve timestamp from published_at or raw_data.date / published_iso
+  let dateMs = normalizeRemoteTimestampMs(raw.published_at);
+  if (!dateMs) {
+    const isoCandidate = parsedRawData?.date || raw.published_iso;
+    if (typeof isoCandidate === 'string' && isoCandidate) {
+      const parsedTs = Date.parse(isoCandidate);
+      if (Number.isFinite(parsedTs) && parsedTs > 0) {
+        dateMs = parsedTs;
+      }
+    } else if (typeof isoCandidate === 'number') {
+      dateMs = normalizeRemoteTimestampMs(isoCandidate);
+    }
+  }
+
   const views = Math.max(0, Number(raw.views) || 0);
   const reactionsCount = Math.max(0, Number(raw.reactions_count) || 0);
   const postUrl =
+    (typeof parsedRawData?.url === 'string' && parsedRawData.url.trim()) ||
     (typeof raw.url === 'string' && raw.url.trim()) ||
     (channelKey && /^\d+$/.test(postId) ? `https://t.me/${channelKey}/${postId}` : undefined);
 
-  const syntheticData: Record<string, unknown> = {
-    content: fullText,
-    message: fullText,
-    date: dateMs > 0 ? Math.floor(dateMs / 1000) : undefined,
+  // Build full post.data starting from raw_data (exact Global tab format) with safe fallbacks
+  const mergedData: Record<string, any> = parsedRawData ? { ...parsedRawData } : {};
+
+  if (!mergedData.url && postUrl) {
+    mergedData.url = postUrl;
+  }
+  if (!mergedData.date) {
+    if (raw.published_iso) {
+      mergedData.date = raw.published_iso;
+    } else if (dateMs > 0) {
+      mergedData.date = Math.floor(dateMs / 1000);
+    }
+  }
+  if (!mergedData.user && channelKey) {
+    mergedData.user = `https://t.me/${channelKey}`;
+  }
+  if (mergedData.views == null || mergedData.views === '') {
+    mergedData.views = raw.views_raw || views;
+  }
+  if (!mergedData.content && !mergedData.message && !mergedData.text) {
+    const fallbackText = String(
+      raw.content ||
+        (raw as RemoteHotsPost).content_preview ||
+        (raw as RemoteTopicSamplePost).preview ||
+        ''
+    ).trim();
+    if (fallbackText) {
+      mergedData.content = fallbackText;
+    }
+  }
+  if ((!Array.isArray(mergedData.photos) || mergedData.photos.length === 0) && Array.isArray(raw.photos) && raw.photos.length > 0) {
+    mergedData.photos = raw.photos;
+  }
+  if ((!Array.isArray(mergedData.videos) || mergedData.videos.length === 0) && Array.isArray(raw.videos) && raw.videos.length > 0) {
+    mergedData.videos = raw.videos;
+  }
+  if ((!Array.isArray(mergedData.documents) || mergedData.documents.length === 0) && Array.isArray(raw.documents) && raw.documents.length > 0) {
+    mergedData.documents = raw.documents;
+  }
+  if (!mergedData.reactions && raw.reactions) {
+    mergedData.reactions = raw.reactions;
+  }
+  if (!mergedData.outlinks && Array.isArray(raw.outlinks) && raw.outlinks.length > 0) {
+    mergedData.outlinks = raw.outlinks;
+  }
+  if (!mergedData.forward_from && raw.forward_from) {
+    mergedData.forward_from = raw.forward_from;
+  }
+  if (!mergedData.linkPreview && mergedData.link_preview && typeof mergedData.link_preview === 'object') {
+    mergedData.linkPreview = mergedData.link_preview;
+  }
+  if (raw.folder_path && !mergedData.folder_path) {
+    mergedData.folder_path = raw.folder_path;
+  }
+  if (raw.root_folder && !mergedData.root_folder) {
+    mergedData.root_folder = raw.root_folder;
+  }
+
+  const probeWrapper = { data: mergedData, content: raw.content, views };
+  const fullText = (
+    extractPostText(probeWrapper) ||
+    String(
+      raw.content ||
+        (raw as RemoteHotsPost).content_preview ||
+        (raw as RemoteTopicSamplePost).preview ||
+        ''
+    )
+  ).trim();
+  const cleanSnippet = fullText.replace(/\s+/g, ' ').trim().slice(0, 280);
+  const linkPreview = extractPostLinkPreview(probeWrapper);
+
+  const photosArr = Array.isArray(mergedData.photos) ? mergedData.photos : [];
+  const videosArr = Array.isArray(mergedData.videos) ? mergedData.videos : [];
+  const docsArr = Array.isArray(mergedData.documents) ? mergedData.documents : [];
+  const hasPhoto = photosArr.length > 0;
+  const hasVideo = videosArr.length > 0;
+  const hasDoc = docsArr.length > 0;
+  const hasMedia = hasPhoto || hasVideo || hasDoc || (Number(raw.media_count) || 0) > 0;
+  let mediaType: HotPostItem['mediaType'];
+  if (hasPhoto && hasVideo) mediaType = 'mixed';
+  else if (hasVideo) mediaType = 'video';
+  else if (hasPhoto) mediaType = 'photo';
+  else if (hasDoc) mediaType = 'document';
+
+  const forwards = extractPostForwards(probeWrapper);
+  const replies = extractPostReplies(probeWrapper) || reactionsCount;
+  const qualityScore = computePostQualityScore({
+    data: mergedData,
     views,
-    url: postUrl,
-    author: channelTitle,
-    user: channelKey || undefined,
-    reactions_count: reactionsCount,
-    folder_path: raw.folder_path || undefined,
-    root_folder: raw.root_folder || undefined,
-  };
+    forwards,
+    replies,
+    text: fullText,
+    linkPreview,
+  });
 
   return {
     id: postId,
@@ -477,14 +636,16 @@ export function transformRemotePostItem(
     text: fullText,
     cleanSnippet,
     views,
-    forwards: 0,
-    replies: reactionsCount,
+    forwards,
+    replies,
     date: dateMs,
     dateStr: formatRemoteDateStr(dateMs),
     url: postUrl,
-    hasMedia: false,
-    qualityScore: views > 0 ? Math.round(Math.log10(views + 10) * 25) : 10,
-    data: syntheticData,
+    linkPreview,
+    hasMedia,
+    mediaType,
+    qualityScore,
+    data: mergedData,
     raw,
   };
 }
@@ -602,6 +763,17 @@ export function transformRemoteTopic(
 
   const domainSet = new Set<string>();
   for (const sp of samplePosts) {
+    if (sp.linkPreview?.domain) {
+      domainSet.add(sp.linkPreview.domain);
+    }
+    const outlinks = Array.isArray(sp.data?.outlinks) ? sp.data.outlinks : [];
+    for (const ol of outlinks) {
+      if (typeof ol === 'string') {
+        for (const d of extractNonTelegramDomains(ol)) {
+          domainSet.add(d);
+        }
+      }
+    }
     for (const d of extractNonTelegramDomains(sp.text)) {
       domainSet.add(d);
     }

@@ -166,7 +166,9 @@ const selectedLanguageScope = computed<HotsLanguageScope>(() =>
 );
 
 // Remote Hots ephemeral runtime state (NEVER cached into IndexedDB or localStorage)
+const REMOTE_AUTO_REFRESH_MS = 60_000;
 const remoteError = ref<string>("");
+const isRemoteBackgroundRefreshing = ref(false);
 const remoteFolders = ref<RemoteFolderEntry[]>([]);
 const remoteFoldersLoaded = ref(false);
 const remoteFolderFilter = ref<string>("");
@@ -179,6 +181,8 @@ const remoteRecomputeNotice = ref<string>("");
 const isLoadingRemoteTopicPosts = ref(false);
 const remoteTopicPostsError = ref<string>("");
 const remoteSeenTopicTypes = ref<string[]>([]);
+let remoteAutoRefreshInterval: ReturnType<typeof setInterval> | null = null;
+let lastRemoteFetchCompletedAt = 0;
 
 const DEFAULT_REMOTE_TOPIC_TYPES = [
   "political",
@@ -705,10 +709,43 @@ async function ensureRemoteFoldersLoaded() {
   }
 }
 
-async function runRemoteAnalysis() {
-  if (remoteAbortController) {
-    remoteAbortController.abort();
-    remoteAbortController = null;
+function stopRemoteAutoRefreshTimer() {
+  if (remoteAutoRefreshInterval) {
+    clearInterval(remoteAutoRefreshInterval);
+    remoteAutoRefreshInterval = null;
+  }
+}
+
+function startRemoteAutoRefreshTimer() {
+  stopRemoteAutoRefreshTimer();
+  if (!isRemoteTab.value) return;
+  remoteAutoRefreshInterval = setInterval(() => {
+    if (!isRemoteTab.value) {
+      stopRemoteAutoRefreshTimer();
+      return;
+    }
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+      return;
+    }
+    void runRemoteAnalysis({ silent: true });
+  }, REMOTE_AUTO_REFRESH_MS);
+}
+
+async function runRemoteAnalysis(options: { silent?: boolean } = {}) {
+  const silent = Boolean(options.silent);
+
+  if (silent) {
+    if (!isRemoteTab.value || isComputing.value || isRemoteBackgroundRefreshing.value) {
+      return;
+    }
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+      return;
+    }
+  } else {
+    if (remoteAbortController) {
+      remoteAbortController.abort();
+      remoteAbortController = null;
+    }
   }
 
   const runId = ++activeAnalysisRunId;
@@ -719,18 +756,23 @@ async function runRemoteAnalysis() {
   const targetRange = selectedDateRange.value;
   const timescale = mapDateRangeToRemoteTimescale(targetRange);
 
-  remoteError.value = "";
-  needsNeuralModelDownload.value = null;
-  isComputing.value = true;
-  isTopicsComputing.value = true;
-  computeProgress.value = {
-    step: "scanning",
-    percent: 35,
-    message: t("listen.hots.remoteLoading") || "Fetching live clusters from remote computing center..."
-  };
+  if (silent) {
+    isRemoteBackgroundRefreshing.value = true;
+  } else {
+    remoteError.value = "";
+    needsNeuralModelDownload.value = null;
+    isComputing.value = true;
+    isTopicsComputing.value = true;
+    computeProgress.value = {
+      step: "scanning",
+      percent: 35,
+      message: t("listen.hots.remoteLoading") || "Fetching live clusters from remote computing center..."
+    };
 
-  if (!analysisResult.value?.isRemote || analysisResult.value.dateRange !== targetRange) {
-    analysisResult.value = null;
+    if (!analysisResult.value?.isRemote || analysisResult.value.dateRange !== targetRange) {
+      analysisResult.value = null;
+    }
+    startRemoteAutoRefreshTimer();
   }
 
   void ensureRemoteFoldersLoaded();
@@ -764,9 +806,34 @@ async function runRemoteAnalysis() {
 
     const transformed = transformRemoteHotsToAnalysisResult(remoteRes, targetRange);
     analysisResult.value = transformed;
-    computeProgress.value = { step: "done", percent: 100, message: "" };
+    remoteError.value = "";
+    lastRemoteFetchCompletedAt = Date.now();
+
+    // Keep an open remote topic detail modal synchronized without discarding already-loaded full posts
+    if (inspectedTopic.value?.isRemote && inspectedTopic.value.remoteClusterId != null) {
+      const matched = transformed.hotTopics.find(
+        (tp) => tp.remoteClusterId === inspectedTopic.value?.remoteClusterId
+      );
+      if (matched) {
+        inspectedTopic.value = {
+          ...matched,
+          posts: inspectedTopic.value.remotePostsLoaded
+            ? inspectedTopic.value.posts
+            : matched.posts,
+          remotePostsLoaded: inspectedTopic.value.remotePostsLoaded || matched.remotePostsLoaded,
+        };
+      }
+    }
+
+    if (!silent) {
+      computeProgress.value = { step: "done", percent: 100, message: "" };
+    }
   } catch (err: any) {
     if (runId !== activeAnalysisRunId || err?.name === "AbortError") return;
+    if (silent && analysisResult.value?.isRemote) {
+      console.warn("Background remote hots refresh failed; keeping current view:", err);
+      return;
+    }
     console.error("Failed to fetch remote hots analysis:", err);
     remoteError.value =
       err?.message ||
@@ -777,9 +844,14 @@ async function runRemoteAnalysis() {
     if (remoteAbortController === controller) {
       remoteAbortController = null;
     }
+    if (silent) {
+      isRemoteBackgroundRefreshing.value = false;
+    }
     if (runId === activeAnalysisRunId) {
-      isComputing.value = false;
-      isTopicsComputing.value = false;
+      if (!silent) {
+        isComputing.value = false;
+        isTopicsComputing.value = false;
+      }
       activeAnalysisRunKey = "";
     }
   }
@@ -1272,12 +1344,17 @@ function handleTabScopeChange(scope: HotsDashboardTab) {
   if (scope === "remote") {
     // Cancel any active local neural worker when switching to Remote
     abortHotsEmbedWorker();
+  } else {
+    stopRemoteAutoRefreshTimer();
   }
   selectedTabScope.value = scope;
   localStorage.setItem(LANGUAGE_SCOPE_STORAGE_KEY, scope);
   inspectedTopic.value = null;
   inspectedPost.value = null;
   needsNeuralModelDownload.value = null;
+  if (scope === "remote") {
+    startRemoteAutoRefreshTimer();
+  }
   runAnalysis();
 }
 
@@ -1679,7 +1756,12 @@ function handleWindowResumeOrFocus() {
   if (typeof document !== "undefined" && document.visibilityState === "hidden") {
     return;
   }
-  checkAndHandleCalendarDayChange();
+  if (checkAndHandleCalendarDayChange()) {
+    return;
+  }
+  if (isRemoteTab.value && Date.now() - lastRemoteFetchCompletedAt >= REMOTE_AUTO_REFRESH_MS) {
+    void runRemoteAnalysis({ silent: true });
+  }
 }
 
 function triggerImmediateRecalculation() {
@@ -1816,6 +1898,10 @@ onMounted(() => {
   dayCheckInterval = setInterval(() => {
     checkAndHandleCalendarDayChange();
   }, 60_000);
+
+  if (isRemoteTab.value) {
+    startRemoteAutoRefreshTimer();
+  }
 
   if (initialDateRolloverReset) {
     showDayRolloverNotice(formatHotsDateRangeSummary("today"));
@@ -1956,6 +2042,7 @@ watch(
 
 onUnmounted(() => {
   clearPendingRecalculation();
+  stopRemoteAutoRefreshTimer();
   abortRemoteRequests();
   cleanupTopicTranslateObserver();
   dismissDayRolloverNotice();
@@ -2317,7 +2404,10 @@ onUnmounted(() => {
           class="flex items-center gap-1.5 px-3 py-1.5 rounded-2xl text-xs font-bold bg-white hover:bg-teal-50 dark:bg-gray-800 dark:hover:bg-gray-700 text-teal-700 dark:text-teal-300 border border-teal-200/80 dark:border-teal-800/60 transition-all cursor-pointer select-none shadow-2xs active:scale-95 disabled:opacity-50 whitespace-nowrap shrink-0"
           :title="isRemoteTab ? (t('listen.hots.remoteRefresh') || 'Refresh') : (t('listen.hots.refresh') || 'Re-calculate')"
         >
-          <RefreshCw class="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" :class="{ 'animate-spin': isComputing }" />
+          <RefreshCw
+            class="h-3.5 w-3.5 text-teal-600 dark:text-teal-400"
+            :class="{ 'animate-spin': isComputing || (isRemoteTab && isRemoteBackgroundRefreshing) }"
+          />
           <span class="hidden sm:inline">
             {{ isRemoteTab ? (t('listen.hots.remoteRefresh') || 'Refresh') : (t('listen.hots.refresh') || 'Re-calculate') }}
           </span>
@@ -2325,13 +2415,28 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- Scope Tab Bar (Global vs Chinese vs Remote) -->
+    <!-- Scope Tab Bar (Remote vs Global vs Chinese) -->
     <div class="w-full border-b border-gray-200/80 dark:border-gray-700/80 flex items-center justify-between gap-4 flex-wrap">
       <div
         role="tablist"
         :aria-label="t('listen.hots.scopeTabsAria') || 'Content scope'"
         class="flex items-center gap-1 -mb-px overflow-x-auto"
       >
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="selectedTabScope === 'remote'"
+          @click="handleTabScopeChange('remote')"
+          class="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-bold border-b-2 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          :class="[
+            selectedTabScope === 'remote'
+              ? 'border-sky-600 dark:border-sky-400 text-sky-700 dark:text-sky-300'
+              : 'border-transparent text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white hover:border-gray-300 dark:hover:border-gray-600'
+          ]"
+        >
+          <Cloud class="h-4 w-4 shrink-0" />
+          <span>{{ t('listen.hots.scopeRemote') || 'Remote' }}</span>
+        </button>
         <button
           type="button"
           role="tab"
@@ -2361,21 +2466,6 @@ onUnmounted(() => {
         >
           <Languages class="h-4 w-4 shrink-0" />
           <span>{{ t('listen.hots.scopeChinese') || 'Chinese' }}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="selectedTabScope === 'remote'"
-          @click="handleTabScopeChange('remote')"
-          class="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-bold border-b-2 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-          :class="[
-            selectedTabScope === 'remote'
-              ? 'border-sky-600 dark:border-sky-400 text-sky-700 dark:text-sky-300'
-              : 'border-transparent text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white hover:border-gray-300 dark:hover:border-gray-600'
-          ]"
-        >
-          <Cloud class="h-4 w-4 shrink-0" />
-          <span>{{ t('listen.hots.scopeRemote') || 'Remote' }}</span>
         </button>
       </div>
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue';
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue';
 import {
   Flame,
   Eye,
@@ -53,6 +53,21 @@ const activeMetric = ref<HeatmapMetric>('posts');
 const windowMode = ref<HeatmapWindowMode>('range');
 const maxClusters = ref<number>(12);
 const isCollapsed = ref<boolean>(false);
+const currentTimeTick = ref<number>(Date.now());
+let currentTimeTimer: ReturnType<typeof setInterval> | null = null;
+
+onMounted(() => {
+  currentTimeTimer = setInterval(() => {
+    currentTimeTick.value = Date.now();
+  }, 60_000);
+});
+
+onUnmounted(() => {
+  if (currentTimeTimer) {
+    clearInterval(currentTimeTimer);
+    currentTimeTimer = null;
+  }
+});
 
 // Reset to active range mode whenever user switches the top-level date range
 // (keeps 'yesterday' cleanly in range mode since yesterday is strictly outside last 24h)
@@ -85,6 +100,7 @@ const matrix = computed(() => {
     metric: activeMetric.value,
     windowMode: canToggle24h.value ? windowMode.value : 'range',
     maxClusters: maxClusters.value,
+    now: new Date(currentTimeTick.value),
     remoteHeatmap: props.remoteHeatmap,
   });
 });

@@ -376,12 +376,67 @@ function quantizeThermalLevel(value: number, maxValue: number): {
   return { normalized, level: 4 };
 }
 
+function isRemoteHeatmapBucketCurrent(
+  bucketLabel: string,
+  fullLabel: string,
+  unit: string,
+  dateRange: HotsDateRange,
+  nowDate: Date
+): boolean {
+  // Yesterday is strictly in the past
+  if (dateRange === 'yesterday') return false;
+
+  const localYear = nowDate.getFullYear();
+  const localMonth = nowDate.getMonth() + 1;
+  const localDay = nowDate.getDate();
+  const localHour = nowDate.getHours();
+  const localDateKey = `${localYear}-${String(localMonth).padStart(2, '0')}-${String(localDay).padStart(2, '0')}`;
+  const normUnit = unit.toLowerCase();
+
+  // Hourly slots (e.g., Today: labels "00".."23", full_labels "2026-12-04 00:00–00:59")
+  if (normUnit === 'hour' || normUnit === '1h' || normUnit === 'hr') {
+    const hourRangeMatch = fullLabel.match(/(\d{1,2}):\d{2}\s*[–-]\s*(\d{1,2}):\d{2}/);
+    if (hourRangeMatch) {
+      const startH = Number(hourRangeMatch[1]);
+      const endH = Number(hourRangeMatch[2]);
+      if (Number.isFinite(startH) && Number.isFinite(endH)) {
+        return localHour >= startH && localHour <= endH;
+      }
+    }
+    const labelHourMatch = bucketLabel.trim().match(/^(\d{1,2})(?:h|:00)?$/i);
+    if (labelHourMatch) {
+      return Number(labelHourMatch[1]) === localHour;
+    }
+    return false;
+  }
+
+  // Multi-hour blocks (e.g., 3d: full_labels "2026-12-03 15:00–17:59")
+  const multiHourMatch = fullLabel.match(
+    /(\d{4}-\d{2}-\d{2})\s+(\d{1,2}):\d{2}\s*[–-]\s*(\d{1,2}):\d{2}/
+  );
+  if (multiHourMatch) {
+    const [, dateStr, startHStr, endHStr] = multiHourMatch;
+    const startH = Number(startHStr);
+    const endH = Number(endHStr);
+    return dateStr === localDateKey && localHour >= startH && localHour <= endH;
+  }
+
+  // Daily slots (e.g., 7d / 30d: full_labels "2026-12-03")
+  const dayMatch = fullLabel.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (dayMatch) {
+    return dayMatch[1] === localDateKey;
+  }
+
+  return false;
+}
+
 function buildRemoteClusterHeatmapData(
   topics: HotTopicCluster[],
   dateRange: HotsDateRange,
   remoteHeatmap: HotsRemoteHeatmapMeta,
   metric: HeatmapMetric,
-  maxClusters: number
+  maxClusters: number,
+  nowDate: Date
 ): ClusterHeatmapMatrix {
   const labels = Array.isArray(remoteHeatmap.labels) ? remoteHeatmap.labels : [];
   const fullLabels = Array.isArray(remoteHeatmap.full_labels) ? remoteHeatmap.full_labels : labels;
@@ -401,7 +456,7 @@ function buildRemoteClusterHeatmapData(
       shortLabel,
       dayGroup,
       fullLabel: full,
-      isCurrent: i === bucketCount - 1 && dateRange === 'today',
+      isCurrent: isRemoteHeatmapBucketCurrent(lbl, full, unit, dateRange, nowDate),
     };
   });
 
@@ -593,7 +648,8 @@ export function buildClusterHeatmapData(
       dateRange,
       options.remoteHeatmap,
       metric,
-      maxClusters
+      maxClusters,
+      nowDate
     );
   }
   const {
