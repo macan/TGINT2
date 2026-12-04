@@ -11,7 +11,11 @@ import {
   Grid2x2,
 } from 'lucide-vue-next';
 import { useI18n } from '../../i18n';
-import type { HotTopicCluster, HotsDateRange } from '../../utils/hotsEngine';
+import type {
+  HotTopicCluster,
+  HotsDateRange,
+  HotsRemoteHeatmapMeta,
+} from '../../utils/hotsEngine';
 import {
   buildClusterHeatmapData,
   type HeatmapCell,
@@ -27,11 +31,15 @@ const props = withDefaults(
     dayKey?: string;
     isDark?: boolean;
     isComputing?: boolean;
+    isRemote?: boolean;
+    remoteHeatmap?: HotsRemoteHeatmapMeta | null;
   }>(),
   {
     dayKey: '',
     isDark: false,
     isComputing: false,
+    isRemote: false,
+    remoteHeatmap: null,
   }
 );
 
@@ -59,7 +67,17 @@ watch(
   }
 );
 
-const canToggle24h = computed(() => props.dateRange !== 'yesterday');
+const hasPrecomputedRemoteHeatmap = computed(() =>
+  Boolean(
+    props.remoteHeatmap &&
+      Array.isArray(props.remoteHeatmap.labels) &&
+      props.remoteHeatmap.labels.length > 0
+  )
+);
+
+const canToggle24h = computed(
+  () => !hasPrecomputedRemoteHeatmap.value && props.dateRange !== 'yesterday'
+);
 
 const matrix = computed(() => {
   void props.dayKey;
@@ -67,6 +85,7 @@ const matrix = computed(() => {
     metric: activeMetric.value,
     windowMode: canToggle24h.value ? windowMode.value : 'range',
     maxClusters: maxClusters.value,
+    remoteHeatmap: props.remoteHeatmap,
   });
 });
 
@@ -83,7 +102,9 @@ const activeRangeButtonLabel = computed(() => {
     case 'week':
       return t('listen.hots.lastWeek') || 'Last Week';
     default:
-      return t('listen.hots.allTime') || 'All Time';
+      return props.isRemote
+        ? (t('listen.hots.last30Days') || '30 Days')
+        : (t('listen.hots.allTime') || 'All Time');
   }
 });
 

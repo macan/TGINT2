@@ -29,11 +29,13 @@ const props = withDefaults(
     dayKey?: string;
     isDark?: boolean;
     isComputing?: boolean;
+    isRemote?: boolean;
   }>(),
   {
     dayKey: '',
     isDark: false,
-    isComputing: false
+    isComputing: false,
+    isRemote: false
   }
 );
 
@@ -68,7 +70,7 @@ const dateRangeLabel = computed(() => {
     case 'week':
       return 'Last Week (Daily)';
     default:
-      return 'All Time';
+      return props.isRemote ? 'Last 30 Days' : 'All Time';
   }
 });
 
@@ -302,7 +304,11 @@ watch(
           No posts found within {{ dateRangeLabel }}.
         </p>
         <p class="text-[11px]">
-          Posts synced into local IndexedDB will plot dynamically here.
+          {{
+            isRemote
+              ? 'Top posts returned by the remote hots computing service will plot dynamically here.'
+              : 'Posts synced into local IndexedDB will plot dynamically here.'
+          }}
         </p>
       </div>
 

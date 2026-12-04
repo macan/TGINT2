@@ -1,0 +1,783 @@
+/**
+ * Standalone Remote Hots Computing Service Client & Data Transformer
+ *
+ * Connects to https://tg-hots-mc.gogingko.net (via same-origin /api/remote-hots proxy
+ * when an API backend is available, avoiding browser CORS blocks).
+ *
+ * IMPORTANT: Remote computed clusters are NEVER persisted into local IndexedDB or localStorage.
+ */
+
+import { format } from 'date-fns';
+import { probeApiBackend } from './apiCapabilities';
+import {
+  type ClusterTag,
+  type HotChannelItem,
+  type HotPostItem,
+  type HotTopicCluster,
+  type HotsAnalysisResult,
+  type HotsDateRange,
+  type HotsRemoteHeatmapMeta,
+  getDateRangeBounds,
+} from './hotsEngine';
+import { normalizeSentimentLabel } from './hotsSentiment';
+
+export const REMOTE_HOTS_DIRECT_ORIGIN = 'https://tg-hots-mc.gogingko.net';
+
+export type RemoteHotsTimescale = 'today' | 'yesterday' | '3d' | '7d' | '30d';
+export type RemoteChannelSort = 'impact' | 'total_views' | 'avg_views' | 'post_count';
+export type RemoteTopicPostsSort = 'views' | 'time_desc' | 'time_asc' | 'sim';
+
+export interface RemoteHotsFilterParams {
+  folder?: string;
+  topicType?: string;
+  sentiment?: string;
+  q?: string;
+  channelSort?: RemoteChannelSort;
+}
+
+export interface RemoteFolderEntry {
+  name: string;
+  count: number;
+}
+
+export interface RemoteHotsRunMeta {
+  run_id?: number;
+  timescale?: string;
+  window_start?: number;
+  window_end?: number;
+  total_posts?: number;
+  clean_posts?: number;
+  embedded_posts?: number;
+  topics_count?: number;
+  channels_count?: number;
+  duration_ms?: number;
+  computed_at?: number;
+  is_latest?: number | boolean;
+}
+
+export interface RemoteHotsStatusResponse {
+  folders?: RemoteFolderEntry[];
+  hots?: {
+    runs?: Record<string, RemoteHotsRunMeta>;
+    [key: string]: unknown;
+  };
+  [key: string]: unknown;
+}
+
+export interface RemoteTopicNer {
+  text?: string;
+  type?: string;
+  count?: number;
+  score?: number;
+}
+
+export interface RemoteTopicNumberFact {
+  value?: string;
+  kind?: string;
+  context?: string;
+  count?: number;
+  score?: number;
+}
+
+export interface RemoteTopicTag {
+  tag?: string;
+  label?: string;
+  source?: string;
+  score?: number;
+}
+
+export interface RemoteTopicAnalysis {
+  source?: string;
+  model?: string;
+  topic?: string;
+  topic_confidence?: number;
+  secondary_topic?: string;
+  primary_region?: string;
+  secondary_region?: string;
+  domestic_orientation?: string;
+  read_value_importance?: string;
+  sentiment?: string;
+  sentiment_confidence?: number;
+  sentiment_score?: number;
+  sentiment_polarity?: number;
+  numbers?: RemoteTopicNumberFact[];
+  ners?: RemoteTopicNer[];
+  tags?: RemoteTopicTag[];
+}
+
+export interface RemoteTopicSamplePost {
+  post_key?: string;
+  channel_key?: string;
+  channel_name?: string;
+  folder_path?: string;
+  root_folder?: string;
+  url?: string;
+  views?: number;
+  views_raw?: string;
+  reactions_count?: number;
+  published_at?: number;
+  similarity?: number;
+  preview?: string;
+  content?: string;
+}
+
+export interface RemoteHotsTopic {
+  rank?: number;
+  cluster_id: number;
+  title?: string;
+  briefing?: string;
+  lang?: string;
+  title_zh?: string;
+  briefing_zh?: string;
+  topic_type?: string;
+  sentiment?: string;
+  sentiment_score?: number;
+  analysis?: RemoteTopicAnalysis;
+  keywords?: string[];
+  hot_score?: number;
+  post_count?: number;
+  posts_per_hour?: number;
+  unique_channels?: number;
+  total_views?: number;
+  avg_views?: number;
+  max_views?: number;
+  total_reactions?: number;
+  earliest_post_at?: number;
+  latest_post_at?: number;
+  channel_dist?: Array<{
+    channel_key?: string;
+    channel_name?: string;
+    count?: number;
+    views?: number;
+  }>;
+  folder_dist?: Array<{
+    folder?: string;
+    count?: number;
+  }>;
+  sample_posts?: RemoteTopicSamplePost[];
+  activity?: {
+    posts?: number[];
+    views?: number[];
+    channels?: number[];
+  };
+}
+
+export interface RemoteHotsPost {
+  id?: number | string;
+  run_id?: number;
+  timescale?: string;
+  rank?: number;
+  post_key?: string;
+  channel_key?: string;
+  channel_name?: string;
+  folder_path?: string;
+  root_folder?: string;
+  views?: number;
+  views_raw?: string;
+  reactions_count?: number;
+  published_at?: number;
+  url?: string;
+  content_preview?: string;
+  content?: string;
+}
+
+export interface RemoteHotsChannel {
+  id?: number | string;
+  run_id?: number;
+  timescale?: string;
+  rank?: number;
+  channel_key?: string;
+  channel_name?: string;
+  folder_path?: string;
+  root_folder?: string;
+  impact_score?: number;
+  post_count?: number;
+  total_views?: number;
+  avg_views?: number;
+  median_views?: number;
+  max_views?: number;
+  total_reactions?: number;
+  hot_topic_count?: number;
+  avg_post_gap_sec?: number;
+  latest_post_at?: number;
+}
+
+export interface RemoteHotsResponse {
+  timescale: string;
+  run?: RemoteHotsRunMeta | null;
+  heatmap?: HotsRemoteHeatmapMeta | null;
+  topics?: RemoteHotsTopic[];
+  posts?: RemoteHotsPost[];
+  channels?: RemoteHotsChannel[];
+}
+
+export interface RemoteHotsTopicPostsResponse {
+  timescale?: string;
+  run_id?: number;
+  cluster_id?: number;
+  returned_count?: number;
+  posts?: RemoteTopicSamplePost[];
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+export function mapDateRangeToRemoteTimescale(range: HotsDateRange): RemoteHotsTimescale {
+  switch (range) {
+    case 'today':
+      return 'today';
+    case 'yesterday':
+      return 'yesterday';
+    case '3days':
+      return '3d';
+    case 'week':
+      return '7d';
+    case 'all':
+    default:
+      return '30d';
+  }
+}
+
+export function normalizeRemoteTimestampMs(ts?: number | string | null): number {
+  if (ts == null || ts === '') return 0;
+  const num = Number(ts);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  // Remote API emits Unix epoch seconds; normalize to milliseconds
+  return num < 10_000_000_000 ? Math.round(num * 1000) : Math.round(num);
+}
+
+function cleanChannelKey(raw?: string | null): string {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw
+    .trim()
+    .replace(/^https?:\/\/(?:t\.me|telegram\.me)\/(?:s\/)?/i, '')
+    .replace(/^@+/, '')
+    .split('/')[0]
+    .trim();
+}
+
+function parsePostIdFromKeyOrUrl(postKey?: string, url?: string, fallback?: string | number): string {
+  if (postKey && typeof postKey === 'string') {
+    const dotIdx = postKey.lastIndexOf('.');
+    if (dotIdx > 0 && /^\d+$/.test(postKey.slice(dotIdx + 1))) {
+      return postKey.slice(dotIdx + 1);
+    }
+    const colonIdx = postKey.lastIndexOf(':');
+    if (colonIdx > 0 && /^\d+$/.test(postKey.slice(colonIdx + 1))) {
+      return postKey.slice(colonIdx + 1);
+    }
+  }
+  if (url && typeof url === 'string') {
+    const m = url.match(/\/(\d+)(?:[?#].*)?$/);
+    if (m?.[1]) return m[1];
+  }
+  return String(fallback ?? postKey ?? '');
+}
+
+function formatRemoteDateStr(ms: number): string {
+  if (!ms || !Number.isFinite(ms)) return '';
+  try {
+    return format(new Date(ms), 'MMM d, yyyy HH:mm');
+  } catch {
+    return '';
+  }
+}
+
+function formatCategoryLabel(raw?: string | null): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const cleaned = raw.trim();
+  if (!cleaned) return undefined;
+  return cleaned
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+function extractNonTelegramDomains(text: string): string[] {
+  if (!text) return [];
+  const matches = text.match(/https?:\/\/([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g) || [];
+  const domains = new Set<string>();
+  for (const m of matches) {
+    try {
+      const host = new URL(m).hostname.replace(/^www\./i, '').toLowerCase();
+      if (host && host !== 't.me' && host !== 'telegram.me') {
+        domains.add(host);
+      }
+    } catch {
+      // ignore invalid URLs
+    }
+  }
+  return Array.from(domains);
+}
+
+function resolveRemoteSentimentScore(topic: RemoteHotsTopic): number | undefined {
+  const polarity = topic.analysis?.sentiment_polarity;
+  if (typeof polarity === 'number' && Number.isFinite(polarity)) {
+    return Math.max(-1, Math.min(1, polarity));
+  }
+  const rawScore = topic.analysis?.sentiment_score ?? topic.sentiment_score;
+  if (typeof rawScore === 'number' && Number.isFinite(rawScore)) {
+    // Kev sentiment_score often ranges around 0..4 with ~2 neutral; normalize softly to [-1, 1] if > 1
+    if (rawScore >= -1 && rawScore <= 1) return rawScore;
+    return Math.max(-1, Math.min(1, (rawScore - 2) / 2));
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// API Base Resolution & Fetchers (ZERO IndexedDB / localStorage Caching)
+// ---------------------------------------------------------------------------
+
+async function resolveRemoteHotsBaseUrl(): Promise<string> {
+  const cap = await probeApiBackend();
+  if (cap.hasApiBackend) {
+    return '/api/remote-hots';
+  }
+  return `${REMOTE_HOTS_DIRECT_ORIGIN}/api`;
+}
+
+async function fetchRemoteJson<T>(
+  path: string,
+  options: { method?: 'GET' | 'POST'; signal?: AbortSignal } = {}
+): Promise<T> {
+  const baseUrl = await resolveRemoteHotsBaseUrl();
+  const url = `${baseUrl}${path}`;
+  const res = await fetch(url, {
+    method: options.method || 'GET',
+    headers: { Accept: 'application/json' },
+    cache: 'no-store',
+    signal: options.signal,
+  });
+
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (!res.ok) {
+    let errMsg = `Remote service returned HTTP ${res.status}`;
+    try {
+      if (contentType.includes('application/json')) {
+        const body = await res.json();
+        if (typeof body?.error === 'string' && body.error) errMsg = body.error;
+        else if (typeof body?.detail === 'string' && body.detail) errMsg = body.detail;
+      }
+    } catch {
+      // ignore parse failure
+    }
+    throw new Error(errMsg);
+  }
+
+  if (!contentType.includes('application/json')) {
+    throw new Error('Remote hots service returned a non-JSON response');
+  }
+
+  return (await res.json()) as T;
+}
+
+export async function fetchRemoteHotsStatus(
+  signal?: AbortSignal
+): Promise<RemoteHotsStatusResponse> {
+  return fetchRemoteJson<RemoteHotsStatusResponse>('/status', { signal });
+}
+
+export async function fetchRemoteHots(
+  timescale: RemoteHotsTimescale,
+  filters: RemoteHotsFilterParams = {},
+  signal?: AbortSignal
+): Promise<RemoteHotsResponse> {
+  const params = new URLSearchParams();
+  if (filters.folder?.trim()) params.set('folder', filters.folder.trim());
+  if (filters.topicType?.trim()) params.set('topic_type', filters.topicType.trim());
+  if (filters.sentiment?.trim()) params.set('sentiment', filters.sentiment.trim());
+  if (filters.q?.trim()) params.set('q', filters.q.trim());
+  if (filters.channelSort?.trim()) params.set('channel_sort', filters.channelSort.trim());
+
+  const qs = params.toString();
+  return fetchRemoteJson<RemoteHotsResponse>(
+    `/hots/${encodeURIComponent(timescale)}${qs ? `?${qs}` : ''}`,
+    { signal }
+  );
+}
+
+export async function fetchRemoteTopicPosts(
+  timescale: RemoteHotsTimescale,
+  clusterId: number,
+  options: { runId?: number; sort?: RemoteTopicPostsSort; signal?: AbortSignal } = {}
+): Promise<RemoteHotsTopicPostsResponse> {
+  const params = new URLSearchParams();
+  if (typeof options.runId === 'number' && Number.isInteger(options.runId) && options.runId > 0) {
+    params.set('run_id', String(options.runId));
+  }
+  if (options.sort) {
+    params.set('sort', options.sort);
+  }
+  const qs = params.toString();
+  return fetchRemoteJson<RemoteHotsTopicPostsResponse>(
+    `/hots/${encodeURIComponent(timescale)}/topics/${clusterId}/posts${qs ? `?${qs}` : ''}`,
+    { signal: options.signal }
+  );
+}
+
+export async function triggerRemoteHotsRecompute(
+  timescale?: RemoteHotsTimescale,
+  signal?: AbortSignal
+): Promise<Record<string, unknown>> {
+  const qs = timescale ? `?timescale=${encodeURIComponent(timescale)}` : '';
+  return fetchRemoteJson<Record<string, unknown>>(`/control/recompute-hots${qs}`, {
+    method: 'POST',
+    signal,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Transformers: Remote OpenAPI Payloads -> Mature HotsDashboard UI Types
+// ---------------------------------------------------------------------------
+
+export function transformRemotePostItem(
+  raw: RemoteHotsPost | RemoteTopicSamplePost,
+  fallbackIndex = 0
+): HotPostItem {
+  const channelKey = cleanChannelKey(raw.channel_key);
+  const channelTitle = (raw.channel_name || channelKey || 'Telegram Channel').trim();
+  const postKey =
+    (typeof raw.post_key === 'string' && raw.post_key.trim()) ||
+    `${channelKey || 'remote'}.${fallbackIndex + 1}`;
+  const postId = parsePostIdFromKeyOrUrl(postKey, raw.url, (raw as RemoteHotsPost).id ?? fallbackIndex + 1);
+  const dateMs = normalizeRemoteTimestampMs(raw.published_at);
+  const fullText = String(
+    (raw as RemoteTopicSamplePost).content ||
+      (raw as RemoteHotsPost).content_preview ||
+      (raw as RemoteTopicSamplePost).preview ||
+      ''
+  ).trim();
+  const cleanSnippet = fullText.replace(/\s+/g, ' ').trim().slice(0, 280);
+  const views = Math.max(0, Number(raw.views) || 0);
+  const reactionsCount = Math.max(0, Number(raw.reactions_count) || 0);
+  const postUrl =
+    (typeof raw.url === 'string' && raw.url.trim()) ||
+    (channelKey && /^\d+$/.test(postId) ? `https://t.me/${channelKey}/${postId}` : undefined);
+
+  const syntheticData: Record<string, unknown> = {
+    content: fullText,
+    message: fullText,
+    date: dateMs > 0 ? Math.floor(dateMs / 1000) : undefined,
+    views,
+    url: postUrl,
+    author: channelTitle,
+    user: channelKey || undefined,
+    reactions_count: reactionsCount,
+    folder_path: raw.folder_path || undefined,
+    root_folder: raw.root_folder || undefined,
+  };
+
+  return {
+    id: postId,
+    key: postKey,
+    channelId: channelKey || channelTitle,
+    channelUsername: channelKey,
+    channelName: channelKey || channelTitle,
+    channelTitle,
+    text: fullText,
+    cleanSnippet,
+    views,
+    forwards: 0,
+    replies: reactionsCount,
+    date: dateMs,
+    dateStr: formatRemoteDateStr(dateMs),
+    url: postUrl,
+    hasMedia: false,
+    qualityScore: views > 0 ? Math.round(Math.log10(views + 10) * 25) : 10,
+    data: syntheticData,
+    raw,
+  };
+}
+
+export function transformRemoteTopicPostsToHotPosts(
+  response: RemoteHotsTopicPostsResponse
+): HotPostItem[] {
+  const list = Array.isArray(response?.posts) ? response.posts : [];
+  return list.map((p, idx) => transformRemotePostItem(p, idx));
+}
+
+function buildRemoteTopicTags(topic: RemoteHotsTopic): {
+  tags: ClusterTag[];
+  persons: string[];
+  entities: string[];
+  facts: string[];
+  keywords: string[];
+} {
+  const tags: ClusterTag[] = [];
+  const persons: string[] = [];
+  const entities: string[] = [];
+  const facts: string[] = [];
+  const keywords: string[] = [];
+  const seen = new Set<string>();
+
+  const pushTag = (type: ClusterTag['type'], rawLabel?: string) => {
+    const label = (rawLabel || '').trim();
+    if (!label) return;
+    const dedupeKey = `${type}:${label.toLowerCase()}`;
+    if (seen.has(dedupeKey)) return;
+    seen.add(dedupeKey);
+    tags.push({ type, label });
+  };
+
+  const ners = Array.isArray(topic.analysis?.ners) ? topic.analysis!.ners! : [];
+  for (const ner of ners.slice(0, 8)) {
+    const label = (ner.text || '').trim();
+    if (!label) continue;
+    const nerType = String(ner.type || '').toUpperCase();
+    if (nerType === 'PER' || nerType === 'PERSON') {
+      if (persons.length < 4 && !persons.includes(label)) {
+        persons.push(label);
+        pushTag('person', label);
+      }
+    } else {
+      if (entities.length < 5 && !entities.includes(label)) {
+        entities.push(label);
+        pushTag('entity', label);
+      }
+    }
+  }
+
+  const numbers = Array.isArray(topic.analysis?.numbers) ? topic.analysis!.numbers! : [];
+  for (const fact of numbers.slice(0, 2)) {
+    const val = (fact.value || '').trim();
+    if (!val) continue;
+    if (!facts.includes(val)) {
+      facts.push(val);
+      pushTag('fact', val);
+    }
+  }
+
+  const analysisTags = Array.isArray(topic.analysis?.tags) ? topic.analysis!.tags! : [];
+  for (const t of analysisTags.slice(0, 6)) {
+    const label = (t.label || t.tag || '').trim();
+    if (!label) continue;
+    if (!keywords.includes(label)) {
+      keywords.push(label);
+      pushTag('keyword', label);
+    }
+  }
+
+  const rawKeywords = Array.isArray(topic.keywords) ? topic.keywords : [];
+  for (const kw of rawKeywords.slice(0, 6)) {
+    const label = String(kw || '').trim();
+    if (!label) continue;
+    if (!keywords.includes(label)) {
+      keywords.push(label);
+      pushTag('keyword', label);
+    }
+  }
+
+  return { tags, persons, entities, facts, keywords };
+}
+
+export function transformRemoteTopic(
+  topic: RemoteHotsTopic,
+  timescale: string,
+  runId?: number
+): HotTopicCluster {
+  const samplePosts = Array.isArray(topic.sample_posts)
+    ? topic.sample_posts.map((p, idx) => transformRemotePostItem(p, idx))
+    : [];
+
+  const title = (topic.title || topic.title_zh || `Cluster #${topic.cluster_id}`).trim();
+  const rawTitleZh = (topic.title_zh || '').trim();
+  const titleZh = rawTitleZh && rawTitleZh !== title ? rawTitleZh : undefined;
+
+  const rawBriefing = (topic.briefing || '').trim();
+  const rawBriefingZh = (topic.briefing_zh || '').trim();
+  const summary = rawBriefing || rawBriefingZh || samplePosts[0]?.cleanSnippet || '';
+  const briefingZh = rawBriefingZh && rawBriefingZh !== summary ? rawBriefingZh : undefined;
+
+  const { tags, persons, entities, facts, keywords } = buildRemoteTopicTags(topic);
+
+  const channelsFromDist = Array.isArray(topic.channel_dist)
+    ? topic.channel_dist
+        .map((c) => (c.channel_name || cleanChannelKey(c.channel_key) || '').trim())
+        .filter(Boolean)
+    : [];
+  const channelsFallback = Array.from(
+    new Set(samplePosts.map((p) => p.channelTitle || p.channelName).filter(Boolean))
+  );
+  const channels = channelsFromDist.length > 0 ? channelsFromDist : channelsFallback;
+
+  const domainSet = new Set<string>();
+  for (const sp of samplePosts) {
+    for (const d of extractNonTelegramDomains(sp.text)) {
+      domainSet.add(d);
+    }
+  }
+
+  const earliestMs = normalizeRemoteTimestampMs(topic.earliest_post_at);
+  const latestMs = normalizeRemoteTimestampMs(topic.latest_post_at);
+  const sampleTimes = samplePosts.map((p) => p.date).filter((d) => d > 0);
+  const startTs = earliestMs || (sampleTimes.length ? Math.min(...sampleTimes) : Date.now());
+  const endTs = latestMs || (sampleTimes.length ? Math.max(...sampleTimes) : startTs);
+
+  const folderDist = Array.isArray(topic.folder_dist)
+    ? topic.folder_dist
+        .filter((f) => f && typeof f.folder === 'string' && f.folder.trim())
+        .map((f) => ({ folder: f.folder!.trim(), count: Number(f.count) || 0 }))
+    : [];
+
+  const activity =
+    topic.activity &&
+    Array.isArray(topic.activity.posts) &&
+    Array.isArray(topic.activity.views) &&
+    Array.isArray(topic.activity.channels)
+      ? {
+          posts: topic.activity.posts.map((n) => Math.max(0, Number(n) || 0)),
+          views: topic.activity.views.map((n) => Math.max(0, Number(n) || 0)),
+          channels: topic.activity.channels.map((n) => Math.max(0, Number(n) || 0)),
+        }
+      : undefined;
+
+  const rawCategory = topic.topic_type || topic.analysis?.topic;
+  const postCount = Math.max(samplePosts.length, Number(topic.post_count) || 0);
+
+  return {
+    id: `remote:${timescale}:${runId ?? 'latest'}:${topic.cluster_id}`,
+    title,
+    titleZh,
+    summary,
+    briefingZh,
+    isAiGenerated: false,
+    clusterSource: 'remote',
+    category: formatCategoryLabel(rawCategory),
+    sentiment: normalizeSentimentLabel(topic.sentiment || topic.analysis?.sentiment),
+    sentimentScore: resolveRemoteSentimentScore(topic),
+    keywords,
+    domains: Array.from(domainSet),
+    persons,
+    entities,
+    facts,
+    tags,
+    posts: samplePosts,
+    postCount,
+    totalViews: Math.max(0, Number(topic.total_views) || 0),
+    totalForwards: 0,
+    totalReplies: Math.max(0, Number(topic.total_reactions) || 0),
+    channels,
+    hotScore: Math.round((Number(topic.hot_score) || 0) * 10) / 10,
+    representativePost: samplePosts[0],
+    isRemote: true,
+    remoteClusterId: topic.cluster_id,
+    remoteRunId: runId,
+    remoteTimescale: timescale,
+    remoteLang: topic.lang,
+    remoteRegion: formatCategoryLabel(topic.analysis?.primary_region),
+    remoteFolderDist: folderDist.length > 0 ? folderDist : undefined,
+    remoteActivity: activity,
+    remotePostsLoaded: samplePosts.length >= postCount,
+    timeSpan: {
+      start: startTs,
+      end: endTs,
+    },
+  };
+}
+
+export function transformRemoteChannel(channel: RemoteHotsChannel): HotChannelItem {
+  const channelKey = cleanChannelKey(channel.channel_key);
+  const title = (channel.channel_name || channelKey || 'Telegram Channel').trim();
+  const isPrivate = channelKey.startsWith('-100');
+  const postCount = Math.max(0, Number(channel.post_count) || 0);
+  const totalViews = Math.max(0, Number(channel.total_views) || 0);
+  const avgViews =
+    typeof channel.avg_views === 'number' && Number.isFinite(channel.avg_views)
+      ? Math.round(channel.avg_views)
+      : postCount > 0
+        ? Math.round(totalViews / postCount)
+        : 0;
+
+  return {
+    channelId: channelKey || title,
+    channelUsername: channelKey,
+    channelName: channelKey || title,
+    title,
+    avatarUrl:
+      channelKey && !isPrivate
+        ? `https://i.gogingko.net/api/v1/v/telegram-profile/${channelKey}`
+        : undefined,
+    postCount,
+    totalViews,
+    totalForwards: 0,
+    totalReplies: Math.max(0, Number(channel.total_reactions) || 0),
+    avgViews,
+    activityScore: Math.round((Number(channel.impact_score) || 0) * 10) / 10,
+    latestPostTime: normalizeRemoteTimestampMs(channel.latest_post_at),
+    samplePosts: [],
+  };
+}
+
+export function transformRemoteHotsToAnalysisResult(
+  remote: RemoteHotsResponse,
+  dateRange: HotsDateRange
+): HotsAnalysisResult {
+  const run = remote.run || {};
+  const runId = typeof run.run_id === 'number' ? run.run_id : undefined;
+  const timescale = remote.timescale || mapDateRangeToRemoteTimescale(dateRange);
+
+  const fallbackBounds = getDateRangeBounds(dateRange);
+  const windowStart = normalizeRemoteTimestampMs(run.window_start) || fallbackBounds.start;
+  const windowEnd = normalizeRemoteTimestampMs(run.window_end) || fallbackBounds.end;
+
+  const hotTopics = Array.isArray(remote.topics)
+    ? remote.topics.map((tp) => transformRemoteTopic(tp, timescale, runId))
+    : [];
+
+  const hotPosts = Array.isArray(remote.posts)
+    ? remote.posts.map((p, idx) => transformRemotePostItem(p, idx))
+    : [];
+
+  const hotChannels = Array.isArray(remote.channels)
+    ? remote.channels.map((ch) => transformRemoteChannel(ch))
+    : [];
+
+  const totalPosts = Math.max(hotPosts.length, Number(run.total_posts) || 0);
+  const cleanPosts =
+    typeof run.clean_posts === 'number' && run.clean_posts >= 0 ? run.clean_posts : totalPosts;
+  const meaninglessPosts = Math.max(0, totalPosts - cleanPosts);
+  const channelsCount = Math.max(hotChannels.length, Number(run.channels_count) || 0);
+  const computedAt = normalizeRemoteTimestampMs(run.computed_at) || Date.now();
+
+  const heatmap =
+    remote.heatmap &&
+    Array.isArray(remote.heatmap.labels) &&
+    remote.heatmap.labels.length > 0
+      ? {
+          unit: String(remote.heatmap.unit || 'hour'),
+          labels: remote.heatmap.labels.map(String),
+          full_labels: Array.isArray(remote.heatmap.full_labels)
+            ? remote.heatmap.full_labels.map(String)
+            : remote.heatmap.labels.map(String),
+        }
+      : undefined;
+
+  return {
+    dateRange,
+    timeWindow: {
+      start: windowStart,
+      end: windowEnd,
+    },
+    totalPostsAnalyzed: totalPosts,
+    filteredPostsCount: cleanPosts,
+    meaninglessPostsCount: meaninglessPosts,
+    spamPostsCount: 0,
+    substantivePostsCount: cleanPosts,
+    totalChannelsScanned: channelsCount,
+    activeChannelsCount: channelsCount,
+    hotTopics,
+    hotPosts,
+    hotChannels,
+    computedAt,
+    isTopicsComputing: false,
+    isRemote: true,
+    remoteMeta: {
+      runId,
+      timescale,
+      durationMs: typeof run.duration_ms === 'number' ? run.duration_ms : undefined,
+      embeddedPosts: typeof run.embedded_posts === 'number' ? run.embedded_posts : undefined,
+      cleanPosts,
+      heatmap,
+    },
+  };
+}

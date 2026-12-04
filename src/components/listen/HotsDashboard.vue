@@ -44,12 +44,15 @@ import {
   ShieldAlert,
   ShieldOff,
   Bell,
-  Languages
+  Languages,
+  Cloud,
+  RotateCcw
 } from "lucide-vue-next";
 import {
   HotsDateRange,
   HotsClusterMode,
   HotsLanguageScope,
+  HotsDashboardTab,
   HotPostItem,
   HotTopicCluster,
   HotChannelItem,
@@ -63,6 +66,18 @@ import {
   isNonChineseTitle,
   translateTopicTitlesOnDemand
 } from "../../utils/hotsEngine";
+import {
+  type RemoteChannelSort,
+  type RemoteFolderEntry,
+  type RemoteTopicPostsSort,
+  fetchRemoteHots,
+  fetchRemoteHotsStatus,
+  fetchRemoteTopicPosts,
+  mapDateRangeToRemoteTimescale,
+  transformRemoteHotsToAnalysisResult,
+  transformRemoteTopicPostsToHotPosts,
+  triggerRemoteHotsRecompute
+} from "../../utils/remoteHotsClient";
 import {
   computeListenHotsInBackground,
   getCachedHotsAnalysis,
@@ -138,12 +153,75 @@ const DATE_RANGE_STORAGE_KEY = "listen_hots_date_range";
 const DATE_RANGE_DAY_STORAGE_KEY = "listen_hots_date_range_day";
 const LANGUAGE_SCOPE_STORAGE_KEY = "listen_hots_language_scope";
 
-function resolveInitialLanguageScope(): HotsLanguageScope {
+function resolveInitialTabScope(): HotsDashboardTab {
   const saved = localStorage.getItem(LANGUAGE_SCOPE_STORAGE_KEY);
-  return saved === "zh" ? "zh" : "global";
+  if (saved === "zh" || saved === "remote") return saved;
+  return "global";
 }
 
-const selectedLanguageScope = ref<HotsLanguageScope>(resolveInitialLanguageScope());
+const selectedTabScope = ref<HotsDashboardTab>(resolveInitialTabScope());
+const isRemoteTab = computed(() => selectedTabScope.value === "remote");
+const selectedLanguageScope = computed<HotsLanguageScope>(() =>
+  selectedTabScope.value === "zh" ? "zh" : "global"
+);
+
+// Remote Hots ephemeral runtime state (NEVER cached into IndexedDB or localStorage)
+const remoteError = ref<string>("");
+const remoteFolders = ref<RemoteFolderEntry[]>([]);
+const remoteFoldersLoaded = ref(false);
+const remoteFolderFilter = ref<string>("");
+const remoteTopicTypeFilter = ref<string>("");
+const remoteSentimentFilter = ref<string>("");
+const remoteChannelSort = ref<RemoteChannelSort>("impact");
+const remoteSearchQuery = ref<string>("");
+const isRemoteRecomputing = ref(false);
+const remoteRecomputeNotice = ref<string>("");
+const isLoadingRemoteTopicPosts = ref(false);
+const remoteTopicPostsError = ref<string>("");
+const remoteSeenTopicTypes = ref<string[]>([]);
+
+const DEFAULT_REMOTE_TOPIC_TYPES = [
+  "political",
+  "conflict",
+  "economy",
+  "tech",
+  "general_news",
+  "society",
+  "diplomacy",
+  "crypto",
+  "science",
+  "energy",
+  "security"
+];
+
+const remoteTopicTypeOptions = computed<string[]>(() => {
+  const set = new Set<string>(DEFAULT_REMOTE_TOPIC_TYPES);
+  for (const tType of remoteSeenTopicTypes.value) {
+    if (tType) set.add(tType);
+  }
+  return Array.from(set);
+});
+
+const hasActiveRemoteFilters = computed<boolean>(() =>
+  Boolean(
+    remoteFolderFilter.value ||
+      remoteTopicTypeFilter.value ||
+      remoteSentimentFilter.value ||
+      remoteSearchQuery.value.trim() ||
+      remoteChannelSort.value !== "impact"
+  )
+);
+
+let remoteAbortController: AbortController | null = null;
+let remoteTopicPostsAbortController: AbortController | null = null;
+let remoteSearchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let remoteRecomputeNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+
+function formatTopicTypeOptionLabel(raw: string): string {
+  return raw
+    .replace(/[_-]+/g, " ")
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
 
 const activeCalendarDayKey = ref<string>(getLocalCalendarDayKey());
 const dayRolloverNotice = ref<string>("");
@@ -195,6 +273,9 @@ const selectedDateRange = ref<HotsDateRange>(resolveInitialDateRange());
 
 const activeDateRangeSummary = computed<string>(() => {
   void activeCalendarDayKey.value;
+  if (isRemoteTab.value && selectedDateRange.value === "all") {
+    return t("listen.hots.last30Days") || "Last 30 Days";
+  }
   return formatHotsDateRangeSummary(selectedDateRange.value);
 });
 
@@ -416,6 +497,9 @@ function setTopicPostsSortOrder(order: "views" | "desc" | "asc") {
   if (order === "views") {
     selectedTrendBucket.value = null;
   }
+  if (inspectedTopic.value?.isRemote && inspectedTopic.value.remoteClusterId != null) {
+    void loadRemoteTopicPosts(inspectedTopic.value);
+  }
 }
 
 function switchToTimeSortAndJump() {
@@ -595,7 +679,256 @@ const filteredDrillDownChannels = computed(() => {
 let activeAnalysisRunId = 0;
 let activeAnalysisRunKey = "";
 
+function abortRemoteRequests() {
+  if (remoteAbortController) {
+    remoteAbortController.abort();
+    remoteAbortController = null;
+  }
+  if (remoteTopicPostsAbortController) {
+    remoteTopicPostsAbortController.abort();
+    remoteTopicPostsAbortController = null;
+  }
+}
+
+async function ensureRemoteFoldersLoaded() {
+  if (remoteFoldersLoaded.value) return;
+  try {
+    const status = await fetchRemoteHotsStatus();
+    if (Array.isArray(status?.folders)) {
+      remoteFolders.value = status.folders
+        .filter((f) => f && typeof f.name === "string" && f.name.trim())
+        .sort((a, b) => (b.count || 0) - (a.count || 0));
+      remoteFoldersLoaded.value = true;
+    }
+  } catch {
+    // Non-fatal: folders dropdown simply remains "All Folders"
+  }
+}
+
+async function runRemoteAnalysis() {
+  if (remoteAbortController) {
+    remoteAbortController.abort();
+    remoteAbortController = null;
+  }
+
+  const runId = ++activeAnalysisRunId;
+  activeAnalysisRunKey = `remote:${selectedDateRange.value}`;
+  const controller = new AbortController();
+  remoteAbortController = controller;
+
+  const targetRange = selectedDateRange.value;
+  const timescale = mapDateRangeToRemoteTimescale(targetRange);
+
+  remoteError.value = "";
+  needsNeuralModelDownload.value = null;
+  isComputing.value = true;
+  isTopicsComputing.value = true;
+  computeProgress.value = {
+    step: "scanning",
+    percent: 35,
+    message: t("listen.hots.remoteLoading") || "Fetching live clusters from remote computing center..."
+  };
+
+  if (!analysisResult.value?.isRemote || analysisResult.value.dateRange !== targetRange) {
+    analysisResult.value = null;
+  }
+
+  void ensureRemoteFoldersLoaded();
+
+  try {
+    const remoteRes = await fetchRemoteHots(
+      timescale,
+      {
+        folder: remoteFolderFilter.value || undefined,
+        topicType: remoteTopicTypeFilter.value || undefined,
+        sentiment: remoteSentimentFilter.value || undefined,
+        q: remoteSearchQuery.value.trim() || undefined,
+        channelSort: remoteChannelSort.value
+      },
+      controller.signal
+    );
+
+    if (runId !== activeAnalysisRunId || !isRemoteTab.value) return;
+
+    // Collect dynamically discovered topic types for filter dropdown
+    if (Array.isArray(remoteRes.topics)) {
+      const discovered = new Set(remoteSeenTopicTypes.value);
+      for (const tp of remoteRes.topics) {
+        const rawType = tp.topic_type || tp.analysis?.topic;
+        if (rawType && typeof rawType === "string" && rawType.trim()) {
+          discovered.add(rawType.trim().toLowerCase());
+        }
+      }
+      remoteSeenTopicTypes.value = Array.from(discovered);
+    }
+
+    const transformed = transformRemoteHotsToAnalysisResult(remoteRes, targetRange);
+    analysisResult.value = transformed;
+    computeProgress.value = { step: "done", percent: 100, message: "" };
+  } catch (err: any) {
+    if (runId !== activeAnalysisRunId || err?.name === "AbortError") return;
+    console.error("Failed to fetch remote hots analysis:", err);
+    remoteError.value =
+      err?.message ||
+      t("listen.hots.remoteFetchError") ||
+      "Unable to load clusters from the remote computing service.";
+    analysisResult.value = null;
+  } finally {
+    if (remoteAbortController === controller) {
+      remoteAbortController = null;
+    }
+    if (runId === activeAnalysisRunId) {
+      isComputing.value = false;
+      isTopicsComputing.value = false;
+      activeAnalysisRunKey = "";
+    }
+  }
+}
+
+async function loadRemoteTopicPosts(topic: HotTopicCluster) {
+  if (!topic?.isRemote || topic.remoteClusterId == null) return;
+  if (remoteTopicPostsAbortController) {
+    remoteTopicPostsAbortController.abort();
+    remoteTopicPostsAbortController = null;
+  }
+
+  const controller = new AbortController();
+  remoteTopicPostsAbortController = controller;
+  const targetTopicId = topic.id;
+  const timescale = (topic.remoteTimescale ||
+    mapDateRangeToRemoteTimescale(selectedDateRange.value)) as
+    | "today"
+    | "yesterday"
+    | "3d"
+    | "7d"
+    | "30d";
+  const apiSort: RemoteTopicPostsSort =
+    topicPostsSortOrder.value === "views"
+      ? "views"
+      : topicPostsSortOrder.value === "asc"
+        ? "time_asc"
+        : "time_desc";
+
+  isLoadingRemoteTopicPosts.value = true;
+  remoteTopicPostsError.value = "";
+
+  try {
+    const res = await fetchRemoteTopicPosts(timescale, topic.remoteClusterId, {
+      runId: topic.remoteRunId,
+      sort: apiSort,
+      signal: controller.signal
+    });
+
+    if (controller.signal.aborted || inspectedTopic.value?.id !== targetTopicId) return;
+
+    const fullPosts = transformRemoteTopicPostsToHotPosts(res);
+    if (fullPosts.length > 0 && inspectedTopic.value?.id === targetTopicId) {
+      inspectedTopic.value = {
+        ...inspectedTopic.value,
+        posts: fullPosts,
+        postCount: Math.max(inspectedTopic.value.postCount, fullPosts.length),
+        remotePostsLoaded: true
+      };
+    }
+  } catch (err: any) {
+    if (err?.name === "AbortError" || inspectedTopic.value?.id !== targetTopicId) return;
+    console.warn("Failed to load full remote topic posts:", err);
+    remoteTopicPostsError.value =
+      err?.message ||
+      t("listen.hots.remoteTopicPostsError") ||
+      "Showing sample posts only — failed to load full cluster posts.";
+  } finally {
+    if (remoteTopicPostsAbortController === controller) {
+      remoteTopicPostsAbortController = null;
+    }
+    if (inspectedTopic.value?.id === targetTopicId) {
+      isLoadingRemoteTopicPosts.value = false;
+    }
+  }
+}
+
+function handleRemoteFilterChange() {
+  if (!isRemoteTab.value) return;
+  inspectedTopic.value = null;
+  inspectedPost.value = null;
+  void runRemoteAnalysis();
+}
+
+function handleRemoteSearchInput() {
+  if (!isRemoteTab.value) return;
+  if (remoteSearchDebounceTimer) {
+    clearTimeout(remoteSearchDebounceTimer);
+  }
+  remoteSearchDebounceTimer = setTimeout(() => {
+    remoteSearchDebounceTimer = null;
+    if (isRemoteTab.value) {
+      void runRemoteAnalysis();
+    }
+  }, 350);
+}
+
+function resetRemoteFilters() {
+  remoteFolderFilter.value = "";
+  remoteTopicTypeFilter.value = "";
+  remoteSentimentFilter.value = "";
+  remoteChannelSort.value = "impact";
+  remoteSearchQuery.value = "";
+  if (remoteSearchDebounceTimer) {
+    clearTimeout(remoteSearchDebounceTimer);
+    remoteSearchDebounceTimer = null;
+  }
+  if (isRemoteTab.value) {
+    void runRemoteAnalysis();
+  }
+}
+
+async function handleTriggerRemoteRecompute() {
+  if (isRemoteRecomputing.value || !isRemoteTab.value) return;
+  isRemoteRecomputing.value = true;
+  remoteRecomputeNotice.value = "";
+  if (remoteRecomputeNoticeTimer) {
+    clearTimeout(remoteRecomputeNoticeTimer);
+    remoteRecomputeNoticeTimer = null;
+  }
+
+  try {
+    const timescale = mapDateRangeToRemoteTimescale(selectedDateRange.value);
+    await triggerRemoteHotsRecompute(timescale);
+    remoteRecomputeNotice.value =
+      t("listen.hots.remoteRecomputeQueued") ||
+      "Remote recomputation triggered — refreshing latest results...";
+    remoteRecomputeNoticeTimer = setTimeout(() => {
+      remoteRecomputeNotice.value = "";
+      remoteRecomputeNoticeTimer = null;
+    }, 6000);
+    setTimeout(() => {
+      if (isRemoteTab.value) {
+        void runRemoteAnalysis();
+      }
+    }, 1500);
+  } catch (err: any) {
+    remoteRecomputeNotice.value =
+      err?.message ||
+      t("listen.hots.remoteRecomputeFailed") ||
+      "Failed to trigger remote recomputation.";
+    remoteRecomputeNoticeTimer = setTimeout(() => {
+      remoteRecomputeNotice.value = "";
+      remoteRecomputeNoticeTimer = null;
+    }, 6000);
+  } finally {
+    isRemoteRecomputing.value = false;
+  }
+}
+
 async function runAnalysis(force: boolean = false, allowModelDownload: boolean = false) {
+  if (isRemoteTab.value) {
+    await runRemoteAnalysis();
+    return;
+  }
+
+  abortRemoteRequests();
+  remoteError.value = "";
+
   const targetRange = selectedDateRange.value;
   const activeLangScope = selectedLanguageScope.value;
   const activeMode = effectiveClusterMode.value;
@@ -623,6 +956,7 @@ async function runAnalysis(force: boolean = false, allowModelDownload: boolean =
   );
   const existingIsSameWindow = Boolean(
     analysisResult.value &&
+    !analysisResult.value.isRemote &&
     analysisResult.value.dateRange === targetRange &&
     (analysisResult.value.languageScope || "global") === activeLangScope &&
     (!isRelativeCalendarDateRange(targetRange) ||
@@ -928,10 +1262,18 @@ function handleDateRangeChange(range: HotsDateRange) {
   runAnalysis(dayChanged);
 }
 
-function handleLanguageScopeChange(scope: HotsLanguageScope) {
-  if (selectedLanguageScope.value === scope) return;
+function handleTabScopeChange(scope: HotsDashboardTab) {
+  if (selectedTabScope.value === scope) return;
   clearPendingRecalculation();
-  selectedLanguageScope.value = scope;
+  abortRemoteRequests();
+  remoteError.value = "";
+  remoteTopicPostsError.value = "";
+  isLoadingRemoteTopicPosts.value = false;
+  if (scope === "remote") {
+    // Cancel any active local neural worker when switching to Remote
+    abortHotsEmbedWorker();
+  }
+  selectedTabScope.value = scope;
   localStorage.setItem(LANGUAGE_SCOPE_STORAGE_KEY, scope);
   inspectedTopic.value = null;
   inspectedPost.value = null;
@@ -1065,12 +1407,18 @@ function selectInspectedTopic(topic: HotTopicCluster) {
   inspectedTopic.value = topic;
   selectedTrendBucket.value = null;
   dismissTrendJumpNotice();
+  remoteTopicPostsError.value = "";
+  isLoadingRemoteTopicPosts.value = false;
   nonVirtualTopicPostRefs.clear();
   nextTick(() => {
     if (drillDownScrollRef.value) {
       drillDownScrollRef.value.scrollTop = 0;
     }
   });
+  if (topic.isRemote && topic.remoteClusterId != null) {
+    void loadRemoteTopicPosts(topic);
+    return;
+  }
   if (isNonChineseTitle(topic.title) && (!topic.titleZh || topic.titleZh === topic.title)) {
     void translateTopicTitlesOnDemand([topic]);
   }
@@ -1422,7 +1770,7 @@ function executePendingRecalculation() {
 watch(
   () => props.lastDbSyncEvent,
   (syncEvent) => {
-    if (!syncEvent) return;
+    if (!syncEvent || isRemoteTab.value) return;
 
     // Detect day rollover before checking date bounds so incoming posts for the new day aren't discarded
     if (checkAndHandleCalendarDayChange()) {
@@ -1444,7 +1792,7 @@ watch(
 watch(
   () => props.lastDbUpdate,
   (newVal) => {
-    if (!newVal || props.lastDbSyncEvent) return;
+    if (!newVal || props.lastDbSyncEvent || isRemoteTab.value) return;
     if (checkAndHandleCalendarDayChange()) {
       return;
     }
@@ -1473,16 +1821,17 @@ onMounted(() => {
     showDayRolloverNotice(formatHotsDateRangeSummary("today"));
   }
 
-  // Instant restore from day-validated in-memory cache if available (0ms render time)
-  const cached = initialDateRolloverReset
-    ? undefined
-    : getCachedHotsAnalysis(
-        selectedDateRange.value,
-        effectiveClusterMode.value,
-        spamFilterMode.value,
-        spamSensitivity.value,
-        selectedLanguageScope.value
-      );
+  // Instant restore from day-validated in-memory cache if available (0ms render time; never for Remote tab)
+  const cached =
+    initialDateRolloverReset || isRemoteTab.value
+      ? undefined
+      : getCachedHotsAnalysis(
+          selectedDateRange.value,
+          effectiveClusterMode.value,
+          spamFilterMode.value,
+          spamSensitivity.value,
+          selectedLanguageScope.value
+        );
   if (cached) {
     analysisResult.value = cached;
     if (cached.hotTopics?.length && selectedLanguageScope.value === "global") {
@@ -1607,9 +1956,18 @@ watch(
 
 onUnmounted(() => {
   clearPendingRecalculation();
+  abortRemoteRequests();
   cleanupTopicTranslateObserver();
   dismissDayRolloverNotice();
   dismissTrendJumpNotice();
+  if (remoteSearchDebounceTimer) {
+    clearTimeout(remoteSearchDebounceTimer);
+    remoteSearchDebounceTimer = null;
+  }
+  if (remoteRecomputeNoticeTimer) {
+    clearTimeout(remoteRecomputeNoticeTimer);
+    remoteRecomputeNoticeTimer = null;
+  }
   if (midnightTimer) {
     clearTimeout(midnightTimer);
     midnightTimer = null;
@@ -1647,7 +2005,23 @@ onUnmounted(() => {
               {{ t('listen.hots.title') || 'Hot Intelligence & Trends' }}
             </h3>
             <div class="flex items-center gap-2 text-xs text-gray-500 dark:text-gray-400 flex-wrap">
-              <span v-if="analysisResult" class="flex items-center gap-1.5 font-mono tabular-nums flex-wrap">
+              <span v-if="analysisResult && analysisResult.isRemote" class="flex items-center gap-1.5 font-mono tabular-nums flex-wrap">
+                <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-sky-50 dark:bg-sky-950/70 text-sky-700 dark:text-sky-300 font-bold border border-sky-200/70 dark:border-sky-800/70">
+                  <Cloud class="h-3 w-3 shrink-0" />
+                  {{ formatNumber(analysisResult.filteredPostsCount) }} {{ t('listen.hots.remoteCleanPosts') || 'clean posts' }}
+                </span>
+                <span class="text-gray-400 dark:text-gray-500">/</span>
+                <span class="text-gray-600 dark:text-gray-300 font-medium">
+                  {{ formatNumber(analysisResult.totalPostsAnalyzed) }} {{ t('listen.hots.remoteTotalPosts') || 'total' }}
+                </span>
+                <span aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
+                <span>{{ formatNumber(analysisResult.activeChannelsCount) }} {{ t('listen.hots.channelsInvolved') || 'channels' }}</span>
+                <template v-if="analysisResult.computedAt">
+                  <span aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
+                  <span>{{ formatRelativeTime(analysisResult.computedAt) }}</span>
+                </template>
+              </span>
+              <span v-else-if="analysisResult" class="flex items-center gap-1.5 font-mono tabular-nums flex-wrap">
                 <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-teal-50 dark:bg-teal-950/70 text-teal-700 dark:text-teal-300 font-bold border border-teal-200/70 dark:border-teal-800/70">
                   {{ formatNumber(analysisResult.filteredPostsCount) }} in range
                 </span>
@@ -1677,7 +2051,11 @@ onUnmounted(() => {
                 <span>{{ analysisResult.activeChannelsCount }} channels</span>
               </span>
               <span v-else>
-                {{ t('listen.hots.subtitle') || 'Aggregating local posts from IndexedDB' }}
+                {{
+                  isRemoteTab
+                    ? (t('listen.hots.remoteSubtitle') || 'Live topic clusters computed by the remote service')
+                    : (t('listen.hots.subtitle') || 'Aggregating local posts from IndexedDB')
+                }}
               </span>
             </div>
           </div>
@@ -1748,7 +2126,11 @@ onUnmounted(() => {
                   : 'text-gray-400 hover:text-gray-700 dark:text-gray-500 dark:hover:text-gray-300'
               ]"
             >
-              {{ t('listen.hots.allTime') || 'All Time' }}
+              {{
+                isRemoteTab
+                  ? (t('listen.hots.last30Days') || '30 Days')
+                  : (t('listen.hots.allTime') || 'All Time')
+              }}
             </button>
           </div>
           <span
@@ -1761,154 +2143,171 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- Right: 3-Mode Clustering Selector, Cache Settings & Refresh Button -->
+      <!-- Right: Local Clustering Controls OR Remote Service Controls & Refresh Button -->
       <div class="flex items-center gap-2 self-end sm:self-auto shrink-0 flex-wrap">
-        <!-- 3-Mode Clustering Segmented Control -->
-        <div
-          class="flex items-center gap-0.5 bg-gray-100/90 dark:bg-gray-900/70 p-1 rounded-2xl border border-gray-200/70 dark:border-gray-700/70"
-          role="group"
-        >
+        <!-- Local-Only Controls (Global / Chinese tabs) -->
+        <template v-if="!isRemoteTab">
+          <!-- 3-Mode Clustering Segmented Control -->
+          <div
+            class="flex items-center gap-0.5 bg-gray-100/90 dark:bg-gray-900/70 p-1 rounded-2xl border border-gray-200/70 dark:border-gray-700/70"
+            role="group"
+          >
+            <button
+              type="button"
+              @click="selectClusterMode('rule')"
+              class="flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0"
+              :class="[
+                selectedClusterMode === 'rule'
+                  ? 'bg-white dark:bg-gray-800 text-teal-600 dark:text-teal-400 shadow-xs'
+                  : 'text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white'
+              ]"
+              :title="t('listen.hots.modeRuleTooltip') || 'Instant multilingual TF-IDF + SimHash statistical clustering'"
+            >
+              <Zap class="h-3 w-3" />
+              <span>{{ t('listen.hots.modeRule') || 'Fast Rule' }}</span>
+            </button>
+
+            <button
+              type="button"
+              @click="selectClusterMode('neural')"
+              class="flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0"
+              :class="[
+                selectedClusterMode === 'neural'
+                  ? 'bg-white dark:bg-gray-800 text-cyan-600 dark:text-cyan-400 shadow-xs'
+                  : 'text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white'
+              ]"
+              :title="t('listen.hots.modeNeuralTooltip') || 'Instant preview refined locally with MiniLM multilingual ONNX sentence embeddings'"
+            >
+              <Cpu class="h-3 w-3" />
+              <span>{{ t('listen.hots.modeNeural') || 'Neural Local' }}</span>
+            </button>
+
+            <button
+              type="button"
+              @click="selectClusterMode('ai')"
+              class="flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0"
+              :class="[
+                selectedClusterMode === 'ai' && (serverHasGemini || geminiApiKey)
+                  ? 'bg-white dark:bg-gray-800 text-indigo-600 dark:text-indigo-400 shadow-xs'
+                  : 'text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white'
+              ]"
+              :title="serverHasGemini || geminiApiKey ? t('listen.hots.aiClusteringActive') : t('listen.hots.aiClusteringTooltip')"
+            >
+              <Sparkles class="h-3 w-3" />
+              <span>{{ t('listen.hots.modeAi') || 'Gemini AI' }}</span>
+            </button>
+
+            <button
+              type="button"
+              @click.stop="isApiKeyModalOpen = true"
+              class="ml-0.5 px-1.5 py-1 rounded-xl text-[11px] font-semibold text-gray-500 hover:text-indigo-600 dark:text-gray-400 dark:hover:text-indigo-400 cursor-pointer whitespace-nowrap shrink-0"
+              :title="t('listen.hots.geminiTokenModalTitle') || 'Configure Gemini Key'"
+            >
+              <Key class="h-3 w-3" />
+            </button>
+          </div>
+
+          <!-- Spam Filter Settings & Inspector Trigger -->
           <button
             type="button"
-            @click="selectClusterMode('rule')"
-            class="flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0"
-            :class="[
-              selectedClusterMode === 'rule'
-                ? 'bg-white dark:bg-gray-800 text-teal-600 dark:text-teal-400 shadow-xs'
-                : 'text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white'
-            ]"
-            :title="t('listen.hots.modeRuleTooltip') || 'Instant multilingual TF-IDF + SimHash statistical clustering'"
+            @click="isSpamModalOpen = true"
+            class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl text-xs font-bold bg-white hover:bg-gray-50 dark:bg-gray-800 dark:hover:bg-gray-700/70 text-gray-700 dark:text-gray-200 border border-gray-200/80 dark:border-gray-700/80 transition-all cursor-pointer select-none shadow-2xs whitespace-nowrap shrink-0"
+            :title="t('listen.hots.spamModalTitle') || 'Pre-Clustering Spam Filter'"
           >
-            <Zap class="h-3 w-3" />
-            <span>{{ t('listen.hots.modeRule') || 'Fast Rule' }}</span>
+            <ShieldOff v-if="spamFilterMode === 'off'" class="h-3.5 w-3.5 text-gray-400 dark:text-gray-500 shrink-0" />
+            <ShieldAlert
+              v-else-if="(analysisResult?.spamPostsCount || 0) > 0"
+              class="h-3.5 w-3.5 text-rose-500 dark:text-rose-400 shrink-0"
+            />
+            <ShieldCheck v-else class="h-3.5 w-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
+            <span class="hidden xl:inline">{{ t('listen.hots.spamFilterBtn') || 'Spam Filter' }}:</span>
+            <span class="text-[11px] font-semibold text-gray-600 dark:text-gray-300">{{ spamFilterShortLabel }}</span>
+            <span
+              v-if="spamFilterMode !== 'off' && (analysisResult?.spamPostsCount || 0) > 0"
+              class="px-1.5 py-0.25 rounded-md text-[10px] font-mono font-bold tabular-nums bg-rose-50 dark:bg-rose-950/70 text-rose-600 dark:text-rose-300 border border-rose-200/70 dark:border-rose-800/60"
+            >
+              {{ formatNumber(analysisResult?.spamPostsCount || 0) }}
+            </span>
           </button>
 
+          <!-- Trending Spike Alerts Shortcut -->
           <button
             type="button"
-            @click="selectClusterMode('neural')"
-            class="flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0"
-            :class="[
-              selectedClusterMode === 'neural'
-                ? 'bg-white dark:bg-gray-800 text-cyan-600 dark:text-cyan-400 shadow-xs'
-                : 'text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white'
-            ]"
-            :title="t('listen.hots.modeNeuralTooltip') || 'Instant preview refined locally with MiniLM multilingual ONNX sentence embeddings'"
+            @click="openTrendingDrawer('alerts')"
+            class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl text-xs font-bold bg-white hover:bg-gray-50 dark:bg-gray-800 dark:hover:bg-gray-700/70 text-gray-700 dark:text-gray-200 border border-gray-200/80 dark:border-gray-700/80 transition-all cursor-pointer select-none shadow-2xs whitespace-nowrap shrink-0"
+            :class="
+              trendingUnreadCount > 0
+                ? 'border-amber-300/90 dark:border-amber-700/80 bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200'
+                : ''
+            "
+            :title="t('trendingAlerts.drawerTitle') || 'Trending Alerts'"
           >
-            <Cpu class="h-3 w-3" />
-            <span>{{ t('listen.hots.modeNeural') || 'Neural Local' }}</span>
+            <Bell
+              class="h-3.5 w-3.5 shrink-0"
+              :class="trendingUnreadCount > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-gray-500 dark:text-gray-400'"
+            />
+            <span class="hidden xl:inline">{{ t('trendingAlerts.hotsShortcut') || 'Alerts' }}</span>
+            <span
+              v-if="trendingUnreadCount > 0"
+              class="px-1.5 py-0.25 rounded-md text-[10px] font-mono font-bold tabular-nums bg-amber-600 text-white"
+            >
+              {{ trendingUnreadCount > 99 ? '99+' : trendingUnreadCount }}
+            </span>
+            <span
+              v-else-if="trendingRulesCount > 0"
+              class="text-[10px] font-mono font-semibold tabular-nums text-gray-400 dark:text-gray-500"
+            >
+              {{ trendingRulesCount }}
+            </span>
           </button>
 
+          <!-- Local Embedding Cache Modal Trigger -->
           <button
             type="button"
-            @click="selectClusterMode('ai')"
-            class="flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0"
-            :class="[
-              selectedClusterMode === 'ai' && (serverHasGemini || geminiApiKey)
-                ? 'bg-white dark:bg-gray-800 text-indigo-600 dark:text-indigo-400 shadow-xs'
-                : 'text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white'
-            ]"
-            :title="serverHasGemini || geminiApiKey ? t('listen.hots.aiClusteringActive') : t('listen.hots.aiClusteringTooltip')"
+            @click="openEmbedCacheModal"
+            class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl text-xs font-bold bg-white hover:bg-gray-50 dark:bg-gray-800 dark:hover:bg-gray-700/70 text-gray-700 dark:text-gray-200 border border-gray-200/80 dark:border-gray-700/80 transition-all cursor-pointer select-none shadow-2xs whitespace-nowrap shrink-0"
+            :title="t('listen.hots.embedCacheTitle') || 'Local Embedding Model & Vector Cache'"
           >
-            <Sparkles class="h-3 w-3" />
-            <span>{{ t('listen.hots.modeAi') || 'Gemini AI' }}</span>
+            <Database
+              class="h-3.5 w-3.5"
+              :class="neuralCacheStatus?.isCached ? 'text-cyan-600 dark:text-cyan-400' : 'text-gray-400 dark:text-gray-500'"
+            />
+            <span class="hidden xl:inline">{{ t('listen.hots.embedCacheBtn') || 'Model Cache' }}</span>
           </button>
 
+          <!-- Pending Recalculation Notification Chip & Instant Update Trigger -->
+          <div
+            v-if="isRecalculationPending && !isComputing"
+            class="flex items-center gap-1.5 px-3 py-1.5 rounded-2xl bg-amber-50 dark:bg-amber-950/60 border border-amber-200/80 dark:border-amber-800/80 text-amber-800 dark:text-amber-200 text-xs font-semibold shadow-2xs"
+          >
+            <span class="relative inline-flex rounded-full h-2 w-2 bg-amber-500"></span>
+            <span class="whitespace-nowrap">
+              New posts synced · Updating in {{ pendingCountdownSeconds }}s
+            </span>
+            <button
+              type="button"
+              @click="triggerImmediateRecalculation"
+              class="ml-1 px-2 py-0.5 rounded-xl bg-amber-200/80 hover:bg-amber-300 dark:bg-amber-900/80 dark:hover:bg-amber-800 text-amber-900 dark:text-amber-100 text-[11px] font-bold cursor-pointer transition-colors whitespace-nowrap active:scale-95 shrink-0"
+              title="Update hot topics immediately"
+            >
+              Update now
+            </button>
+          </div>
+        </template>
+
+        <!-- Remote-Only Controls -->
+        <template v-else>
           <button
             type="button"
-            @click.stop="isApiKeyModalOpen = true"
-            class="ml-0.5 px-1.5 py-1 rounded-xl text-[11px] font-semibold text-gray-500 hover:text-indigo-600 dark:text-gray-400 dark:hover:text-indigo-400 cursor-pointer whitespace-nowrap shrink-0"
-            :title="t('listen.hots.geminiTokenModalTitle') || 'Configure Gemini Key'"
+            @click="handleTriggerRemoteRecompute"
+            :disabled="isRemoteRecomputing"
+            class="flex items-center gap-1.5 px-3 py-1.5 rounded-2xl text-xs font-bold bg-white hover:bg-sky-50 dark:bg-gray-800 dark:hover:bg-gray-700 text-sky-700 dark:text-sky-300 border border-sky-200/80 dark:border-sky-800/60 transition-all cursor-pointer select-none shadow-2xs active:scale-95 disabled:opacity-50 whitespace-nowrap shrink-0"
+            :title="t('listen.hots.remoteRecomputeTooltip') || 'Trigger remote server recomputation for this timescale'"
           >
-            <Key class="h-3 w-3" />
+            <Zap class="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" :class="{ 'animate-pulse': isRemoteRecomputing }" />
+            <span>{{ t('listen.hots.remoteRecomputeBtn') || 'Recompute Remote' }}</span>
           </button>
-        </div>
-
-        <!-- Spam Filter Settings & Inspector Trigger -->
-        <button
-          type="button"
-          @click="isSpamModalOpen = true"
-          class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl text-xs font-bold bg-white hover:bg-gray-50 dark:bg-gray-800 dark:hover:bg-gray-700/70 text-gray-700 dark:text-gray-200 border border-gray-200/80 dark:border-gray-700/80 transition-all cursor-pointer select-none shadow-2xs whitespace-nowrap shrink-0"
-          :title="t('listen.hots.spamModalTitle') || 'Pre-Clustering Spam Filter'"
-        >
-          <ShieldOff v-if="spamFilterMode === 'off'" class="h-3.5 w-3.5 text-gray-400 dark:text-gray-500 shrink-0" />
-          <ShieldAlert
-            v-else-if="(analysisResult?.spamPostsCount || 0) > 0"
-            class="h-3.5 w-3.5 text-rose-500 dark:text-rose-400 shrink-0"
-          />
-          <ShieldCheck v-else class="h-3.5 w-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
-          <span class="hidden xl:inline">{{ t('listen.hots.spamFilterBtn') || 'Spam Filter' }}:</span>
-          <span class="text-[11px] font-semibold text-gray-600 dark:text-gray-300">{{ spamFilterShortLabel }}</span>
-          <span
-            v-if="spamFilterMode !== 'off' && (analysisResult?.spamPostsCount || 0) > 0"
-            class="px-1.5 py-0.25 rounded-md text-[10px] font-mono font-bold tabular-nums bg-rose-50 dark:bg-rose-950/70 text-rose-600 dark:text-rose-300 border border-rose-200/70 dark:border-rose-800/60"
-          >
-            {{ formatNumber(analysisResult?.spamPostsCount || 0) }}
-          </span>
-        </button>
-
-        <!-- Trending Spike Alerts Shortcut -->
-        <button
-          type="button"
-          @click="openTrendingDrawer('alerts')"
-          class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl text-xs font-bold bg-white hover:bg-gray-50 dark:bg-gray-800 dark:hover:bg-gray-700/70 text-gray-700 dark:text-gray-200 border border-gray-200/80 dark:border-gray-700/80 transition-all cursor-pointer select-none shadow-2xs whitespace-nowrap shrink-0"
-          :class="
-            trendingUnreadCount > 0
-              ? 'border-amber-300/90 dark:border-amber-700/80 bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200'
-              : ''
-          "
-          :title="t('trendingAlerts.drawerTitle') || 'Trending Alerts'"
-        >
-          <Bell
-            class="h-3.5 w-3.5 shrink-0"
-            :class="trendingUnreadCount > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-gray-500 dark:text-gray-400'"
-          />
-          <span class="hidden xl:inline">{{ t('trendingAlerts.hotsShortcut') || 'Alerts' }}</span>
-          <span
-            v-if="trendingUnreadCount > 0"
-            class="px-1.5 py-0.25 rounded-md text-[10px] font-mono font-bold tabular-nums bg-amber-600 text-white"
-          >
-            {{ trendingUnreadCount > 99 ? '99+' : trendingUnreadCount }}
-          </span>
-          <span
-            v-else-if="trendingRulesCount > 0"
-            class="text-[10px] font-mono font-semibold tabular-nums text-gray-400 dark:text-gray-500"
-          >
-            {{ trendingRulesCount }}
-          </span>
-        </button>
-
-        <!-- Local Embedding Cache Modal Trigger -->
-        <button
-          type="button"
-          @click="openEmbedCacheModal"
-          class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl text-xs font-bold bg-white hover:bg-gray-50 dark:bg-gray-800 dark:hover:bg-gray-700/70 text-gray-700 dark:text-gray-200 border border-gray-200/80 dark:border-gray-700/80 transition-all cursor-pointer select-none shadow-2xs whitespace-nowrap shrink-0"
-          :title="t('listen.hots.embedCacheTitle') || 'Local Embedding Model & Vector Cache'"
-        >
-          <Database
-            class="h-3.5 w-3.5"
-            :class="neuralCacheStatus?.isCached ? 'text-cyan-600 dark:text-cyan-400' : 'text-gray-400 dark:text-gray-500'"
-          />
-          <span class="hidden xl:inline">{{ t('listen.hots.embedCacheBtn') || 'Model Cache' }}</span>
-        </button>
-
-        <!-- Pending Recalculation Notification Chip & Instant Update Trigger -->
-        <div
-          v-if="isRecalculationPending && !isComputing"
-          class="flex items-center gap-1.5 px-3 py-1.5 rounded-2xl bg-amber-50 dark:bg-amber-950/60 border border-amber-200/80 dark:border-amber-800/80 text-amber-800 dark:text-amber-200 text-xs font-semibold shadow-2xs"
-        >
-          <span class="relative inline-flex rounded-full h-2 w-2 bg-amber-500"></span>
-          <span class="whitespace-nowrap">
-            New posts synced · Updating in {{ pendingCountdownSeconds }}s
-          </span>
-          <button
-            type="button"
-            @click="triggerImmediateRecalculation"
-            class="ml-1 px-2 py-0.5 rounded-xl bg-amber-200/80 hover:bg-amber-300 dark:bg-amber-900/80 dark:hover:bg-amber-800 text-amber-900 dark:text-amber-100 text-[11px] font-bold cursor-pointer transition-colors whitespace-nowrap active:scale-95 shrink-0"
-            title="Update hot topics immediately"
-          >
-            Update now
-          </button>
-        </div>
+        </template>
 
         <!-- Refresh / Recompute Button -->
         <button
@@ -1916,29 +2315,31 @@ onUnmounted(() => {
           @click="triggerImmediateRecalculation"
           :disabled="isComputing"
           class="flex items-center gap-1.5 px-3 py-1.5 rounded-2xl text-xs font-bold bg-white hover:bg-teal-50 dark:bg-gray-800 dark:hover:bg-gray-700 text-teal-700 dark:text-teal-300 border border-teal-200/80 dark:border-teal-800/60 transition-all cursor-pointer select-none shadow-2xs active:scale-95 disabled:opacity-50 whitespace-nowrap shrink-0"
-          :title="t('listen.hots.refresh') || 'Re-calculate'"
+          :title="isRemoteTab ? (t('listen.hots.remoteRefresh') || 'Refresh') : (t('listen.hots.refresh') || 'Re-calculate')"
         >
           <RefreshCw class="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" :class="{ 'animate-spin': isComputing }" />
-          <span class="hidden sm:inline">{{ t('listen.hots.refresh') || 'Re-calculate' }}</span>
+          <span class="hidden sm:inline">
+            {{ isRemoteTab ? (t('listen.hots.remoteRefresh') || 'Refresh') : (t('listen.hots.refresh') || 'Re-calculate') }}
+          </span>
         </button>
       </div>
     </div>
 
-    <!-- Language Scope Tab Bar (Global vs Chinese) -->
+    <!-- Scope Tab Bar (Global vs Chinese vs Remote) -->
     <div class="w-full border-b border-gray-200/80 dark:border-gray-700/80 flex items-center justify-between gap-4 flex-wrap">
       <div
         role="tablist"
-        :aria-label="t('listen.hots.scopeTabsAria') || 'Content language scope'"
-        class="flex items-center gap-1 -mb-px"
+        :aria-label="t('listen.hots.scopeTabsAria') || 'Content scope'"
+        class="flex items-center gap-1 -mb-px overflow-x-auto"
       >
         <button
           type="button"
           role="tab"
-          :aria-selected="selectedLanguageScope === 'global'"
-          @click="handleLanguageScopeChange('global')"
+          :aria-selected="selectedTabScope === 'global'"
+          @click="handleTabScopeChange('global')"
           class="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-bold border-b-2 transition-colors cursor-pointer whitespace-nowrap shrink-0"
           :class="[
-            selectedLanguageScope === 'global'
+            selectedTabScope === 'global'
               ? 'border-teal-600 dark:border-teal-400 text-teal-700 dark:text-teal-300'
               : 'border-transparent text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white hover:border-gray-300 dark:hover:border-gray-600'
           ]"
@@ -1949,11 +2350,11 @@ onUnmounted(() => {
         <button
           type="button"
           role="tab"
-          :aria-selected="selectedLanguageScope === 'zh'"
-          @click="handleLanguageScopeChange('zh')"
+          :aria-selected="selectedTabScope === 'zh'"
+          @click="handleTabScopeChange('zh')"
           class="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-bold border-b-2 transition-colors cursor-pointer whitespace-nowrap shrink-0"
           :class="[
-            selectedLanguageScope === 'zh'
+            selectedTabScope === 'zh'
               ? 'border-teal-600 dark:border-teal-400 text-teal-700 dark:text-teal-300'
               : 'border-transparent text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white hover:border-gray-300 dark:hover:border-gray-600'
           ]"
@@ -1961,19 +2362,141 @@ onUnmounted(() => {
           <Languages class="h-4 w-4 shrink-0" />
           <span>{{ t('listen.hots.scopeChinese') || 'Chinese' }}</span>
         </button>
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="selectedTabScope === 'remote'"
+          @click="handleTabScopeChange('remote')"
+          class="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-bold border-b-2 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          :class="[
+            selectedTabScope === 'remote'
+              ? 'border-sky-600 dark:border-sky-400 text-sky-700 dark:text-sky-300'
+              : 'border-transparent text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white hover:border-gray-300 dark:hover:border-gray-600'
+          ]"
+        >
+          <Cloud class="h-4 w-4 shrink-0" />
+          <span>{{ t('listen.hots.scopeRemote') || 'Remote' }}</span>
+        </button>
       </div>
 
       <div class="flex items-center gap-2 text-xs text-gray-500 dark:text-gray-400 pb-2 sm:pb-0">
         <span>
           {{
-            selectedLanguageScope === 'zh'
-              ? (t('listen.hots.scopeChineseHint') || 'Chinese content posts only')
-              : (t('listen.hots.scopeGlobalHint') || 'All languages combined')
+            selectedTabScope === 'remote'
+              ? (t('listen.hots.scopeRemoteHint') || 'Live remote computing center · Not cached locally')
+              : selectedTabScope === 'zh'
+                ? (t('listen.hots.scopeChineseHint') || 'Chinese content posts only')
+                : (t('listen.hots.scopeGlobalHint') || 'All languages combined')
           }}
         </span>
         <span aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
         <span class="font-mono tabular-nums text-gray-600 dark:text-gray-300">{{ activeDateRangeSummary }}</span>
       </div>
+    </div>
+
+    <!-- Remote Tab Filter Bar (Folder, Topic Type, Sentiment, Channel Sort, Keyword Search) -->
+    <div
+      v-if="isRemoteTab"
+      class="bg-white dark:bg-gray-800 rounded-2xl border border-gray-200/80 dark:border-gray-700/80 px-4 py-3 flex flex-wrap items-center gap-2.5"
+    >
+      <div class="relative flex-1 min-w-[200px] max-w-sm">
+        <Search class="h-3.5 w-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
+        <input
+          v-model="remoteSearchQuery"
+          @input="handleRemoteSearchInput"
+          type="text"
+          :placeholder="t('listen.hots.remoteSearchPlaceholder') || 'Filter remote topics, posts, channels...'"
+          class="w-full pl-8 pr-7 py-1.5 bg-gray-50 dark:bg-gray-900/70 border border-gray-200 dark:border-gray-700 rounded-xl text-xs text-gray-900 dark:text-white placeholder-gray-400 focus:outline-hidden focus:ring-2 focus:ring-sky-500/40"
+        />
+        <button
+          v-if="remoteSearchQuery"
+          type="button"
+          @click="remoteSearchQuery = ''; handleRemoteFilterChange();"
+          class="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 p-0.5 cursor-pointer"
+          :aria-label="t('common.close') || 'Clear'"
+        >
+          <X class="h-3.5 w-3.5" />
+        </button>
+      </div>
+
+      <select
+        v-model="remoteFolderFilter"
+        @change="handleRemoteFilterChange"
+        class="px-2.5 py-1.5 bg-gray-50 dark:bg-gray-900/70 border border-gray-200 dark:border-gray-700 rounded-xl text-xs font-medium text-gray-700 dark:text-gray-200 focus:outline-hidden focus:ring-2 focus:ring-sky-500/40 cursor-pointer"
+        :aria-label="t('listen.hots.remoteAllFolders') || 'All Folders'"
+      >
+        <option value="">{{ t('listen.hots.remoteAllFolders') || 'All Folders' }}</option>
+        <option v-for="f in remoteFolders" :key="f.name" :value="f.name">
+          {{ f.name }} ({{ f.count }})
+        </option>
+      </select>
+
+      <select
+        v-model="remoteTopicTypeFilter"
+        @change="handleRemoteFilterChange"
+        class="px-2.5 py-1.5 bg-gray-50 dark:bg-gray-900/70 border border-gray-200 dark:border-gray-700 rounded-xl text-xs font-medium text-gray-700 dark:text-gray-200 focus:outline-hidden focus:ring-2 focus:ring-sky-500/40 cursor-pointer"
+        :aria-label="t('listen.hots.remoteAllTopicTypes') || 'All Topic Types'"
+      >
+        <option value="">{{ t('listen.hots.remoteAllTopicTypes') || 'All Topic Types' }}</option>
+        <option v-for="tt in remoteTopicTypeOptions" :key="tt" :value="tt">
+          {{ formatTopicTypeOptionLabel(tt) }}
+        </option>
+      </select>
+
+      <select
+        v-model="remoteSentimentFilter"
+        @change="handleRemoteFilterChange"
+        class="px-2.5 py-1.5 bg-gray-50 dark:bg-gray-900/70 border border-gray-200 dark:border-gray-700 rounded-xl text-xs font-medium text-gray-700 dark:text-gray-200 focus:outline-hidden focus:ring-2 focus:ring-sky-500/40 cursor-pointer"
+        :aria-label="t('listen.hots.allSentiments') || 'All Sentiments'"
+      >
+        <option value="">{{ t('listen.hots.allSentiments') || 'All Sentiments' }}</option>
+        <option value="positive">{{ t('listen.hots.sentimentPositive') || 'Positive' }}</option>
+        <option value="neutral">{{ t('listen.hots.sentimentNeutral') || 'Neutral' }}</option>
+        <option value="negative">{{ t('listen.hots.sentimentNegative') || 'Negative' }}</option>
+      </select>
+
+      <select
+        v-model="remoteChannelSort"
+        @change="handleRemoteFilterChange"
+        class="px-2.5 py-1.5 bg-gray-50 dark:bg-gray-900/70 border border-gray-200 dark:border-gray-700 rounded-xl text-xs font-medium text-gray-700 dark:text-gray-200 focus:outline-hidden focus:ring-2 focus:ring-sky-500/40 cursor-pointer"
+        :aria-label="t('listen.hots.remoteChannelSortLabel') || 'Channel Sort'"
+      >
+        <option value="impact">{{ t('listen.hots.remoteSortImpact') || 'Channels: Impact' }}</option>
+        <option value="total_views">{{ t('listen.hots.remoteSortTotalViews') || 'Channels: Total Views' }}</option>
+        <option value="avg_views">{{ t('listen.hots.remoteSortAvgViews') || 'Channels: Avg Views' }}</option>
+        <option value="post_count">{{ t('listen.hots.remoteSortPostCount') || 'Channels: Post Count' }}</option>
+      </select>
+
+      <button
+        v-if="hasActiveRemoteFilters"
+        type="button"
+        @click="resetRemoteFilters"
+        class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold text-gray-600 hover:text-gray-900 dark:text-gray-300 dark:hover:text-white bg-gray-100 hover:bg-gray-200/80 dark:bg-gray-700/70 dark:hover:bg-gray-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+      >
+        <RotateCcw class="h-3 w-3 shrink-0" />
+        <span>{{ t('listen.hots.remoteResetFilters') || 'Reset' }}</span>
+      </button>
+    </div>
+
+    <!-- Remote Recompute Notice -->
+    <div
+      v-if="isRemoteTab && remoteRecomputeNotice"
+      role="status"
+      aria-live="polite"
+      class="w-full bg-sky-50/90 dark:bg-sky-950/40 border border-sky-200/80 dark:border-sky-800/60 rounded-2xl px-4 py-2.5 flex items-center justify-between gap-3 text-xs font-semibold text-sky-900 dark:text-sky-200"
+    >
+      <div class="flex items-center gap-2 min-w-0">
+        <Cloud class="h-3.5 w-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+        <span class="truncate">{{ remoteRecomputeNotice }}</span>
+      </div>
+      <button
+        type="button"
+        @click="remoteRecomputeNotice = ''"
+        class="p-0.5 rounded-lg text-sky-600 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/60 transition-colors cursor-pointer shrink-0"
+        :aria-label="t('common.close') || 'Close'"
+      >
+        <X class="h-3.5 w-3.5" />
+      </button>
     </div>
 
     <!-- Automatic Wall-Clock Date Rollover Notice -->
@@ -2018,33 +2541,71 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <!-- Remote Service Error State -->
+    <div
+      v-if="isRemoteTab && !isComputing && remoteError"
+      class="bg-white dark:bg-gray-800 rounded-3xl border border-rose-200/80 dark:border-rose-800/70 p-10 text-center flex flex-col items-center justify-center max-w-xl mx-auto space-y-3"
+    >
+      <div class="h-12 w-12 rounded-2xl bg-rose-50 dark:bg-rose-950/60 flex items-center justify-center text-rose-500 dark:text-rose-400">
+        <AlertCircle class="h-6 w-6" />
+      </div>
+      <h4 class="text-base font-bold text-gray-900 dark:text-white">
+        {{ t('listen.hots.remoteErrorTitle') || 'Unable to Reach Remote Hots Service' }}
+      </h4>
+      <p class="text-xs text-gray-500 dark:text-gray-400 leading-relaxed max-w-md">
+        {{ remoteError }}
+      </p>
+      <button
+        type="button"
+        @click="runRemoteAnalysis()"
+        class="mt-1 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-sky-600 hover:bg-sky-700 text-white transition-colors cursor-pointer whitespace-nowrap"
+      >
+        <RefreshCw class="h-3.5 w-3.5" />
+        <span>{{ t('listen.hots.remoteRetry') || 'Retry' }}</span>
+      </button>
+    </div>
+
     <!-- Empty State -->
     <div
-      v-if="!isComputing && analysisResult && analysisResult.hotPosts.length === 0"
+      v-else-if="!isComputing && analysisResult && analysisResult.hotPosts.length === 0 && analysisResult.hotTopics.length === 0 && analysisResult.hotChannels.length === 0"
       class="bg-white dark:bg-gray-800 rounded-3xl border border-gray-200/80 dark:border-gray-700/80 p-12 text-center flex flex-col items-center justify-center max-w-xl mx-auto space-y-3"
     >
       <div class="h-12 w-12 rounded-2xl bg-gray-100 dark:bg-gray-700/50 flex items-center justify-center text-gray-400 dark:text-gray-500">
-        <Languages v-if="selectedLanguageScope === 'zh'" class="h-6 w-6" />
+        <Cloud v-if="isRemoteTab" class="h-6 w-6" />
+        <Languages v-else-if="selectedTabScope === 'zh'" class="h-6 w-6" />
         <Clock v-else class="h-6 w-6" />
       </div>
       <h4 class="text-base font-bold text-gray-900 dark:text-white">
         {{
-          selectedLanguageScope === 'zh'
-            ? (t('listen.hots.noChinesePostsFound') || 'No Chinese posts found in this date range.')
-            : (t('listen.hots.noPostsFound') || 'No cached posts found in this date range.')
+          isRemoteTab
+            ? (t('listen.hots.remoteNoResults') || 'No remote clusters matched this view.')
+            : selectedTabScope === 'zh'
+              ? (t('listen.hots.noChinesePostsFound') || 'No Chinese posts found in this date range.')
+              : (t('listen.hots.noPostsFound') || 'No cached posts found in this date range.')
         }}
       </h4>
       <p class="text-xs text-gray-500 dark:text-gray-400 leading-relaxed max-w-md">
         {{
-          selectedLanguageScope === 'zh'
-            ? (t('listen.hots.noChinesePostsHint') || 'Switch to the Global tab to explore posts across all languages, or choose a wider date range.')
-            : (t('listen.hots.noPostsHint') || 'Enable background sync or click Sync All in the top bar to fetch recent posts into your local cache.')
+          isRemoteTab
+            ? (t('listen.hots.remoteNoResultsHint') || 'Try clearing your remote filters or selecting another timescale.')
+            : selectedTabScope === 'zh'
+              ? (t('listen.hots.noChinesePostsHint') || 'Switch to the Global tab to explore posts across all languages, or choose a wider date range.')
+              : (t('listen.hots.noPostsHint') || 'Enable background sync or click Sync All in the top bar to fetch recent posts into your local cache.')
         }}
       </p>
       <button
-        v-if="selectedLanguageScope === 'zh'"
+        v-if="isRemoteTab && hasActiveRemoteFilters"
         type="button"
-        @click="handleLanguageScopeChange('global')"
+        @click="resetRemoteFilters"
+        class="mt-1 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-sky-600 hover:bg-sky-700 text-white transition-colors cursor-pointer whitespace-nowrap"
+      >
+        <RotateCcw class="h-3.5 w-3.5" />
+        <span>{{ t('listen.hots.remoteResetFilters') || 'Reset Filters' }}</span>
+      </button>
+      <button
+        v-else-if="selectedTabScope === 'zh'"
+        type="button"
+        @click="handleTabScopeChange('global')"
         class="mt-1 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-teal-600 hover:bg-teal-700 text-white transition-colors cursor-pointer whitespace-nowrap"
       >
         <Globe class="h-3.5 w-3.5" />
@@ -2060,22 +2621,25 @@ onUnmounted(() => {
       :day-key="activeCalendarDayKey"
       :is-dark="isDark"
       :is-computing="isComputing"
+      :is-remote="isRemoteTab"
     />
 
     <!-- Cluster Activity Density Heat Map (Last 24h & Active Date Range) -->
     <ClusterActivityHeatmapCard
-      v-if="analysisResult && analysisResult.hotPosts.length > 0"
+      v-if="analysisResult && (analysisResult.hotPosts.length > 0 || analysisResult.hotTopics.length > 0)"
       :topics="analysisResult.hotTopics"
       :date-range="effectiveChartDateRange"
       :day-key="activeCalendarDayKey"
       :is-dark="isDark"
       :is-computing="isTopicsComputing"
+      :is-remote="isRemoteTab"
+      :remote-heatmap="analysisResult.remoteMeta?.heatmap || null"
       @inspect-topic="inspectTopic"
     />
 
     <!-- Main 3-Column Bento Grid: Hot Topics, Hot Posts, Hot Channels -->
     <div
-      v-if="analysisResult && analysisResult.hotPosts.length > 0"
+      v-if="analysisResult && (analysisResult.hotPosts.length > 0 || analysisResult.hotTopics.length > 0 || analysisResult.hotChannels.length > 0)"
       class="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start w-full"
     >
       <!-- =================================================================== -->
@@ -2246,7 +2810,14 @@ onUnmounted(() => {
                 <div class="flex items-center flex-wrap gap-1.5 mb-1">
                   <!-- Mode Badge -->
                   <span
-                    v-if="topic.isAiGenerated || topic.clusterSource === 'ai'"
+                    v-if="topic.clusterSource === 'remote' || topic.isRemote"
+                    class="inline-flex items-center gap-1 text-[10px] font-bold text-sky-700 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 px-1.5 py-0.5 rounded-md border border-sky-200/60 dark:border-sky-800/50 shrink-0"
+                  >
+                    <Cloud class="h-2.5 w-2.5" />
+                    {{ t('listen.hots.badgeRemote') || 'Remote' }}
+                  </span>
+                  <span
+                    v-else-if="topic.isAiGenerated || topic.clusterSource === 'ai'"
                     class="inline-flex items-center gap-1 text-[10px] font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 px-1.5 py-0.5 rounded-md border border-indigo-200/60 dark:border-indigo-800/50 shrink-0"
                   >
                     <Sparkles class="h-2.5 w-2.5" />
@@ -2324,8 +2895,14 @@ onUnmounted(() => {
             </div>
 
             <!-- Summary snippet -->
-            <p v-if="topic.summary" class="text-xs text-gray-500 dark:text-gray-400 line-clamp-2 mb-2 leading-relaxed">
+            <p v-if="topic.summary" class="text-xs text-gray-500 dark:text-gray-400 line-clamp-2 mb-1.5 leading-relaxed">
               {{ topic.summary }}
+            </p>
+            <p
+              v-if="topic.briefingZh && topic.briefingZh !== topic.summary"
+              class="text-xs text-teal-700/90 dark:text-teal-300/90 line-clamp-2 mb-2 leading-relaxed"
+            >
+              {{ topic.briefingZh }}
             </p>
 
             <!-- Zero-Pill Unboxed Metadata Line -->
@@ -2335,10 +2912,18 @@ onUnmounted(() => {
               <span>{{ formatNumber(topic.totalViews) }} views</span>
               <span aria-hidden="true">·</span>
               <span>{{ topic.channels.length }} {{ topic.channels.length === 1 ? 'channel' : 'channels' }}</span>
-              <span v-if="topic.domains.length > 0" aria-hidden="true">·</span>
-              <span v-if="topic.domains.length > 0" class="text-teal-600 dark:text-teal-400 truncate max-w-[120px]">
-                {{ topic.domains[0] }}
-              </span>
+              <template v-if="topic.remoteFolderDist && topic.remoteFolderDist.length > 0">
+                <span aria-hidden="true">·</span>
+                <span class="text-sky-600 dark:text-sky-400 truncate max-w-[120px]">
+                  {{ topic.remoteFolderDist[0].folder }}
+                </span>
+              </template>
+              <template v-else-if="topic.domains.length > 0">
+                <span aria-hidden="true">·</span>
+                <span class="text-teal-600 dark:text-teal-400 truncate max-w-[120px]">
+                  {{ topic.domains[0] }}
+                </span>
+              </template>
             </div>
           </div>
         </div>
@@ -2562,7 +3147,14 @@ onUnmounted(() => {
                     <!-- Badges in Inspected Topic Title Header -->
                     <div class="flex items-center flex-wrap gap-1.5 mb-2">
                       <span
-                        v-if="inspectedTopic.isAiGenerated || inspectedTopic.clusterSource === 'ai'"
+                        v-if="inspectedTopic.clusterSource === 'remote' || inspectedTopic.isRemote"
+                        class="inline-flex items-center gap-1 text-[10px] font-bold text-sky-700 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 px-2 py-0.5 rounded-md border border-sky-200/60 dark:border-sky-800/50 shrink-0"
+                      >
+                        <Cloud class="h-2.5 w-2.5" />
+                        {{ t('listen.hots.badgeRemote') || 'Remote' }}
+                      </span>
+                      <span
+                        v-else-if="inspectedTopic.isAiGenerated || inspectedTopic.clusterSource === 'ai'"
                         class="inline-flex items-center gap-1 text-[10px] font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 px-2 py-0.5 rounded-md border border-indigo-200/60 dark:border-indigo-800/50 shrink-0"
                       >
                         <Sparkles class="h-2.5 w-2.5" />
@@ -2638,6 +3230,12 @@ onUnmounted(() => {
                     <p class="text-xs text-gray-600 dark:text-gray-300 mt-1 leading-relaxed">
                       {{ inspectedTopic.summary }}
                     </p>
+                    <p
+                      v-if="inspectedTopic.briefingZh && inspectedTopic.briefingZh !== inspectedTopic.summary"
+                      class="text-xs text-teal-700 dark:text-teal-300 mt-1.5 leading-relaxed"
+                    >
+                      {{ inspectedTopic.briefingZh }}
+                    </p>
                   </div>
                   <div class="text-left lg:text-right shrink-0 font-mono text-xs text-gray-500 dark:text-gray-400 tabular-nums lg:pt-6">
                     <span class="font-bold text-gray-900 dark:text-white">{{ inspectedTopic.postCount }} {{ inspectedTopic.postCount === 1 ? 'post' : 'posts' }}</span>
@@ -2694,6 +3292,22 @@ onUnmounted(() => {
                     <X class="h-3.5 w-3.5" />
                   </button>
                 </div>
+              </div>
+
+              <!-- Remote Topic Full Posts Loading / Fallback Notice -->
+              <div
+                v-if="inspectedTopic.isRemote && isLoadingRemoteTopicPosts"
+                class="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-sky-50/80 dark:bg-sky-950/40 border border-sky-200/70 dark:border-sky-800/60 text-xs font-semibold text-sky-800 dark:text-sky-200"
+              >
+                <RefreshCw class="h-3.5 w-3.5 animate-spin text-sky-600 dark:text-sky-400 shrink-0" />
+                <span>{{ t('listen.hots.remoteLoadingTopicPosts') || 'Loading all cluster posts from remote service...' }}</span>
+              </div>
+              <div
+                v-else-if="inspectedTopic.isRemote && remoteTopicPostsError"
+                class="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-amber-50/80 dark:bg-amber-950/40 border border-amber-200/70 dark:border-amber-800/60 text-xs font-medium text-amber-800 dark:text-amber-200"
+              >
+                <AlertCircle class="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                <span>{{ remoteTopicPostsError }}</span>
               </div>
 
               <!-- Cluster Posts Sort & Timeline Jump Bar -->
@@ -2849,7 +3463,14 @@ onUnmounted(() => {
                       <!-- Badges in Modal Topic Title Header -->
                       <div class="flex items-center flex-wrap gap-1.5 mb-1.5">
                         <span
-                          v-if="topic.isAiGenerated || topic.clusterSource === 'ai'"
+                          v-if="topic.clusterSource === 'remote' || topic.isRemote"
+                          class="inline-flex items-center gap-1 text-[10px] font-bold text-sky-700 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 px-1.5 py-0.5 rounded-md border border-sky-200/60 dark:border-sky-800/50 shrink-0"
+                        >
+                          <Cloud class="h-2.5 w-2.5" />
+                          {{ t('listen.hots.badgeRemote') || 'Remote' }}
+                        </span>
+                        <span
+                          v-else-if="topic.isAiGenerated || topic.clusterSource === 'ai'"
                           class="inline-flex items-center gap-1 text-[10px] font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 px-1.5 py-0.5 rounded-md border border-indigo-200/60 dark:border-indigo-800/50 shrink-0"
                         >
                           <Sparkles class="h-2.5 w-2.5" />
@@ -2920,6 +3541,12 @@ onUnmounted(() => {
                       <p class="text-xs text-gray-500 dark:text-gray-400 mt-1 leading-relaxed">
                         {{ topic.summary }}
                       </p>
+                      <p
+                        v-if="topic.briefingZh && topic.briefingZh !== topic.summary"
+                        class="text-xs text-teal-700/90 dark:text-teal-300/90 mt-1 leading-relaxed"
+                      >
+                        {{ topic.briefingZh }}
+                      </p>
                     </div>
                   </div>
                   <span class="text-xs font-mono font-bold text-teal-700 dark:text-teal-300 tabular-nums shrink-0">
@@ -2933,8 +3560,14 @@ onUnmounted(() => {
                   <span>{{ formatNumber(topic.totalViews) }} views</span>
                   <span aria-hidden="true">·</span>
                   <span>{{ topic.channels.length }} {{ topic.channels.length === 1 ? 'channel' : 'channels' }}: {{ topic.channels.slice(0, 3).join(', ') }}</span>
-                  <span v-if="topic.domains.length > 0" aria-hidden="true">·</span>
-                  <span v-if="topic.domains.length > 0" class="text-teal-600 dark:text-teal-400">{{ topic.domains.join(', ') }}</span>
+                  <template v-if="topic.remoteFolderDist && topic.remoteFolderDist.length > 0">
+                    <span aria-hidden="true">·</span>
+                    <span class="text-sky-600 dark:text-sky-400">{{ topic.remoteFolderDist.map(f => f.folder).join(', ') }}</span>
+                  </template>
+                  <template v-else-if="topic.domains.length > 0">
+                    <span aria-hidden="true">·</span>
+                    <span class="text-teal-600 dark:text-teal-400">{{ topic.domains.join(', ') }}</span>
+                  </template>
                 </div>
               </div>
             </div>

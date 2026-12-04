@@ -2,6 +2,7 @@ import { format, startOfHour, addHours, subHours } from 'date-fns';
 import {
   type HotTopicCluster,
   type HotsDateRange,
+  type HotsRemoteHeatmapMeta,
   getDateRangeBounds,
 } from './hotsEngine';
 import { extractPostTrendTimestamp } from './postTrendData';
@@ -103,6 +104,7 @@ export interface BuildClusterHeatmapOptions {
   windowMode?: HeatmapWindowMode;
   maxClusters?: number;
   now?: Date;
+  remoteHeatmap?: HotsRemoteHeatmapMeta | null;
 }
 
 function buildDayGroups(buckets: HeatmapTimeBucket[]): HeatmapDayGroup[] {
@@ -374,6 +376,200 @@ function quantizeThermalLevel(value: number, maxValue: number): {
   return { normalized, level: 4 };
 }
 
+function buildRemoteClusterHeatmapData(
+  topics: HotTopicCluster[],
+  dateRange: HotsDateRange,
+  remoteHeatmap: HotsRemoteHeatmapMeta,
+  metric: HeatmapMetric,
+  maxClusters: number
+): ClusterHeatmapMatrix {
+  const labels = Array.isArray(remoteHeatmap.labels) ? remoteHeatmap.labels : [];
+  const fullLabels = Array.isArray(remoteHeatmap.full_labels) ? remoteHeatmap.full_labels : labels;
+  const bucketCount = labels.length;
+  const unit = String(remoteHeatmap.unit || 'hour');
+
+  const labelStep = bucketCount > 24 ? Math.ceil(bucketCount / 10) : bucketCount > 14 ? 3 : 1;
+  const buckets: HeatmapTimeBucket[] = labels.map((lbl, i) => {
+    const full = fullLabels[i] || lbl;
+    const shortLabel = i % labelStep === 0 || i === bucketCount - 1 ? lbl : '';
+    const dayGroup = full.includes(' ') ? full.split(' ')[0] : '';
+    return {
+      index: i,
+      startTs: i,
+      endTs: i + 1,
+      label: lbl,
+      shortLabel,
+      dayGroup,
+      fullLabel: full,
+      isCurrent: i === bucketCount - 1 && dateRange === 'today',
+    };
+  });
+
+  const dayGroups = buckets.some((b) => b.dayGroup) ? buildDayGroups(buckets) : [];
+  const selectedTopics = topics.slice(0, maxClusters);
+
+  let maxCellValue = 0;
+  let globalMaxPosts = 0;
+
+  const rawRows = selectedTopics.map((topic, idx) => {
+    const postsArr = topic.remoteActivity?.posts || [];
+    const viewsArr = topic.remoteActivity?.views || [];
+    const channelsArr = topic.remoteActivity?.channels || [];
+
+    const cellsRaw = Array.from({ length: bucketCount }, (_, bIdx) => {
+      const postCount = Math.max(0, Number(postsArr[bIdx]) || 0);
+      const views = Math.max(0, Number(viewsArr[bIdx]) || 0);
+      const channelCount = Math.max(0, Number(channelsArr[bIdx]) || 0);
+      if (postCount > globalMaxPosts) globalMaxPosts = postCount;
+      const metricValue =
+        metric === 'views' ? views : metric === 'channels' ? channelCount : postCount;
+      if (metricValue > maxCellValue) maxCellValue = metricValue;
+      return { postCount, views, channelCount, metricValue };
+    });
+
+    const sumPosts = cellsRaw.reduce((s, c) => s + c.postCount, 0);
+    const sumViews = cellsRaw.reduce((s, c) => s + c.views, 0);
+
+    return {
+      topic,
+      rank: idx + 1,
+      cellsRaw,
+      totalPosts: sumPosts || topic.postCount,
+      totalViews: sumViews || topic.totalViews,
+      totalChannels: topic.channels.length,
+    };
+  });
+
+  const colAcc = Array.from({ length: bucketCount }, () => ({
+    totalPosts: 0,
+    totalViews: 0,
+    activeClustersCount: 0,
+  }));
+
+  let totalActiveCells = 0;
+  let totalPostsPlotted = 0;
+  let peakCell: ClusterHeatmapPeakInfo | null = null;
+  let peakVal = 0;
+
+  const rows: HeatmapClusterRow[] = rawRows.map((rr) => {
+    let peakBucketIndex = 0;
+    let rowPeakVal = 0;
+    let activeBucketsCount = 0;
+
+    const sampleFallback: HeatmapCellSamplePost[] = (rr.topic.posts || []).slice(0, 2).map((p) => ({
+      id: p.id,
+      channelName: p.channelTitle || p.channelName || 'Channel',
+      snippet: (p.cleanSnippet || p.text || '').slice(0, 120),
+      views: p.views || 0,
+      dateStr: p.dateStr || '',
+    }));
+
+    const cells: HeatmapCell[] = rr.cellsRaw.map((acc, bIdx) => {
+      const { normalized, level } = quantizeThermalLevel(acc.metricValue, maxCellValue);
+
+      if (acc.postCount > 0) {
+        activeBucketsCount++;
+        totalActiveCells++;
+        totalPostsPlotted += acc.postCount;
+        colAcc[bIdx].totalPosts += acc.postCount;
+        colAcc[bIdx].totalViews += acc.views;
+        colAcc[bIdx].activeClustersCount++;
+      }
+
+      if (acc.metricValue > rowPeakVal) {
+        rowPeakVal = acc.metricValue;
+        peakBucketIndex = bIdx;
+      }
+
+      if (acc.metricValue > peakVal) {
+        peakVal = acc.metricValue;
+        peakCell = {
+          clusterTitle: rr.topic.title,
+          timeLabel: buckets[bIdx]?.label || '',
+          value: acc.metricValue,
+          postCount: acc.postCount,
+          views: acc.views,
+          channelCount: acc.channelCount,
+        };
+      }
+
+      return {
+        bucketIndex: bIdx,
+        postCount: acc.postCount,
+        views: acc.views,
+        forwards: 0,
+        replies: 0,
+        channelCount: acc.channelCount,
+        channels: [],
+        metricValue: acc.metricValue,
+        normalized,
+        level,
+        samplePosts: acc.postCount > 0 ? sampleFallback : [],
+      };
+    });
+
+    return {
+      topicId: rr.topic.id,
+      rank: rr.rank,
+      title: rr.topic.title,
+      titleZh: rr.topic.titleZh,
+      category: rr.topic.category,
+      topic: rr.topic,
+      cells,
+      totalPosts: rr.totalPosts,
+      totalViews: rr.totalViews,
+      totalChannels: rr.totalChannels,
+      peakBucketIndex,
+      peakValue: rowPeakVal,
+      activeBucketsCount,
+    };
+  });
+
+  const maxColValue = Math.max(
+    1,
+    ...colAcc.map((c) => (metric === 'views' ? c.totalViews : c.totalPosts))
+  );
+
+  const columnSummaries: HeatmapColumnSummary[] = colAcc.map((c, idx) => {
+    const val = metric === 'views' ? c.totalViews : c.totalPosts;
+    return {
+      bucketIndex: idx,
+      totalPosts: c.totalPosts,
+      totalViews: c.totalViews,
+      activeClustersCount: c.activeClustersCount,
+      normalizedHeight: val > 0 ? Math.max(0.14, Math.sqrt(val / maxColValue)) : 0,
+    };
+  });
+
+  const rangeTitle =
+    dateRange === 'today'
+      ? 'Today'
+      : dateRange === 'yesterday'
+        ? 'Yesterday'
+        : dateRange === '3days'
+          ? 'Last 3 Days'
+          : dateRange === 'week'
+            ? 'Last 7 Days'
+            : 'Last 30 Days';
+
+  return {
+    buckets,
+    dayGroups,
+    rows,
+    columnSummaries,
+    maxCellValue,
+    globalMaxPosts,
+    totalActiveCells,
+    totalPostsPlotted,
+    totalClustersAvailable: topics.length,
+    peakCell,
+    windowLabel: `${rangeTitle} (${unit === 'day' ? 'Daily' : 'Hourly'} · Remote)`,
+    bucketUnitLabel: unit === 'day' ? 'day' : 'hr',
+    metric,
+    windowMode: 'range',
+  };
+}
+
 export function buildClusterHeatmapData(
   topics: HotTopicCluster[],
   dateRange: HotsDateRange,
@@ -385,6 +581,21 @@ export function buildClusterHeatmapData(
   const nowDate = options.now || new Date();
 
   const safeTopics = Array.isArray(topics) ? topics : [];
+
+  if (
+    options.remoteHeatmap &&
+    Array.isArray(options.remoteHeatmap.labels) &&
+    options.remoteHeatmap.labels.length > 0 &&
+    safeTopics.some((tp) => tp.remoteActivity && Array.isArray(tp.remoteActivity.posts))
+  ) {
+    return buildRemoteClusterHeatmapData(
+      safeTopics,
+      dateRange,
+      options.remoteHeatmap,
+      metric,
+      maxClusters
+    );
+  }
   const {
     buckets,
     startTime,

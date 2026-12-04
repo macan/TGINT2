@@ -599,6 +599,132 @@ app.all('/api/lq/:channel', async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Server Proxy Routes for Remote Hots Cluster Computing Service
+// ---------------------------------------------------------------------------
+
+const REMOTE_HOTS_ORIGIN = 'https://tg-hots-mc.gogingko.net';
+const ALLOWED_REMOTE_TIMESCALES = new Set(['today', 'yesterday', '3d', '7d', '30d']);
+const ALLOWED_REMOTE_POST_SORTS = new Set(['views', 'time_desc', 'time_asc', 'sim']);
+const ALLOWED_REMOTE_CHANNEL_SORTS = new Set(['impact', 'total_views', 'avg_views', 'post_count']);
+
+async function forwardRemoteHotsRequest(
+  targetUrl: string,
+  method: 'GET' | 'POST',
+  res: express.Response
+) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 25000);
+  try {
+    const upstream = await fetch(targetUrl, {
+      method,
+      headers: {
+        Accept: 'application/json',
+      },
+      signal: controller.signal,
+    });
+    const body = await upstream.text();
+    res.setHeader('Cache-Control', 'no-store');
+    res
+      .status(upstream.status)
+      .type(upstream.headers.get('content-type') || 'application/json')
+      .send(body);
+  } catch (err: any) {
+    const isAbort = err?.name === 'AbortError';
+    console.warn('Proxy /api/remote-hots error:', err?.message || err);
+    res.status(isAbort ? 504 : 502).json({
+      error: isAbort
+        ? 'Remote hots service timed out'
+        : 'Failed to reach remote hots computing service',
+    });
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+app.get('/api/remote-hots/status', async (_req, res) => {
+  await forwardRemoteHotsRequest(`${REMOTE_HOTS_ORIGIN}/api/status`, 'GET', res);
+});
+
+app.get('/api/remote-hots/hots/:timescale', async (req, res) => {
+  const timescale = String(req.params.timescale || '').trim();
+  if (!ALLOWED_REMOTE_TIMESCALES.has(timescale)) {
+    return res.status(400).json({ error: `Invalid timescale: ${timescale}` });
+  }
+
+  const params = new URLSearchParams();
+  if (typeof req.query.folder === 'string' && req.query.folder.trim()) {
+    params.set('folder', req.query.folder.trim());
+  }
+  if (typeof req.query.topic_type === 'string' && req.query.topic_type.trim()) {
+    params.set('topic_type', req.query.topic_type.trim());
+  }
+  if (typeof req.query.sentiment === 'string' && req.query.sentiment.trim()) {
+    params.set('sentiment', req.query.sentiment.trim());
+  }
+  if (typeof req.query.q === 'string' && req.query.q.trim()) {
+    params.set('q', req.query.q.trim());
+  }
+  if (
+    typeof req.query.channel_sort === 'string' &&
+    ALLOWED_REMOTE_CHANNEL_SORTS.has(req.query.channel_sort.trim())
+  ) {
+    params.set('channel_sort', req.query.channel_sort.trim());
+  }
+
+  const qs = params.toString();
+  const targetUrl = `${REMOTE_HOTS_ORIGIN}/api/hots/${encodeURIComponent(timescale)}${qs ? `?${qs}` : ''}`;
+  await forwardRemoteHotsRequest(targetUrl, 'GET', res);
+});
+
+app.get('/api/remote-hots/hots/:timescale/topics/:clusterId/posts', async (req, res) => {
+  const timescale = String(req.params.timescale || '').trim();
+  const clusterId = Number(req.params.clusterId);
+  if (!ALLOWED_REMOTE_TIMESCALES.has(timescale)) {
+    return res.status(400).json({ error: `Invalid timescale: ${timescale}` });
+  }
+  if (!Number.isInteger(clusterId) || clusterId < 0) {
+    return res.status(400).json({ error: 'Invalid clusterId' });
+  }
+
+  const params = new URLSearchParams();
+  if (req.query.run_id !== undefined && req.query.run_id !== '') {
+    const parsedRunId = Number(req.query.run_id);
+    if (Number.isInteger(parsedRunId) && parsedRunId > 0) {
+      params.set('run_id', String(parsedRunId));
+    }
+  }
+  if (
+    typeof req.query.sort === 'string' &&
+    ALLOWED_REMOTE_POST_SORTS.has(req.query.sort.trim())
+  ) {
+    params.set('sort', req.query.sort.trim());
+  }
+
+  const qs = params.toString();
+  const targetUrl = `${REMOTE_HOTS_ORIGIN}/api/hots/${encodeURIComponent(timescale)}/topics/${clusterId}/posts${qs ? `?${qs}` : ''}`;
+  await forwardRemoteHotsRequest(targetUrl, 'GET', res);
+});
+
+app.post('/api/remote-hots/control/recompute-hots', async (req, res) => {
+  const params = new URLSearchParams();
+  const rawTs =
+    typeof req.query.timescale === 'string'
+      ? req.query.timescale.trim()
+      : typeof req.body?.timescale === 'string'
+        ? req.body.timescale.trim()
+        : '';
+  if (rawTs) {
+    if (!ALLOWED_REMOTE_TIMESCALES.has(rawTs)) {
+      return res.status(400).json({ error: `Invalid timescale: ${rawTs}` });
+    }
+    params.set('timescale', rawTs);
+  }
+  const qs = params.toString();
+  const targetUrl = `${REMOTE_HOTS_ORIGIN}/api/control/recompute-hots${qs ? `?${qs}` : ''}`;
+  await forwardRemoteHotsRequest(targetUrl, 'POST', res);
+});
+
 
 // Endpoint to translate all non-Chinese topic titles (including English) into Chinese
 // Supports both POST and GET to prevent 405 Method Not Allowed behind Cloudflare Workers / reverse proxies

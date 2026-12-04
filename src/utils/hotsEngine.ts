@@ -39,6 +39,7 @@ export type {
 export type HotsDateRange = 'today' | 'yesterday' | '3days' | 'week' | 'all';
 export type HotsClusterMode = 'rule' | 'neural' | 'ai';
 export type HotsLanguageScope = 'global' | 'zh';
+export type HotsDashboardTab = 'global' | 'zh' | 'remote';
 
 export interface StructuredLinkPreview {
   url?: string;
@@ -83,8 +84,9 @@ export interface HotTopicCluster {
   title: string;
   titleZh?: string; // Chinese translation of title when original title is not in Chinese (including English)
   summary: string;
+  briefingZh?: string; // Optional Chinese briefing/summary provided by remote computing service
   isAiGenerated?: boolean;
-  clusterSource?: 'rule' | 'neural' | 'ai';
+  clusterSource?: 'rule' | 'neural' | 'ai' | 'remote';
   cohesionScore?: number;
   category?: string;
   sentiment?: TopicSentimentLabel;
@@ -106,6 +108,19 @@ export interface HotTopicCluster {
   hotScore: number;
   representativePost?: HotPostItem;
   membershipSignature?: string;
+  isRemote?: boolean;
+  remoteClusterId?: number;
+  remoteRunId?: number;
+  remoteTimescale?: string;
+  remoteLang?: string;
+  remoteRegion?: string;
+  remoteFolderDist?: Array<{ folder: string; count: number }>;
+  remoteActivity?: {
+    posts: number[];
+    views: number[];
+    channels: number[];
+  };
+  remotePostsLoaded?: boolean;
   timeSpan: {
     start: number;
     end: number;
@@ -325,6 +340,12 @@ export interface HotsEngineProgress {
   provider?: 'webgpu' | 'wasm' | null;
 }
 
+export interface HotsRemoteHeatmapMeta {
+  unit: string;
+  labels: string[];
+  full_labels: string[];
+}
+
 export interface HotsAnalysisResult {
   dateRange: HotsDateRange;
   languageScope?: HotsLanguageScope;
@@ -345,6 +366,15 @@ export interface HotsAnalysisResult {
   clusterModeUsed?: HotsClusterMode;
   computedAt: number;
   isTopicsComputing?: boolean;
+  isRemote?: boolean;
+  remoteMeta?: {
+    runId?: number;
+    timescale: string;
+    durationMs?: number;
+    embeddedPosts?: number;
+    cleanPosts?: number;
+    heatmap?: HotsRemoteHeatmapMeta;
+  };
 }
 
 // ---------------------------------------------------------------------------
