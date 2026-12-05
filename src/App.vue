@@ -196,6 +196,7 @@ import ExplorerNerWidget from "./components/explorer/ExplorerNerWidget.vue";
 import type { NerPostSummary } from "./components/explorer/ExplorerNerModal.vue";
 const ExplorerNerModal = defineAsyncComponent(() => import("./components/explorer/ExplorerNerModal.vue"));
 const ExplorerBriefingWidget = defineAsyncComponent(() => import("./components/explorer/ExplorerBriefingWidget.vue"));
+const ChannelSuggestionsPanel = defineAsyncComponent(() => import("./components/ChannelSuggestionsPanel.vue"));
 const InboundObjectsStatisticsWidget = defineAsyncComponent(() => import("./components/monitor/InboundObjectsStatisticsWidget.vue"));
 import MemoryQuickToggle from "./components/memory/MemoryQuickToggle.vue";
 import MemoryToast from "./components/memory/MemoryToast.vue";
@@ -1419,14 +1420,21 @@ onMounted(() => {
     window.addEventListener('blur', handleWindowBlur);
     window.addEventListener('focus', handleWindowFocus);
 
-    // Background idle IndexedDB retention compaction (60 days + latest 30 posts safeguard)
-    const runIdlePruner = () => {
-      pruneOldPostsIndexedDB(60, 30).catch(() => {});
-    };
-    if (typeof requestIdleCallback === 'function') {
-      requestIdleCallback(runIdlePruner);
-    } else {
-      setTimeout(runIdlePruner, 5000);
+    // Background idle IndexedDB retention compaction (at most once per 12h, deferred 30s after startup)
+    const PRUNE_COOLDOWN_MS = 12 * 60 * 60 * 1000;
+    const lastPrunedAt = Number(localStorage.getItem('last_posts_idb_prune_at') || 0);
+    if (!Number.isFinite(lastPrunedAt) || Date.now() - lastPrunedAt >= PRUNE_COOLDOWN_MS) {
+      const runIdlePruner = () => {
+        localStorage.setItem('last_posts_idb_prune_at', String(Date.now()));
+        pruneOldPostsIndexedDB(60, 30).catch(() => {});
+      };
+      setTimeout(() => {
+        if (typeof requestIdleCallback === 'function') {
+          requestIdleCallback(runIdlePruner, { timeout: 10000 });
+        } else {
+          runIdlePruner();
+        }
+      }, 30000);
     }
 });
 
@@ -3258,7 +3266,9 @@ const pendingHotsInspectCluster = ref<{ clusterId?: string; title?: string; nonc
 let lastInspectedClusterAlert: TrendingSpikeAlert | null = null;
 
 onMounted(() => {
-  void seedTrendingAlertBaseline();
+  setTimeout(() => {
+    void seedTrendingAlertBaseline();
+  }, 4000);
 });
 
 watch(lastListenPostsDbSyncTime, () => {
@@ -4628,14 +4638,49 @@ const syncListenDirectory = async () => {
 };
 
 const addChannelToListenDirectory = (name: string, username: string) => {
+  const cleanUser = String(username || name || "")
+    .trim()
+    .replace(/^https?:\/\/(?:t\.me|telegram\.me)\//i, "")
+    .replace(/^@/, "")
+    .replace(/\/+$/, "")
+    .trim();
+  const cleanLower = cleanUser.toLowerCase();
+
+  const alreadyExists = (nodes: ListenItem[]): boolean => {
+    for (const node of nodes) {
+      if (node.isFolder) {
+        if (alreadyExists(node.children || [])) return true;
+        continue;
+      }
+      if (node.type !== "keyword") {
+        const key = String(node.argument || node.name || "")
+          .trim()
+          .replace(/^@/, "")
+          .toLowerCase();
+        if (key && key === cleanLower) return true;
+      }
+      if (Array.isArray(node.children) && node.children.length > 0 && alreadyExists(node.children)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (cleanLower && alreadyExists(listenDirectory.value)) {
+    toastMessage.value = t("channelSuggestions.alreadyInListen", { name: cleanUser }) || `@${cleanUser} is already in Listen directory`;
+    toastType.value = 'info';
+    setTimeout(() => { toastMessage.value = ""; }, 2500);
+    return;
+  }
+
   const newItem: ListenItem = {
     id: Date.now().toString(),
-    name: name,
+    name: name || cleanUser,
     isFolder: false,
     create_time: new Date().toISOString(),
     type: "channel",
-    argument: username,
-    description: `Auto-added channel: @${username}`,
+    argument: cleanUser || username,
+    description: `Auto-added channel: @${cleanUser || username}`,
     enableHotTopics: true,
     enableScrape: true,
     children: []
@@ -4643,7 +4688,7 @@ const addChannelToListenDirectory = (name: string, username: string) => {
   listenDirectory.value.push(newItem);
   saveListenDirectory();
   
-  toastMessage.value = t("listen.toastAddedToDirectory", { name });
+  toastMessage.value = t("listen.toastAddedToDirectory", { name: name || cleanUser });
   toastType.value = 'info';
   setTimeout(() => { toastMessage.value = ""; }, 3000);
 };
@@ -11574,6 +11619,14 @@ const jumpToExplorerFromTypes = (channel: string) => {
 
   activeTab.value = 'explorer';
   channelName.value = channel;
+  searchChannel();
+};
+
+const openChannelInExplorerFromSuggestions = (channel: string) => {
+  const clean = String(channel || "").replace(/^@/, "").trim();
+  if (!clean) return;
+  activeTab.value = 'explorer';
+  channelName.value = clean;
   searchChannel();
 };
 
@@ -23283,6 +23336,19 @@ onUnmounted(() => {
               </div>
             </div>
 
+            <!-- Channel Suggestion Module (Directly Below Channel Profile) -->
+            <ChannelSuggestionsPanel
+              v-if="isProfileVisible && currentChannelName"
+              class="mt-6"
+              variant="sidebar"
+              :target-channel="currentChannelName"
+              :forward-graph="{ forwards: forwardsChannels, fto: ftoChannels }"
+              :listen-directory="listenDirectory"
+              @explore-channel="openChannelInExplorerFromSuggestions"
+              @add-to-listen="({ name, username }) => addChannelToListenDirectory(name, username)"
+              @open-types="activeTab = 'types'"
+            />
+
             <!-- Named Entities & Timestamped Relations Widget (Directly Below Channel Profile) -->
             <ExplorerNerWidget
               v-if="isProfileVisible"
@@ -33425,6 +33491,7 @@ onUnmounted(() => {
         <TypesTab
           :listen-directory="listenDirectory"
           @explore-channel="jumpToExplorerFromTypes"
+          @add-to-listen="({ name, username }) => addChannelToListenDirectory(name, username)"
         />
       </div>
 

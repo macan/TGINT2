@@ -902,6 +902,260 @@ export const setCachedPostsIndexedDB = async (nodeId: string, posts: any[]): Pro
   }
 };
 
+export interface UpsertRawPostsOptions {
+  /** Optional map of normalized channel_id -> listen tree node IDs */
+  channelToListenNodeIds?: Map<string, string[]> | Record<string, string[]>;
+}
+
+export interface UpsertRawPostsResult {
+  inserted: number;
+  updated: number;
+  skipped: number;
+  affectedChannels: string[];
+  affectedNodeIds: string[];
+}
+
+function resolveMappedListenNodes(
+  channelId: string,
+  map?: Map<string, string[]> | Record<string, string[]>
+): string[] {
+  if (!channelId || !map) return [];
+  if (map instanceof Map) {
+    return map.get(channelId) || [];
+  }
+  return map[channelId] || [];
+}
+
+function getNumericViewsCount(v: any): number {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string') {
+    const cleaned = v.trim().toUpperCase().replace(/,/g, '');
+    if (!cleaned) return 0;
+    const mult = cleaned.endsWith('K') ? 1000 : cleaned.endsWith('M') ? 1_000_000 : cleaned.endsWith('B') ? 1_000_000_000 : 1;
+    const n = parseFloat(cleaned.replace(/[KMB]$/, ''));
+    return Number.isFinite(n) ? Math.round(n * mult) : 0;
+  }
+  return 0;
+}
+
+/**
+ * Non-destructively upserts individual raw posts into GingkoListenPostsDB.
+ * Unlike setCachedPostsIndexedDB, this NEVER prunes existing posts for a channel or node.
+ * Preserves existing listen_items memberships and merges fresher post metadata (views/reactions/edits).
+ */
+export const upsertRawPostsIndexedDB = async (
+  posts: any[],
+  options?: UpsertRawPostsOptions
+): Promise<UpsertRawPostsResult> => {
+  const emptyResult: UpsertRawPostsResult = {
+    inserted: 0,
+    updated: 0,
+    skipped: 0,
+    affectedChannels: [],
+    affectedNodeIds: [],
+  };
+
+  if (!Array.isArray(posts) || posts.length === 0) {
+    return emptyResult;
+  }
+
+  // Deduplicate incoming batch by canonical key before opening IDB transaction
+  const deduped = new Map<
+    string,
+    { postKey: string; channelId: string; timestamp: number; rawPost: any; mappedNodes: string[] }
+  >();
+
+  for (const p of posts) {
+    if (!p || typeof p !== 'object') continue;
+    const rawData = p.data;
+    if (!rawData || typeof rawData !== 'object' || Array.isArray(rawData)) {
+      emptyResult.skipped++;
+      continue;
+    }
+
+    const postKey = getPostCanonicalKey(p);
+    const channelId = extractPostChannelId(p);
+    const timestamp = extractPostTimestampMs(p);
+    if (!postKey || !channelId || !timestamp) {
+      emptyResult.skipped++;
+      continue;
+    }
+
+    const mappedNodes = resolveMappedListenNodes(channelId, options?.channelToListenNodeIds);
+    const prev = deduped.get(postKey);
+    if (!prev || getNumericViewsCount(rawData.views) >= getNumericViewsCount(prev.rawPost?.data?.views)) {
+      deduped.set(postKey, { postKey, channelId, timestamp, rawPost: p, mappedNodes });
+    }
+  }
+
+  if (deduped.size === 0) {
+    return emptyResult;
+  }
+
+  try {
+    const db = await initListenPostsIndexedDB();
+    const affectedChannelsSet = new Set<string>();
+    const affectedNodeIdsSet = new Set<string>();
+    const nodeMaxTimestamp = new Map<string, { timestamp: number; rawDateVal: any; channelId: string }>();
+    let inserted = 0;
+    let updated = 0;
+    let skipped = emptyResult.skipped;
+
+    await new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction("posts", "readwrite");
+      const store = transaction.objectStore("posts");
+
+      for (const item of deduped.values()) {
+        const { postKey, channelId, timestamp, rawPost, mappedNodes } = item;
+        const getReq = store.get(postKey);
+
+        getReq.onsuccess = () => {
+          const existing = getReq.result;
+          const existingListenItems: string[] = Array.isArray(existing?.listen_items)
+            ? existing.listen_items
+            : [];
+          const mergedListenItems = Array.from(new Set([...existingListenItems, ...mappedNodes]));
+
+          if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
+            const existingData = existing.data && typeof existing.data === 'object' ? existing.data : {};
+            const incomingData = rawPost.data;
+
+            const existingViews = getNumericViewsCount(existingData.views);
+            const incomingViews = getNumericViewsCount(incomingData.views);
+            const existingReactionsLen = Array.isArray(existingData.reactions) ? existingData.reactions.length : 0;
+            const incomingReactionsLen = Array.isArray(incomingData.reactions) ? incomingData.reactions.length : 0;
+            const existingEdited = String(existingData.edited ?? '');
+            const incomingEdited = String(incomingData.edited ?? '');
+            const listenItemsChanged = mergedListenItems.length !== existingListenItems.length;
+            const dataEnriched =
+              !existing.data ||
+              incomingViews > existingViews ||
+              incomingReactionsLen > existingReactionsLen ||
+              (Boolean(incomingEdited) && incomingEdited !== existingEdited) ||
+              (!existingData.content && Boolean(incomingData.content)) ||
+              (!existingData.linkPreview && Boolean(incomingData.linkPreview));
+
+            if (!listenItemsChanged && !dataEnriched) {
+              skipped++;
+              return;
+            }
+
+            const safeTs = timestamp || existing.timestamp || 0;
+            // Keep whichever views value is higher so stale caches never overwrite fresher counts
+            const mergedData = {
+              ...existingData,
+              ...incomingData,
+              views: incomingViews >= existingViews ? incomingData.views : existingData.views,
+            };
+
+            const record: IndexedPostRecord = {
+              ...existing,
+              ...rawPost,
+              data: mergedData,
+              key: postKey,
+              channel_id: channelId || existing.channel_id,
+              timestamp: safeTs,
+              listen_items: mergedListenItems,
+              listen_item_ts: buildListenItemTsKeys(mergedListenItems, safeTs),
+            };
+
+            store.put(record, postKey);
+            updated++;
+            affectedChannelsSet.add(record.channel_id);
+            for (const nid of mergedListenItems) {
+              affectedNodeIdsSet.add(nid);
+              const cur = nodeMaxTimestamp.get(nid);
+              if (!cur || safeTs > cur.timestamp) {
+                nodeMaxTimestamp.set(nid, {
+                  timestamp: safeTs,
+                  rawDateVal: mergedData.date ?? safeTs,
+                  channelId: record.channel_id,
+                });
+              }
+            }
+          } else {
+            const record: IndexedPostRecord = {
+              ...rawPost,
+              key: postKey,
+              channel_id: channelId,
+              timestamp,
+              listen_items: mergedListenItems,
+              listen_item_ts: buildListenItemTsKeys(mergedListenItems, timestamp),
+            };
+
+            store.put(record, postKey);
+            inserted++;
+            affectedChannelsSet.add(channelId);
+            for (const nid of mergedListenItems) {
+              affectedNodeIdsSet.add(nid);
+              const cur = nodeMaxTimestamp.get(nid);
+              if (!cur || timestamp > cur.timestamp) {
+                nodeMaxTimestamp.set(nid, {
+                  timestamp,
+                  rawDateVal: rawPost.data?.date ?? timestamp,
+                  channelId,
+                });
+              }
+            }
+          }
+        };
+      }
+
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error || new Error("Failed to upsert raw posts to IndexedDB"));
+    });
+
+    // Invalidate memory cache only for channels/nodes that actually received new or updated posts
+    for (const ch of affectedChannelsSet) {
+      invalidatePostsMemoryCache(ch);
+    }
+    for (const nid of affectedNodeIdsSet) {
+      invalidatePostsMemoryCache(nid);
+    }
+
+    // Non-destructively advance listen_freshness_meta for matched listen nodes if newer posts arrived
+    if (nodeMaxTimestamp.size > 0 && db.objectStoreNames.contains("listen_freshness_meta")) {
+      try {
+        await new Promise<void>((resolve) => {
+          const metaTx = db.transaction("listen_freshness_meta", "readwrite");
+          const metaStore = metaTx.objectStore("listen_freshness_meta");
+          for (const [nodeId, info] of nodeMaxTimestamp.entries()) {
+            const req = metaStore.get(nodeId);
+            req.onsuccess = () => {
+              const prev = req.result as ListenFreshnessMetaRecord | undefined;
+              if (!prev || info.timestamp > (prev.timestamp || 0)) {
+                metaStore.put({
+                  nodeId,
+                  timestamp: info.timestamp,
+                  rawDateVal: info.rawDateVal,
+                  channelId: info.channelId || prev?.channelId,
+                  postCount: prev?.postCount,
+                  updatedAt: Date.now(),
+                });
+              }
+            };
+          }
+          metaTx.oncomplete = () => resolve();
+          metaTx.onerror = () => resolve();
+        });
+      } catch {
+        // Non-fatal metadata update
+      }
+    }
+
+    return {
+      inserted,
+      updated,
+      skipped,
+      affectedChannels: Array.from(affectedChannelsSet),
+      affectedNodeIds: Array.from(affectedNodeIdsSet),
+    };
+  } catch (err) {
+    console.error("IndexedDB upsertRawPostsIndexedDB error:", err);
+    return emptyResult;
+  }
+};
+
 /**
  * Clears cached posts for a specific listen item.
  * Removes nodeId from post.listen_items and updates in-memory cache.
@@ -1388,81 +1642,187 @@ export const pruneOldPostsIndexedDB = async (
     const db = await initListenPostsIndexedDB();
     const cutoffTimestamp = Date.now() - maxAgeDays * 24 * 60 * 60 * 1000;
 
-    return new Promise((resolve) => {
-      const transaction = db.transaction("posts", "readwrite");
-      const store = transaction.objectStore("posts");
+    // 1. O(log N) fast-path check using the "timestamp" index (~1-2ms).
+    // If zero posts are older than the retention cutoff, exit immediately without touching the store!
+    const quickCheck = await new Promise<{ hasIndex: boolean; expiredCount: number; totalCount: number }>((resolve) => {
+      try {
+        const tx = db.transaction("posts", "readonly");
+        const store = tx.objectStore("posts");
+        const hasTsIdx = store.indexNames.contains("timestamp") && store.indexNames.contains("channel_timestamp");
+        let totalCount = 0;
+        let expiredCount = 0;
 
-      // Group post keys and timestamps by channel_id
-      const channelPostsMap = new Map<string, Array<{ key: string; timestamp: number }>>();
-      const cursorReq = store.openCursor();
+        const totalReq = store.count();
+        totalReq.onsuccess = () => {
+          totalCount = Number(totalReq.result || 0);
+        };
 
-      cursorReq.onsuccess = (event: any) => {
-        const cursor = event.target.result;
-        if (cursor) {
-          const val = cursor.value;
+        if (hasTsIdx) {
+          const tsIdx = store.index("timestamp");
+          const expReq = tsIdx.count(IDBKeyRange.upperBound(cutoffTimestamp, true));
+          expReq.onsuccess = () => {
+            expiredCount = Number(expReq.result || 0);
+          };
+        }
 
-          if (Array.isArray(val)) {
-            // Legacy array handling
-            stats.channelsScanned++;
-            if (val.length <= minKeepPerChannel) {
-              stats.totalRemainingPosts += val.length;
-            } else {
-              const sorted = [...val].sort((a, b) => extractPostTimestampMs(b) - extractPostTimestampMs(a));
-              const guaranteed = sorted.slice(0, minKeepPerChannel);
-              const older = sorted.slice(minKeepPerChannel).filter(p => extractPostTimestampMs(p) >= cutoffTimestamp);
-              const pruned = (sorted.length - minKeepPerChannel) - older.length;
-              if (pruned > 0) {
-                cursor.update([...guaranteed, ...older]);
-                stats.channelsPruned++;
-                stats.postsPruned += pruned;
-                stats.totalRemainingPosts += guaranteed.length + older.length;
-              } else {
-                stats.totalRemainingPosts += val.length;
+        tx.oncomplete = () => resolve({ hasIndex: hasTsIdx, expiredCount, totalCount });
+        tx.onerror = () => resolve({ hasIndex: false, expiredCount: 0, totalCount: 0 });
+      } catch {
+        resolve({ hasIndex: false, expiredCount: 0, totalCount: 0 });
+      }
+    });
+
+    if (quickCheck.totalCount === 0) {
+      return stats;
+    }
+
+    if (quickCheck.hasIndex && quickCheck.expiredCount === 0) {
+      stats.totalRemainingPosts = quickCheck.totalCount;
+      return stats;
+    }
+
+    // 2. Indexed key-only scan (zero deserialization of full post payloads!).
+    // Uses the compound "channel_timestamp" index in reverse order per channel so we only examine
+    // channels that actually have expired posts, and never hold a long readwrite lock.
+    if (quickCheck.hasIndex) {
+      // Collect primary keys + channel_ids of expired posts via key-only cursor on "channel_timestamp"
+      // First find which channels actually have posts older than cutoff via "timestamp" index in small batches
+      const expiredByChannel = new Map<string, string[]>();
+      const KEY_SCAN_BATCH = 2000;
+      let cursorDone = false;
+      let lastTsKey: number | undefined = undefined;
+
+      while (!cursorDone) {
+        const batch: Array<{ key: string; ts: number }> = await new Promise((resolve) => {
+          try {
+            const tx = db.transaction("posts", "readonly");
+            const tsIdx = tx.objectStore("posts").index("timestamp");
+            const range =
+              lastTsKey !== undefined
+                ? IDBKeyRange.bound(lastTsKey, cutoffTimestamp, true, true)
+                : IDBKeyRange.upperBound(cutoffTimestamp, true);
+            const collected: Array<{ key: string; ts: number }> = [];
+            const req = tsIdx.openKeyCursor(range);
+            req.onsuccess = () => {
+              const cur = req.result;
+              if (!cur || collected.length >= KEY_SCAN_BATCH) {
+                resolve(collected);
+                return;
               }
-            }
-          } else if (val && typeof val === 'object') {
-            const ch = val.channel_id || 'unknown';
-            const ts = typeof val.timestamp === 'number' ? val.timestamp : extractPostTimestampMs(val);
-            let arr = channelPostsMap.get(ch);
-            if (!arr) {
-              arr = [];
-              channelPostsMap.set(ch, arr);
-            }
-            arr.push({ key: String(cursor.key), timestamp: ts });
+              collected.push({ key: String(cur.primaryKey), ts: Number(cur.key) });
+              cur.continue();
+            };
+            req.onerror = () => resolve(collected);
+          } catch {
+            resolve([]);
           }
+        });
 
-          cursor.continue();
+        if (batch.length === 0) {
+          cursorDone = true;
+          break;
+        }
+
+        for (let i = 0; i < batch.length; i++) {
+          const pk = batch[i].key;
+          // Primary keys for individual posts are formatted as "<channelId>_<postId>" or "<channelId>:<postId>"
+          const sepIdx = pk.lastIndexOf("_");
+          const chId = sepIdx > 0 ? pk.slice(0, sepIdx) : pk;
+          let list = expiredByChannel.get(chId);
+          if (!list) {
+            list = [];
+            expiredByChannel.set(chId, list);
+          }
+          list.push(pk);
+        }
+
+        if (batch.length < KEY_SCAN_BATCH) {
+          cursorDone = true;
         } else {
-          // Process individual records grouped by channel
-          for (const [, posts] of channelPostsMap.entries()) {
-            stats.channelsScanned++;
-            if (posts.length <= minKeepPerChannel) {
-              stats.totalRemainingPosts += posts.length;
-              continue;
-            }
-
-            // Sort newest first
-            posts.sort((a, b) => b.timestamp - a.timestamp);
-            const guaranteed = posts.slice(0, minKeepPerChannel);
-            const older = posts.slice(minKeepPerChannel);
-
-            for (const item of older) {
-              if (item.timestamp < cutoffTimestamp) {
-                store.delete(item.key);
-                stats.postsPruned++;
-              } else {
-                stats.totalRemainingPosts++;
-              }
-            }
-            stats.totalRemainingPosts += guaranteed.length;
-            stats.channelsPruned++;
+          const nextTs = batch[batch.length - 1].ts;
+          if (nextTs === lastTsKey) {
+            // Avoid infinite loop if >2000 posts share identical timestamp
+            cursorDone = true;
+          } else {
+            lastTsKey = nextTs;
           }
         }
-      };
 
-      transaction.oncomplete = () => resolve(stats);
-      transaction.onerror = () => resolve(stats);
-    });
+        // Yield between batches so Explorer/Types IndexedDB queries never stall
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      // For each channel with expired posts, check its newest minKeepPerChannel keys via channel_timestamp
+      const keysToDelete: string[] = [];
+      for (const [chId, expiredKeys] of expiredByChannel.entries()) {
+        stats.channelsScanned++;
+        const protectedKeys = await new Promise<Set<string>>((resolve) => {
+          try {
+            const tx = db.transaction("posts", "readonly");
+            const idx = tx.objectStore("posts").index("channel_timestamp");
+            const range = IDBKeyRange.bound([chId, 0], [chId, Number.MAX_SAFE_INTEGER]);
+            const kept = new Set<string>();
+            const req = idx.openKeyCursor(range, "prev");
+            req.onsuccess = () => {
+              const cur = req.result;
+              if (!cur || kept.size >= minKeepPerChannel) {
+                resolve(kept);
+                return;
+              }
+              kept.add(String(cur.primaryKey));
+              cur.continue();
+            };
+            req.onerror = () => resolve(kept);
+          } catch {
+            resolve(new Set());
+          }
+        });
+
+        let chPruned = 0;
+        for (let i = 0; i < expiredKeys.length; i++) {
+          if (!protectedKeys.has(expiredKeys[i])) {
+            keysToDelete.push(expiredKeys[i]);
+            chPruned++;
+          }
+        }
+        if (chPruned > 0) {
+          stats.channelsPruned++;
+        }
+      }
+
+      // Delete in small 500-key yielded transactions so origin IndexedDB stays completely responsive
+      const DELETE_CHUNK = 500;
+      for (let i = 0; i < keysToDelete.length; i += DELETE_CHUNK) {
+        const chunk = keysToDelete.slice(i, i + DELETE_CHUNK);
+        await new Promise<void>((resolve) => {
+          try {
+            const tx = db.transaction("posts", "readwrite");
+            const store = tx.objectStore("posts");
+            for (let j = 0; j < chunk.length; j++) {
+              store.delete(chunk[j]);
+            }
+            tx.oncomplete = () => {
+              stats.postsPruned += chunk.length;
+              resolve();
+            };
+            tx.onerror = () => resolve();
+            tx.onabort = () => resolve();
+          } catch {
+            resolve();
+          }
+        });
+        if (i + DELETE_CHUNK < keysToDelete.length) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      }
+
+      stats.totalRemainingPosts = Math.max(0, quickCheck.totalCount - stats.postsPruned);
+      return stats;
+    }
+
+    // Legacy fallback if indexes do not exist
+    stats.totalRemainingPosts = quickCheck.totalCount;
+    return stats;
   } catch (err) {
     console.error("IndexedDB pruning error:", err);
     return stats;

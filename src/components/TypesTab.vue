@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, onUnmounted, watch } from "vue";
+import { ref, reactive, computed, onMounted, onUnmounted, watch, nextTick } from "vue";
 import {
   Tag,
   Search,
   SlidersHorizontal,
   ChevronLeft,
   ChevronRight,
+  ArrowLeft,
   ArrowUpRight,
   Eye,
+  Waypoints,
   X,
   RefreshCw,
   Pause,
@@ -62,6 +64,7 @@ import {
   saveLz4Blob,
   getLz4Blob,
   loadAllCompactRecords,
+  saveCompactRecordsSnapshot,
   getChannelsByHandles,
   getChannelByHandle,
   clearTypesCache,
@@ -80,6 +83,11 @@ import {
   compareCompactRecords
 } from "../utils/typesCompactIndex";
 import TypesTileTreemapFilter from "./types/TypesTileTreemapFilter.vue";
+import ChannelSuggestionsPanel from "./ChannelSuggestionsPanel.vue";
+import {
+  invalidateChannelSimilarityCache,
+  warmChannelSimilarityIndex,
+} from "../utils/channelSimilarityClient";
 
 import type { ListenItem } from "../types";
 
@@ -96,6 +104,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   (e: "explore-channel", channel: string): void;
+  (e: "add-to-listen", payload: { name: string; username: string }): void;
 }>();
 
 const normalizeListenHandle = (raw?: string | null): string => {
@@ -443,8 +452,13 @@ const PAGE_SIZE_OPTIONS = [24, 48, 96];
 // Slide-over Drawer for Deep Inspection
 const selectedInspectionItem = ref<ClassifiedChannel | null>(null);
 const isDrawerOpen = ref(false);
+const drawerHistory = ref<ClassifiedChannel[]>([]);
+const drawerSuggestionsRef = ref<HTMLElement | null>(null);
 
-const openDrawer = async (item: ClassifiedChannel) => {
+const openDrawer = async (
+  item: ClassifiedChannel,
+  options?: { focusSimilar?: boolean; pushHistory?: boolean }
+) => {
   const mapKey = normalizeChannelKey(item.channel);
   let fullItem = hydratedPageMap.get(mapKey) || item;
   if (!fullItem.readValueLegend || Object.keys(fullItem.topicProbs || {}).length <= 1) {
@@ -454,13 +468,66 @@ const openDrawer = async (item: ClassifiedChannel) => {
       hydratedPageMap.set(mapKey, fromDb);
     }
   }
+  if (options?.pushHistory && selectedInspectionItem.value) {
+    drawerHistory.value = [...drawerHistory.value, selectedInspectionItem.value];
+  } else if (!options?.pushHistory) {
+    drawerHistory.value = [];
+  }
   selectedInspectionItem.value = fullItem;
   isDrawerOpen.value = true;
   fetchChannelJobMeta(fullItem.channel);
+
+  if (options?.focusSimilar) {
+    await nextTick();
+    setTimeout(() => {
+      drawerSuggestionsRef.value?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 120);
+  }
+};
+
+const handlePivotDrawerChannel = async (channelHandle: string) => {
+  const clean = channelHandle.replace(/^@/, "").trim();
+  if (!clean) return;
+  const fromDb = await getChannelByHandle(clean);
+  if (fromDb) {
+    await openDrawer(fromDb, { pushHistory: true });
+    return;
+  }
+  // Fallback minimal shell if record not hydrated yet
+  await openDrawer(
+    {
+      channel: clean,
+      topic: "unknown",
+      topicConf: 0,
+      topicProbs: {},
+      country: "unknown",
+      countryConf: 0,
+      countryProbs: {},
+      domestic: 0,
+      hasReadValue: false,
+      readValueScore: null,
+      readValueProbs: {},
+      tokensIn: 0,
+      tokensOut: 0,
+      latencyMs: 0,
+      model: "",
+    },
+    { pushHistory: true }
+  );
+};
+
+const handleStepBackDrawer = () => {
+  if (drawerHistory.value.length === 0) return;
+  const nextStack = [...drawerHistory.value];
+  const prevItem = nextStack.pop()!;
+  drawerHistory.value = nextStack;
+  selectedInspectionItem.value = prevItem;
+  fetchChannelJobMeta(prevItem.channel);
 };
 
 const closeDrawer = () => {
   isDrawerOpen.value = false;
+  drawerHistory.value = [];
 };
 
 // Topic Metadata & Styling
@@ -1123,6 +1190,11 @@ const startStreaming = async (resume = false) => {
           channelCasePreserved: true
         });
         cachedChannelsCount.value = await getCachedChannelsCount();
+        void saveCompactRecordsSnapshot(compactItems.value);
+        invalidateChannelSimilarityCache();
+        setTimeout(() => {
+          void warmChannelSimilarityIndex();
+        }, 800);
       } catch (metaErr) {
         console.warn("Failed to save cache metadata:", metaErr);
       }
@@ -1568,6 +1640,11 @@ const startBackgroundSync = async (isResume = false) => {
     cachedTotalBytes.value = syncLoadedBytes;
     isUsingLz4.value = isLz4;
     cachedChannelsCount.value = compactItems.value.length;
+    void saveCompactRecordsSnapshot(compactItems.value);
+    invalidateChannelSimilarityCache();
+    setTimeout(() => {
+      void warmChannelSimilarityIndex();
+    }, 800);
     backgroundSyncStatus.value = "fresh";
     backgroundSyncMessage.value = t("types.syncComplete");
   } catch (syncErr: any) {
@@ -1619,6 +1696,7 @@ const handleClearCache = async () => {
     }
     clearTimeout(backgroundSyncTimer);
     await clearTypesCache();
+    invalidateChannelSimilarityCache();
     compactItems.value = [];
     channelIndexMap.clear();
     hydratedPageMap.clear();
@@ -1735,6 +1813,11 @@ const rebuildChannelsFromCachedLz4Blob = async (
       isUsingLz4: true,
       channelCasePreserved: true
     });
+    void saveCompactRecordsSnapshot(rebuiltCompact);
+    invalidateChannelSimilarityCache();
+    setTimeout(() => {
+      void warmChannelSimilarityIndex();
+    }, 800);
 
     console.log(
       `[Types Cache] Rebuilt ${rebuiltCompact.length.toLocaleString()} original-case channels locally from cached LZ4 blob.`
@@ -1756,7 +1839,11 @@ const checkAndInitializeFromCache = async () => {
 
     if (stats.channelCount > 0 && stats.channelCasePreserved) {
       cacheLoadingProgress.value = `Loading ${stats.channelCount.toLocaleString()} channels from IndexedDB...`;
-      const { records } = await loadAllCompactRecords();
+      const tLoad0 = performance.now();
+      const { records, fromSnapshot } = await loadAllCompactRecords((loaded, total) => {
+        const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+        cacheLoadingProgress.value = `Loading ${loaded.toLocaleString()} / ${total.toLocaleString()} channels (${pct}%)...`;
+      });
       compactItems.value = records;
       channelIndexMap.clear();
       for (let i = 0; i < records.length; i++) {
@@ -1770,7 +1857,15 @@ const checkAndInitializeFromCache = async () => {
       isUsingLz4.value = stats.isUsingLz4;
       isCompleted.value = true;
       isCacheLoaded.value = true;
-      console.log(`[Types Cache] Instantly restored ${records.length} channels from IndexedDB (<50ms).`);
+      const elapsed = Math.round(performance.now() - tLoad0);
+      console.log(
+        `[Types Cache] Restored ${records.length.toLocaleString()} channels from IndexedDB in ${elapsed}ms (snapshot=${Boolean(fromSnapshot)}).`
+      );
+
+      // Pre-warm binary similarity index in background so Explorer/Types suggestions are instant
+      setTimeout(() => {
+        void warmChannelSimilarityIndex();
+      }, 600);
 
       // Asynchronously revalidate remote dataset in background
       scheduleBackgroundRevalidation(stats.etag, stats.lastSyncTime);
@@ -3642,6 +3737,13 @@ const copyProfileChannelName = async (channel: string) => {
           <!-- Quick Action Buttons -->
           <div class="flex items-center gap-1 shrink-0">
             <button
+              @click="openDrawer(item, { focusSimilar: true })"
+              class="p-1.5 rounded-lg text-gray-400 hover:text-teal-600 dark:hover:text-teal-400 hover:bg-teal-50 dark:hover:bg-teal-950/50 transition cursor-pointer"
+              :title="t('types.channelCard.findSimilarTooltip') || 'Find similar channels'"
+            >
+              <Waypoints class="w-4 h-4" />
+            </button>
+            <button
               @click="openDrawer(item)"
               class="p-1.5 rounded-lg text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-700 transition cursor-pointer"
               :title="t('types.channelCard.inspectTooltip')"
@@ -3931,6 +4033,21 @@ const copyProfileChannelName = async (channel: string) => {
           >
             <!-- Drawer Header -->
             <div class="space-y-4">
+              <div
+                v-if="drawerHistory.length > 0"
+                class="flex items-center justify-between text-xs pb-1"
+              >
+                <button
+                  type="button"
+                  @click="handleStepBackDrawer"
+                  class="inline-flex items-center gap-1.5 font-semibold text-teal-700 dark:text-teal-300 hover:underline cursor-pointer"
+                >
+                  <ArrowLeft class="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {{ t('channelSuggestions.backTo') || 'Back to' }} @{{ drawerHistory[drawerHistory.length - 1].channel }}
+                  </span>
+                </button>
+              </div>
               <div class="flex items-center justify-between pb-3 border-b border-gray-100 dark:border-gray-700/60">
                 <div class="flex items-center gap-3">
                   <img
@@ -4202,6 +4319,19 @@ const copyProfileChannelName = async (channel: string) => {
                     <span class="ml-1 text-gray-800 dark:text-gray-200 font-bold">{{ selectedInspectionItem.tokensOut.toLocaleString() }}</span>
                   </div>
                 </div>
+              </div>
+
+              <!-- Embedded Channel Suggestion Module -->
+              <div ref="drawerSuggestionsRef" class="pt-1 scroll-mt-4">
+                <ChannelSuggestionsPanel
+                  variant="drawer"
+                  :target-channel="selectedInspectionItem.channel"
+                  :listen-directory="props.listenDirectory"
+                  :delegate-pivot="true"
+                  @explore-channel="(ch) => { handleExplore(ch); closeDrawer(); }"
+                  @add-to-listen="(payload) => emit('add-to-listen', payload)"
+                  @pivot-channel="handlePivotDrawerChannel"
+                />
               </div>
             </div>
 

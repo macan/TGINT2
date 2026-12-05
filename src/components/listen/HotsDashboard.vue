@@ -69,7 +69,10 @@ import {
 import {
   type RemoteChannelSort,
   type RemoteFolderEntry,
+  type RemoteHotsResponse,
+  type RemoteHotsTopicPostsResponse,
   type RemoteTopicPostsSort,
+  cacheRemoteHotsPostsToLocalDB,
   fetchRemoteHots,
   fetchRemoteHotsStatus,
   fetchRemoteTopicPosts,
@@ -151,12 +154,18 @@ const {
 
 const DATE_RANGE_STORAGE_KEY = "listen_hots_date_range";
 const DATE_RANGE_DAY_STORAGE_KEY = "listen_hots_date_range_day";
-const LANGUAGE_SCOPE_STORAGE_KEY = "listen_hots_language_scope";
+const TAB_SCOPE_STORAGE_KEY = "listen_hots_tab_scope";
+const LEGACY_LANGUAGE_SCOPE_STORAGE_KEY = "listen_hots_language_scope";
 
 function resolveInitialTabScope(): HotsDashboardTab {
-  const saved = localStorage.getItem(LANGUAGE_SCOPE_STORAGE_KEY);
-  if (saved === "zh" || saved === "remote") return saved;
-  return "global";
+  try {
+    localStorage.removeItem(LEGACY_LANGUAGE_SCOPE_STORAGE_KEY);
+  } catch {
+    // ignore storage cleanup errors
+  }
+  const saved = localStorage.getItem(TAB_SCOPE_STORAGE_KEY);
+  if (saved === "global" || saved === "zh" || saved === "remote") return saved;
+  return "remote";
 }
 
 const selectedTabScope = ref<HotsDashboardTab>(resolveInitialTabScope());
@@ -828,6 +837,9 @@ async function runRemoteAnalysis(options: { silent?: boolean } = {}) {
     if (!silent) {
       computeProgress.value = { step: "done", percent: 100, message: "" };
     }
+
+    // Background-cache individual raw Telegram posts (`.raw_data`) into local IndexedDB without blocking render
+    scheduleCacheRemoteRawPosts(remoteRes);
   } catch (err: any) {
     if (runId !== activeAnalysisRunId || err?.name === "AbortError") return;
     if (silent && analysisResult.value?.isRemote) {
@@ -854,6 +866,29 @@ async function runRemoteAnalysis(options: { silent?: boolean } = {}) {
       }
       activeAnalysisRunKey = "";
     }
+  }
+}
+
+function scheduleCacheRemoteRawPosts(
+  source: RemoteHotsResponse | RemoteHotsTopicPostsResponse | null | undefined
+) {
+  if (!source) return;
+  const run = () => {
+    void cacheRemoteHotsPostsToLocalDB(source, props.listenItems)
+      .then((res) => {
+        if (res.inserted > 0 || res.updated > 0) {
+          // Ensure Local(Global) and Local(Chinese) reflect newly cached raw posts on next visit
+          clearHotsAnalysisCache();
+        }
+      })
+      .catch((err) => {
+        console.warn("Background local post cache enrichment failed:", err);
+      });
+  };
+  if (typeof window !== "undefined" && typeof (window as any).requestIdleCallback === "function") {
+    (window as any).requestIdleCallback(run, { timeout: 1500 });
+  } else {
+    setTimeout(run, 0);
   }
 }
 
@@ -902,6 +937,9 @@ async function loadRemoteTopicPosts(topic: HotTopicCluster) {
         remotePostsLoaded: true
       };
     }
+
+    // Background-cache the cluster's full raw posts (`.raw_data`) into local IndexedDB
+    scheduleCacheRemoteRawPosts(res);
   } catch (err: any) {
     if (err?.name === "AbortError" || inspectedTopic.value?.id !== targetTopicId) return;
     console.warn("Failed to load full remote topic posts:", err);
@@ -1348,7 +1386,7 @@ function handleTabScopeChange(scope: HotsDashboardTab) {
     stopRemoteAutoRefreshTimer();
   }
   selectedTabScope.value = scope;
-  localStorage.setItem(LANGUAGE_SCOPE_STORAGE_KEY, scope);
+  localStorage.setItem(TAB_SCOPE_STORAGE_KEY, scope);
   inspectedTopic.value = null;
   inspectedPost.value = null;
   needsNeuralModelDownload.value = null;
@@ -2450,7 +2488,7 @@ onUnmounted(() => {
           ]"
         >
           <Globe class="h-4 w-4 shrink-0" />
-          <span>{{ t('listen.hots.scopeGlobal') || 'Global' }}</span>
+          <span>{{ t('listen.hots.scopeGlobal') || 'Local(Global)' }}</span>
         </button>
         <button
           type="button"
@@ -2465,7 +2503,7 @@ onUnmounted(() => {
           ]"
         >
           <Languages class="h-4 w-4 shrink-0" />
-          <span>{{ t('listen.hots.scopeChinese') || 'Chinese' }}</span>
+          <span>{{ t('listen.hots.scopeChinese') || 'Local(Chinese)' }}</span>
         </button>
       </div>
 
@@ -2679,7 +2717,7 @@ onUnmounted(() => {
           isRemoteTab
             ? (t('listen.hots.remoteNoResultsHint') || 'Try clearing your remote filters or selecting another timescale.')
             : selectedTabScope === 'zh'
-              ? (t('listen.hots.noChinesePostsHint') || 'Switch to the Global tab to explore posts across all languages, or choose a wider date range.')
+              ? (t('listen.hots.noChinesePostsHint') || 'Switch to the Local(Global) tab to explore posts across all languages, or choose a wider date range.')
               : (t('listen.hots.noPostsHint') || 'Enable background sync or click Sync All in the top bar to fetch recent posts into your local cache.')
         }}
       </p>
@@ -2699,7 +2737,7 @@ onUnmounted(() => {
         class="mt-1 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-teal-600 hover:bg-teal-700 text-white transition-colors cursor-pointer whitespace-nowrap"
       >
         <Globe class="h-3.5 w-3.5" />
-        <span>{{ t('listen.hots.switchToGlobal') || 'Switch to Global' }}</span>
+        <span>{{ t('listen.hots.switchToGlobal') || 'Switch to Local(Global)' }}</span>
       </button>
     </div>
 

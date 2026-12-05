@@ -25,6 +25,11 @@ import {
   getDateRangeBounds,
 } from './hotsEngine';
 import { normalizeSentimentLabel } from './hotsSentiment';
+import {
+  normalizeChannelId,
+  upsertRawPostsIndexedDB,
+  type UpsertRawPostsResult,
+} from './indexedDbPosts';
 
 export const REMOTE_HOTS_DIRECT_ORIGIN = 'https://tg-hots-mc.gogingko.net';
 
@@ -953,3 +958,190 @@ export function transformRemoteHotsToAnalysisResult(
     },
   };
 }
+
+// ---------------------------------------------------------------------------
+// Local Post Cache Enrichment from Remote `.raw_data` Payloads
+// (Caches ONLY individual raw Telegram posts into GingkoListenPostsDB —
+//  NEVER caches remote computed cluster structures.)
+// ---------------------------------------------------------------------------
+
+const MAX_REMOTE_POST_SIGNATURE_CACHE = 12_000;
+const cachedRemotePostSignatures = new Map<string, string>();
+
+function buildChannelToListenNodesMap(listenItems?: any[]): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  if (!Array.isArray(listenItems) || listenItems.length === 0) return map;
+
+  for (const item of listenItems) {
+    if (!item || item.type !== 'channel' || !item.id) continue;
+    const normChannel = normalizeChannelId(item.argument || item.name || '');
+    if (!normChannel) continue;
+    let list = map.get(normChannel);
+    if (!list) {
+      list = [];
+      map.set(normChannel, list);
+    }
+    if (!list.includes(item.id)) {
+      list.push(item.id);
+    }
+  }
+  return map;
+}
+
+function buildRawCacheRecordFromRemotePost(
+  raw: RemoteHotsPost | RemoteTopicSamplePost
+): { key: string; id: string; channel_id: string; timestamp: number; data: Record<string, any> } | null {
+  if (!raw || typeof raw !== 'object') return null;
+
+  const rawData = parseRemoteRawData(raw.raw_data);
+  if (!rawData) return null;
+
+  const channelRaw = cleanChannelKey(raw.channel_key);
+  const channelId = normalizeChannelId(
+    channelRaw ||
+      (raw.post_key && raw.post_key.includes('.') ? raw.post_key.split('.')[0] : '') ||
+      (typeof rawData.url === 'string' ? rawData.url : '')
+  );
+
+  const postKey = (
+    raw.post_key ||
+    (channelRaw && raw.post_id != null ? `${channelRaw}.${raw.post_id}` : '') ||
+    (channelId && raw.post_id != null ? `${channelId}.${raw.post_id}` : '')
+  ).trim();
+
+  if (!postKey || !channelId) return null;
+
+  const timestamp =
+    normalizeRemoteTimestampMs(rawData.date) ||
+    normalizeRemoteTimestampMs(raw.published_iso) ||
+    normalizeRemoteTimestampMs(raw.published_at);
+
+  if (!timestamp) return null;
+
+  // Preserve the exact raw_data TelegramPost payload, filling core fields only if absent
+  const enrichedData: Record<string, any> = {
+    ...rawData,
+  };
+  if (!enrichedData._type) {
+    enrichedData._type = 'telegram.TelegramPost';
+  }
+  if (!enrichedData.url && raw.url) {
+    enrichedData.url = raw.url;
+  }
+  if (!enrichedData.date) {
+    enrichedData.date = raw.published_iso || new Date(timestamp).toISOString();
+  }
+  if (!enrichedData.owner && (raw.owner || raw.channel_name)) {
+    enrichedData.owner = raw.owner || raw.channel_name;
+  }
+  if (enrichedData.views == null && (raw.views_raw || raw.views != null)) {
+    enrichedData.views = raw.views_raw || raw.views;
+  }
+
+  return {
+    key: postKey,
+    id: postKey,
+    channel_id: channelId,
+    timestamp,
+    data: enrichedData,
+  };
+}
+
+function computeRemoteRawPostSignature(
+  rec: { key: string; timestamp: number; data: Record<string, any> },
+  mappedNodes: string[]
+): string {
+  const views = String(rec.data?.views ?? '');
+  const edited = String(rec.data?.edited ?? '');
+  const reactionsLen = Array.isArray(rec.data?.reactions) ? rec.data.reactions.length : 0;
+  const contentLen = typeof rec.data?.content === 'string' ? rec.data.content.length : 0;
+  const nodesKey = mappedNodes.length > 0 ? mappedNodes.join(',') : '';
+  return `${rec.timestamp}|${views}|${edited}|${reactionsLen}|${contentLen}|${nodesKey}`;
+}
+
+function rememberRemotePostSignature(key: string, sig: string) {
+  if (cachedRemotePostSignatures.size >= MAX_REMOTE_POST_SIGNATURE_CACHE) {
+    const oldestKey = cachedRemotePostSignatures.keys().next().value;
+    if (oldestKey) cachedRemotePostSignatures.delete(oldestKey);
+  }
+  cachedRemotePostSignatures.set(key, sig);
+}
+
+/**
+ * Extracts individual raw Telegram posts (carrying `.raw_data`) from remote `/api/hots/*`
+ * or `/api/hots/.../topics/{id}/posts` responses and non-destructively upserts them into
+ * the local IndexedDB post cache (`GingkoListenPostsDB`).
+ */
+export async function cacheRemoteHotsPostsToLocalDB(
+  source: RemoteHotsResponse | RemoteHotsTopicPostsResponse | null | undefined,
+  listenItems?: any[]
+): Promise<UpsertRawPostsResult> {
+  const empty: UpsertRawPostsResult = {
+    inserted: 0,
+    updated: 0,
+    skipped: 0,
+    affectedChannels: [],
+    affectedNodeIds: [],
+  };
+
+  if (!source || typeof source !== 'object') return empty;
+
+  const rawItems: Array<RemoteHotsPost | RemoteTopicSamplePost> = [];
+  if (Array.isArray(source.posts)) {
+    rawItems.push(...source.posts);
+  }
+  if ('topics' in source && Array.isArray(source.topics)) {
+    for (const topic of source.topics) {
+      if (!topic) continue;
+      if (Array.isArray(topic.sample_posts)) {
+        rawItems.push(...topic.sample_posts);
+      }
+      const topicPosts = (topic as any).posts;
+      if (Array.isArray(topicPosts)) {
+        rawItems.push(...topicPosts);
+      }
+    }
+  }
+
+  if (rawItems.length === 0) return empty;
+
+  const channelToListenNodeIds = buildChannelToListenNodesMap(listenItems);
+
+  // Deduplicate by post key and skip records already persisted identically during this session
+  const pendingByKey = new Map<
+    string,
+    { record: { key: string; id: string; channel_id: string; timestamp: number; data: Record<string, any> }; sig: string }
+  >();
+
+  for (const item of rawItems) {
+    const rec = buildRawCacheRecordFromRemotePost(item);
+    if (!rec) continue;
+    const mappedNodes = channelToListenNodeIds.get(rec.channel_id) || [];
+    const sig = computeRemoteRawPostSignature(rec, mappedNodes);
+    if (cachedRemotePostSignatures.get(rec.key) === sig) {
+      empty.skipped++;
+      continue;
+    }
+    pendingByKey.set(rec.key, { record: rec, sig });
+  }
+
+  if (pendingByKey.size === 0) {
+    return empty;
+  }
+
+  const recordsToWrite = Array.from(pendingByKey.values()).map((entry) => entry.record);
+  const result = await upsertRawPostsIndexedDB(recordsToWrite, { channelToListenNodeIds });
+
+  for (const [key, entry] of pendingByKey.entries()) {
+    rememberRemotePostSignature(key, entry.sig);
+  }
+
+  return {
+    inserted: result.inserted,
+    updated: result.updated,
+    skipped: result.skipped + empty.skipped,
+    affectedChannels: result.affectedChannels,
+    affectedNodeIds: result.affectedNodeIds,
+  };
+}
+
