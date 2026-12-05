@@ -181,13 +181,12 @@ const resolvedForwardGraph = ref<ForwardGraphInput | null>(null);
 const isLoadingForwardGraph = ref(false);
 const brokenAvatars = ref<Set<string>>(new Set());
 
+const isActiveBuildPhase = (phase: IndexingProgressEvent["phase"]): boolean =>
+  phase === "reading" || phase === "packing" || phase === "saving_cache" || phase === "loading_cache";
+
 const unsubscribeProgress = subscribeSimilarityIndexProgress((evt) => {
   indexProgress.value = evt;
-  if (
-    status.value === "querying" &&
-    !queryResult.value &&
-    (evt.phase === "reading" || evt.phase === "packing" || evt.phase === "loading_cache")
-  ) {
+  if (status.value === "querying" && !queryResult.value && isActiveBuildPhase(evt.phase)) {
     status.value = "indexing";
   }
 });
@@ -195,7 +194,10 @@ const unsubscribeProgress = subscribeSimilarityIndexProgress((evt) => {
 const indexingStatusText = computed(() => {
   const p = indexProgress.value;
   if (p.phase === "loading_cache") {
-    return t("channelSuggestions.loadingCachedIndex") || "Loading cached similarity index...";
+    return t("channelSuggestions.loadingCachedIndex") || "Loading pre-computed similarity index...";
+  }
+  if (p.phase === "saving_cache") {
+    return t("channelSuggestions.savingIndex") || "Saving pre-computed index to IndexedDB...";
   }
   if (p.phase === "packing") {
     return t("channelSuggestions.packingIndex") || "Packing similarity vectors...";
@@ -310,7 +312,11 @@ async function executeQuery(options?: { bypassCache?: boolean; silent?: boolean 
 
   const reqId = ++querySeq;
   if (!options?.silent) {
-    status.value = queryResult.value ? "querying" : "indexing";
+    // Stay in lightweight "querying" state for fast O(1) pre-computed lookups;
+    // only escalate to "indexing" if the worker reports an active index build phase.
+    status.value = isActiveBuildPhase(indexProgress.value.phase) && !queryResult.value
+      ? "indexing"
+      : "querying";
     errorMessage.value = "";
   }
 
@@ -336,10 +342,7 @@ async function executeQuery(options?: { bypassCache?: boolean; silent?: boolean 
         onProgress: (evt) => {
           if (reqId === querySeq) {
             indexProgress.value = evt;
-            if (
-              !queryResult.value &&
-              (evt.phase === "reading" || evt.phase === "packing" || evt.phase === "loading_cache")
-            ) {
+            if (!queryResult.value && isActiveBuildPhase(evt.phase)) {
               status.value = "indexing";
             }
           }
@@ -840,7 +843,7 @@ const isCompact = computed(() => props.variant === "sidebar");
 
     <!-- STATE 1: Indexing / Loading Skeleton with Live Progress -->
     <div v-if="status === 'indexing' || (status === 'querying' && !queryResult)" class="mt-3 space-y-2.5">
-      <div class="space-y-1.5">
+      <div v-if="status === 'indexing'" class="space-y-1.5">
         <div class="flex items-center justify-between gap-2 text-[11px] text-gray-500 dark:text-gray-400">
           <span class="truncate">{{ indexingStatusText }}</span>
           <span

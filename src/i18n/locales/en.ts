@@ -2436,9 +2436,16 @@ export default {
     checkingForwardGraph: "Checking forward graph...",
     backTo: "Back to",
     alreadyInListen: "@{name} is already in Listen directory",
-    loadingCachedIndex: "Loading cached similarity index...",
+    loadingCachedIndex: "Loading pre-computed similarity index...",
     packingIndex: "Packing similarity vectors...",
+    savingIndex: "Saving pre-computed index to IndexedDB...",
     indexingProgress: "Indexing {processed} / {total} channels...",
-    cachedBadge: "IndexedDB cache"
+    cachedBadge: "IndexedDB cache",
+    precomputedIndexReady: "Similarity index ready ({count})",
+    precomputedIndexNotBuilt: "Similarity index not built",
+    buildingIndexProgress: "Building index {percent}%",
+    buildIndexBtn: "Build Index",
+    rebuildIndexBtn: "Rebuild Index",
+    rebuildIndexTooltip: "Rebuild pre-computed channel similarity index"
   }
 };

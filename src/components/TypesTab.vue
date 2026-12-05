@@ -85,8 +85,12 @@ import {
 import TypesTileTreemapFilter from "./types/TypesTileTreemapFilter.vue";
 import ChannelSuggestionsPanel from "./ChannelSuggestionsPanel.vue";
 import {
+  buildPrecomputedSimilarityIndex,
+  getSimilarityIndexStatus,
   invalidateChannelSimilarityCache,
-  warmChannelSimilarityIndex,
+  subscribeSimilarityIndexProgress,
+  type IndexingProgressEvent,
+  type SimilarityIndexStatus,
 } from "../utils/channelSimilarityClient";
 
 import type { ListenItem } from "../types";
@@ -163,6 +167,51 @@ const isCacheLoaded = ref<boolean>(false);
 const isCheckingCache = ref<boolean>(false);
 const isClearingCache = ref<boolean>(false);
 const cacheLoadingProgress = ref<string>("");
+
+// Pre-computed Channel Similarity Index Status (GingkoChannelSimilarityDB)
+const simIndexStatus = ref<SimilarityIndexStatus>({
+  ready: false,
+  total: 0,
+  builtAt: null,
+  versionTag: null,
+  isBuilding: false,
+  progress: { phase: "idle", processed: 0, total: 0, percent: 0 },
+});
+const simIndexProgress = ref<IndexingProgressEvent>({
+  phase: "idle",
+  processed: 0,
+  total: 0,
+  percent: 0,
+});
+const isBuildingSimIndex = ref<boolean>(false);
+let unsubscribeSimProgress: (() => void) | null = null;
+
+const refreshSimIndexStatus = async () => {
+  const st = await getSimilarityIndexStatus();
+  simIndexStatus.value = st;
+  if (st.progress && st.progress.phase !== "idle") {
+    simIndexProgress.value = st.progress;
+  }
+  isBuildingSimIndex.value = Boolean(st.isBuilding);
+};
+
+const handleBuildOrRebuildSimIndex = async (forceRebuild: boolean) => {
+  if (isBuildingSimIndex.value && !forceRebuild) return;
+  isBuildingSimIndex.value = true;
+  try {
+    const res = await buildPrecomputedSimilarityIndex(forceRebuild);
+    simIndexStatus.value = {
+      ...simIndexStatus.value,
+      ready: res.ready,
+      total: res.total,
+      builtAt: res.builtAt,
+      isBuilding: false,
+    };
+  } finally {
+    isBuildingSimIndex.value = false;
+    await refreshSimIndexStatus();
+  }
+};
 
 // Active Page Lazy Hydration Map
 const hydratedPageMap = reactive(new Map<string, ClassifiedChannel>());
@@ -1191,10 +1240,9 @@ const startStreaming = async (resume = false) => {
         });
         cachedChannelsCount.value = await getCachedChannelsCount();
         void saveCompactRecordsSnapshot(compactItems.value);
-        invalidateChannelSimilarityCache();
         setTimeout(() => {
-          void warmChannelSimilarityIndex();
-        }, 800);
+          void handleBuildOrRebuildSimIndex(true);
+        }, 500);
       } catch (metaErr) {
         console.warn("Failed to save cache metadata:", metaErr);
       }
@@ -1641,10 +1689,9 @@ const startBackgroundSync = async (isResume = false) => {
     isUsingLz4.value = isLz4;
     cachedChannelsCount.value = compactItems.value.length;
     void saveCompactRecordsSnapshot(compactItems.value);
-    invalidateChannelSimilarityCache();
     setTimeout(() => {
-      void warmChannelSimilarityIndex();
-    }, 800);
+      void handleBuildOrRebuildSimIndex(true);
+    }, 500);
     backgroundSyncStatus.value = "fresh";
     backgroundSyncMessage.value = t("types.syncComplete");
   } catch (syncErr: any) {
@@ -1697,6 +1744,16 @@ const handleClearCache = async () => {
     clearTimeout(backgroundSyncTimer);
     await clearTypesCache();
     invalidateChannelSimilarityCache();
+    simIndexStatus.value = {
+      ready: false,
+      total: 0,
+      builtAt: null,
+      versionTag: null,
+      isBuilding: false,
+      progress: { phase: "idle", processed: 0, total: 0, percent: 0 },
+    };
+    simIndexProgress.value = { phase: "idle", processed: 0, total: 0, percent: 0 };
+    isBuildingSimIndex.value = false;
     compactItems.value = [];
     channelIndexMap.clear();
     hydratedPageMap.clear();
@@ -1814,10 +1871,9 @@ const rebuildChannelsFromCachedLz4Blob = async (
       channelCasePreserved: true
     });
     void saveCompactRecordsSnapshot(rebuiltCompact);
-    invalidateChannelSimilarityCache();
     setTimeout(() => {
-      void warmChannelSimilarityIndex();
-    }, 800);
+      void handleBuildOrRebuildSimIndex(true);
+    }, 500);
 
     console.log(
       `[Types Cache] Rebuilt ${rebuiltCompact.length.toLocaleString()} original-case channels locally from cached LZ4 blob.`
@@ -1862,10 +1918,10 @@ const checkAndInitializeFromCache = async () => {
         `[Types Cache] Restored ${records.length.toLocaleString()} channels from IndexedDB in ${elapsed}ms (snapshot=${Boolean(fromSnapshot)}).`
       );
 
-      // Pre-warm binary similarity index in background so Explorer/Types suggestions are instant
+      // Ensure pre-computed similarity index exists in GingkoChannelSimilarityDB (~2ms no-op if already fresh)
       setTimeout(() => {
-        void warmChannelSimilarityIndex();
-      }, 600);
+        void handleBuildOrRebuildSimIndex(false);
+      }, 400);
 
       // Asynchronously revalidate remote dataset in background
       scheduleBackgroundRevalidation(stats.etag, stats.lastSyncTime);
@@ -1921,11 +1977,29 @@ onMounted(async () => {
   window.addEventListener("mousedown", handleGlobalMouseDown);
   window.addEventListener("keydown", handleGlobalKeyDown);
 
+  unsubscribeSimProgress = subscribeSimilarityIndexProgress((evt) => {
+    simIndexProgress.value = evt;
+    const active =
+      evt.phase === "reading" ||
+      evt.phase === "packing" ||
+      evt.phase === "saving_cache" ||
+      evt.phase === "loading_cache";
+    isBuildingSimIndex.value = active;
+    if (evt.phase === "ready" || evt.phase === "idle") {
+      void refreshSimIndexStatus();
+    }
+  });
+  void refreshSimIndexStatus();
+
   // Initialize from cache or stream
   await checkAndInitializeFromCache();
 });
 
 onUnmounted(() => {
+  if (unsubscribeSimProgress) {
+    unsubscribeSimProgress();
+    unsubscribeSimProgress = null;
+  }
   stopStallWatchdog();
   clearRetryTimers();
   clearTimeout(backgroundSyncTimer);
@@ -2887,10 +2961,72 @@ const copyProfileChannelName = async (channel: string) => {
                 {{ displayProgressPercent }}% · {{ (bgSyncLoadedBytes / (1024 * 1024)).toFixed(1) }} MB
               </span>
             </div>
+
+            <!-- Pre-computed Similarity Index Status -->
+            <div
+              v-if="cachedChannelsCount > 0"
+              class="flex items-center gap-1.5 pl-2 border-l border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300"
+            >
+              <Compass
+                class="w-3.5 h-3.5 shrink-0"
+                :class="
+                  isBuildingSimIndex
+                    ? 'text-teal-500 animate-spin'
+                    : simIndexStatus.ready
+                      ? 'text-teal-600 dark:text-teal-400'
+                      : 'text-slate-400'
+                "
+              />
+              <span v-if="isBuildingSimIndex" class="text-[11px] font-mono tabular-nums text-teal-700 dark:text-teal-300">
+                {{
+                  t('channelSuggestions.buildingIndexProgress', {
+                    percent: simIndexProgress.percent || 0,
+                  }) || `Building index ${simIndexProgress.percent || 0}%`
+                }}
+              </span>
+              <span v-else-if="simIndexStatus.ready" class="text-[11px] font-mono tabular-nums text-teal-700 dark:text-teal-300">
+                {{
+                  t('channelSuggestions.precomputedIndexReady', {
+                    count: simIndexStatus.total.toLocaleString(),
+                  }) || `Similarity index ready (${simIndexStatus.total.toLocaleString()})`
+                }}
+              </span>
+              <span v-else class="text-[11px] text-slate-500 dark:text-slate-400">
+                {{ t('channelSuggestions.precomputedIndexNotBuilt') || 'Similarity index not built' }}
+              </span>
+            </div>
           </div>
 
           <!-- Right: Sync Controls & Cache Actions -->
           <div class="flex items-center gap-1.5 flex-wrap shrink-0">
+            <!-- Build / Rebuild Pre-computed Similarity Index -->
+            <button
+              v-if="cachedChannelsCount > 0 && !isStreaming"
+              type="button"
+              @click="handleBuildOrRebuildSimIndex(simIndexStatus.ready)"
+              :disabled="isBuildingSimIndex"
+              class="px-2.5 py-1 text-xs font-medium rounded-lg border transition cursor-pointer flex items-center gap-1 disabled:opacity-50 whitespace-nowrap"
+              :class="
+                simIndexStatus.ready
+                  ? 'bg-white hover:bg-teal-50 dark:bg-slate-800 dark:hover:bg-teal-950/50 text-teal-700 dark:text-teal-300 border-slate-200 dark:border-slate-700'
+                  : 'bg-teal-600 hover:bg-teal-700 text-white border-teal-600'
+              "
+              :title="
+                simIndexStatus.ready
+                  ? (t('channelSuggestions.rebuildIndexTooltip') || 'Rebuild pre-computed similarity index')
+                  : (t('channelSuggestions.buildIndexBtn') || 'Build Similarity Index')
+              "
+            >
+              <Zap class="w-3 h-3 shrink-0" :class="{ 'animate-pulse': isBuildingSimIndex }" />
+              <span>
+                {{
+                  simIndexStatus.ready
+                    ? (t('channelSuggestions.rebuildIndexBtn') || 'Rebuild Index')
+                    : (t('channelSuggestions.buildIndexBtn') || 'Build Index')
+                }}
+              </span>
+            </button>
+
             <!-- Pause / Resume Background Sync -->
             <button
               v-if="isBackgroundSyncing || backgroundSyncStatus === 'paused'"

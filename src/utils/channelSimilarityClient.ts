@@ -14,6 +14,7 @@ import type {
   IndexingProgressEvent,
   SimilarChannelHit,
   SimilarityFilterOptions,
+  SimilarityIndexStatus,
   SimilarityQueryPayload,
   SimilarityQueryResult,
   TargetProfileSummary,
@@ -26,6 +27,7 @@ export type {
   IndexingProgressEvent,
   SimilarChannelHit,
   SimilarityFilterOptions,
+  SimilarityIndexStatus,
   SimilarityQueryPayload,
   SimilarityQueryResult,
   TargetProfileSummary,
@@ -173,7 +175,7 @@ function getWorker(): Worker {
 }
 
 function sendRpc<T>(
-  type: "query" | "search_handles" | "invalidate" | "status" | "warm",
+  type: "query" | "search_handles" | "invalidate" | "status" | "warm" | "rebuild",
   payload?: any
 ): Promise<T> {
   const id = ++rpcSeq;
@@ -299,19 +301,54 @@ export async function findSimilarChannels(
 }
 
 /**
- * Triggers a non-blocking background warm-up that loads or builds the binary CSR similarity index
- * and caches it in IndexedDB so channel lookups are instantaneous.
+ * Returns the current status of the pre-computed sharded/bucketed similarity index
+ * stored in GingkoChannelSimilarityDB (~1-2ms, never touches GingkoTypesDB).
  */
-export async function warmChannelSimilarityIndex(): Promise<{ ready: boolean; total: number }> {
+export async function getSimilarityIndexStatus(): Promise<SimilarityIndexStatus> {
   try {
-    return await sendRpc<{ ready: boolean; total: number }>("warm");
+    return await sendRpc<SimilarityIndexStatus>("status");
   } catch {
-    return { ready: false, total: 0 };
+    return {
+      ready: false,
+      total: 0,
+      builtAt: null,
+      versionTag: null,
+      isBuilding: false,
+      progress: latestProgress,
+    };
   }
 }
 
 /**
- * Autocomplete search over cached channel handles inside GingkoTypesDB.
+ * Builds (or force-rebuilds) the pre-computed sharded + bucketed similarity index in
+ * GingkoChannelSimilarityDB so subsequent channel lookups are O(1) (~10-25ms cold, ~1-2ms cached).
+ */
+export async function buildPrecomputedSimilarityIndex(
+  forceRebuild = false
+): Promise<{ ready: boolean; total: number; builtAt: number | null }> {
+  if (forceRebuild) {
+    queryResultCache.clear();
+  }
+  try {
+    return await sendRpc<{ ready: boolean; total: number; builtAt: number | null }>(
+      forceRebuild ? "rebuild" : "warm"
+    );
+  } catch {
+    return { ready: false, total: 0, builtAt: null };
+  }
+}
+
+/**
+ * Triggers a non-blocking background warm-up that ensures the pre-computed similarity index
+ * exists in IndexedDB so channel lookups are instantaneous.
+ */
+export async function warmChannelSimilarityIndex(): Promise<{ ready: boolean; total: number }> {
+  const res = await buildPrecomputedSimilarityIndex(false);
+  return { ready: res.ready, total: res.total };
+}
+
+/**
+ * Autocomplete search over cached channel handles inside GingkoChannelSimilarityDB.
  */
 export async function searchCachedChannelHandles(
   query: string,
@@ -330,17 +367,15 @@ export async function searchCachedChannelHandles(
 }
 
 /**
- * Invalidates in-memory and IndexedDB similarity caches.
- * Call after GingkoTypesDB is updated, rebuilt, or cleared.
+ * Invalidates in-memory and IndexedDB pre-computed similarity caches.
+ * Call after GingkoTypesDB is cleared.
  */
 export function invalidateChannelSimilarityCache(): void {
   queryResultCache.clear();
   latestProgress = { phase: "idle", processed: 0, total: 0, percent: 0 };
-  if (workerInstance) {
-    void sendRpc("invalidate").catch(() => {
-      // ignore
-    });
-  }
+  void sendRpc("invalidate").catch(() => {
+    // ignore
+  });
 }
 
 /**

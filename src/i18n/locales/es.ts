@@ -2345,9 +2345,16 @@ export default {
     checkingForwardGraph: "Comprobando grafo de reenvíos...",
     backTo: "Volver a",
     alreadyInListen: "@{name} ya está en el directorio Listen",
-    loadingCachedIndex: "Cargando índice de similitud en caché...",
+    loadingCachedIndex: "Cargando índice de similitud precalculado...",
     packingIndex: "Empaquetando vectores de similitud...",
+    savingIndex: "Guardando índice precalculado en IndexedDB...",
     indexingProgress: "Indexando {processed} / {total} canales...",
-    cachedBadge: "Caché IndexedDB"
+    cachedBadge: "Caché IndexedDB",
+    precomputedIndexReady: "Índice de similitud listo ({count})",
+    precomputedIndexNotBuilt: "Índice de similitud sin crear",
+    buildingIndexProgress: "Creando índice {percent}%",
+    buildIndexBtn: "Crear índice",
+    rebuildIndexBtn: "Reconstruir índice",
+    rebuildIndexTooltip: "Reconstruir el índice precalculado de similitud"
   }
 };

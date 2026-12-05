@@ -2433,9 +2433,16 @@ export default {
     checkingForwardGraph: "正在获取转发图谱...",
     backTo: "返回",
     alreadyInListen: "@{name} 已在监听目录中",
-    loadingCachedIndex: "正在加载缓存的相似度索引...",
+    loadingCachedIndex: "正在加载预计算相似度索引...",
     packingIndex: "正在打包相似度向量矩阵...",
+    savingIndex: "正在将预计算索引写入本地 IndexedDB...",
     indexingProgress: "正在索引 {processed} / {total} 个频道...",
-    cachedBadge: "本地缓存"
+    cachedBadge: "本地缓存",
+    precomputedIndexReady: "相似度索引就绪 ({count})",
+    precomputedIndexNotBuilt: "尚未构建相似度索引",
+    buildingIndexProgress: "构建相似度索引 {percent}%",
+    buildIndexBtn: "构建索引",
+    rebuildIndexBtn: "重建索引",
+    rebuildIndexTooltip: "重新构建预计算频道相似度索引"
   }
 };

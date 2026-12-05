@@ -2345,9 +2345,16 @@ export default {
     checkingForwardGraph: "転送グラフを確認中...",
     backTo: "戻る",
     alreadyInListen: "@{name} は既にリスンディレクトリに登録されています",
-    loadingCachedIndex: "キャッシュ済み類似度インデックスを読み込み中...",
+    loadingCachedIndex: "事前計算済み類似度インデックスを読み込み中...",
     packingIndex: "類似度ベクトルを圧縮中...",
+    savingIndex: "事前計算インデックスを IndexedDB に保存中...",
     indexingProgress: "{processed} / {total} チャンネルを索引中...",
-    cachedBadge: "IndexedDB キャッシュ"
+    cachedBadge: "IndexedDB キャッシュ",
+    precomputedIndexReady: "類似度インデックス準備完了 ({count})",
+    precomputedIndexNotBuilt: "類似度インデックス未作成",
+    buildingIndexProgress: "インデックス作成中 {percent}%",
+    buildIndexBtn: "インデックス作成",
+    rebuildIndexBtn: "インデックス再構築",
+    rebuildIndexTooltip: "事前計算済み類似度インデックスを再構築"
   }
 };

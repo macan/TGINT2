@@ -2412,9 +2412,16 @@ export default {
     checkingForwardGraph: "Проверка графа репостов...",
     backTo: "Назад к",
     alreadyInListen: "@{name} уже есть в каталоге Прослушивания",
-    loadingCachedIndex: "Загрузка кэшированного индекса схожести...",
+    loadingCachedIndex: "Загрузка предвычисленного индекса схожести...",
     packingIndex: "Упаковка векторов схожести...",
+    savingIndex: "Сохранение индекса в IndexedDB...",
     indexingProgress: "Индексация {processed} / {total} каналов...",
-    cachedBadge: "Кэш IndexedDB"
+    cachedBadge: "Кэш IndexedDB",
+    precomputedIndexReady: "Индекс схожести готов ({count})",
+    precomputedIndexNotBuilt: "Индекс схожести не создан",
+    buildingIndexProgress: "Создание индекса {percent}%",
+    buildIndexBtn: "Создать индекс",
+    rebuildIndexBtn: "Пересобрать индекс",
+    rebuildIndexTooltip: "Пересобрать предвычисленный индекс схожести каналов"
   }
 };

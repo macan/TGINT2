@@ -2344,9 +2344,16 @@ export default {
     checkingForwardGraph: "正在檢查轉發圖譜...",
     backTo: "返回",
     alreadyInListen: "@{name} 已在監聽目錄中",
-    loadingCachedIndex: "正在載入快取的相似度索引...",
+    loadingCachedIndex: "正在載入預計算相似度索引...",
     packingIndex: "正在封裝相似度向量矩陣...",
+    savingIndex: "正在將預計算索引寫入本地 IndexedDB...",
     indexingProgress: "正在索引 {processed} / {total} 個頻道...",
-    cachedBadge: "本地快取"
+    cachedBadge: "本地快取",
+    precomputedIndexReady: "相似度索引就緒 ({count})",
+    precomputedIndexNotBuilt: "尚未建置相似度索引",
+    buildingIndexProgress: "建置相似度索引 {percent}%",
+    buildIndexBtn: "建置索引",
+    rebuildIndexBtn: "重建索引",
+    rebuildIndexTooltip: "重新建置預計算頻道相似度索引"
   }
 };
