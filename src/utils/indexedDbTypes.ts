@@ -264,6 +264,112 @@ export async function getLz4Blob(): Promise<Blob | null> {
   });
 }
 
+export type PartialLz4Scope = "fg" | "bg";
+
+export interface PartialLz4Checkpoint {
+  id: string;
+  blob: Blob;
+  loadedBytes: number;
+  totalBytes: number | null;
+  etag: string | null;
+  lastModified: string | null;
+  updatedAt: number;
+}
+
+const PARTIAL_LZ4_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+function partialLz4Key(scope: PartialLz4Scope): string {
+  return scope === "bg" ? "partial_lz4_bg" : "partial_lz4_fg";
+}
+
+/**
+ * Persists an in-progress partial LZ4 download blob + metadata so Range resumption
+ * can continue from the last downloaded byte even after stalls, pauses, or reloads.
+ */
+export async function savePartialLz4Checkpoint(
+  scope: PartialLz4Scope,
+  checkpoint: Omit<PartialLz4Checkpoint, "id" | "updatedAt">
+): Promise<void> {
+  if (!checkpoint.blob || checkpoint.loadedBytes <= 0) return;
+  try {
+    const db = await initTypesDB();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_LZ4_BLOB, "readwrite");
+      const store = tx.objectStore(STORE_LZ4_BLOB);
+      store.put({
+        id: partialLz4Key(scope),
+        blob: checkpoint.blob,
+        loadedBytes: checkpoint.loadedBytes,
+        totalBytes: checkpoint.totalBytes,
+        etag: checkpoint.etag,
+        lastModified: checkpoint.lastModified,
+        updatedAt: Date.now()
+      } satisfies PartialLz4Checkpoint);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    });
+  } catch (err) {
+    console.warn(`[Types Cache] Failed to save partial LZ4 checkpoint (${scope}):`, err);
+  }
+}
+
+/**
+ * Retrieves an in-progress partial LZ4 checkpoint if present and still fresh.
+ */
+export async function getPartialLz4Checkpoint(
+  scope: PartialLz4Scope
+): Promise<PartialLz4Checkpoint | null> {
+  try {
+    const db = await initTypesDB();
+    return await new Promise<PartialLz4Checkpoint | null>((resolve) => {
+      try {
+        const tx = db.transaction(STORE_LZ4_BLOB, "readonly");
+        const store = tx.objectStore(STORE_LZ4_BLOB);
+        const req = store.get(partialLz4Key(scope));
+        req.onsuccess = () => {
+          const rec = req.result as PartialLz4Checkpoint | undefined;
+          if (
+            rec &&
+            rec.blob instanceof Blob &&
+            rec.blob.size > 0 &&
+            typeof rec.loadedBytes === "number" &&
+            rec.loadedBytes === rec.blob.size &&
+            Date.now() - (rec.updatedAt || 0) <= PARTIAL_LZ4_TTL_MS
+          ) {
+            resolve(rec);
+          } else {
+            resolve(null);
+          }
+        };
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Removes an in-progress partial LZ4 checkpoint once download completes or restarts from 0.
+ */
+export async function clearPartialLz4Checkpoint(scope: PartialLz4Scope): Promise<void> {
+  try {
+    const db = await initTypesDB();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_LZ4_BLOB, "readwrite");
+      tx.objectStore(STORE_LZ4_BLOB).delete(partialLz4Key(scope));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    });
+  } catch {
+    // ignore
+  }
+}
+
 /**
  * Retrieves the total count of cached channels in IndexedDB.
  */

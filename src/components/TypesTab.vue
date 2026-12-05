@@ -63,6 +63,9 @@ import {
   batchSaveClassifiedChannels,
   saveLz4Blob,
   getLz4Blob,
+  savePartialLz4Checkpoint,
+  getPartialLz4Checkpoint,
+  clearPartialLz4Checkpoint,
   loadAllCompactRecords,
   saveCompactRecordsSnapshot,
   getChannelsByHandles,
@@ -280,11 +283,45 @@ let retryCountdownInterval: any = null;
 let profileHoverTimer: any = null;
 let profileLeaveTimer: any = null;
 
+// Resumable LZ4 stream state & watchdog tuning (shared across Range resume boundaries)
+const STREAM_STALL_TIMEOUT_MS = 15000;
+const STREAM_STALL_CHECK_INTERVAL_MS = 2000;
+const PARTIAL_CHECKPOINT_INTERVAL_BYTES = 4 * 1024 * 1024; // checkpoint every 4 MB
+const BG_SYNC_MAX_RETRIES = 25;
+
+// Foreground resumable LZ4 state (preserved across pauses, stalls, and Range retries)
+let fgLz4Chunks: Uint8Array[] = [];
+let fgLz4ChunksTotalBytes = 0;
+let fgLastCheckpointedBytes = 0;
+let fgLz4Decoder: StreamingLz4FrameDecoder | null = null;
+let fgTextDecoder: TextDecoder | null = null;
+let fgBatch: ClassifiedChannel[] = [];
+let fgLastFlushTime = Date.now();
+
+// Background sync resumable LZ4 state & stall watchdog
+let bgLz4Chunks: Uint8Array[] = [];
+let bgLz4ChunksTotalBytes = 0;
+let bgLastCheckpointedBytes = 0;
+let bgLz4Decoder: StreamingLz4FrameDecoder | null = null;
+let bgTextDecoder: TextDecoder | null = null;
+let bgSyncRemainder = "";
+let bgSyncBatch: ClassifiedChannel[] = [];
+let bgSyncEtag: string | null = null;
+let bgSyncLastModified: string | null = null;
+let bgSyncExpectedLength: number | null = null;
+let bgSyncLastChunkTime = Date.now();
+let bgSyncStallTimer: any = null;
+let bgSyncStallTriggered = false;
+let bgSyncRetryTimer: any = null;
+let bgSyncRetryAttempt = 0;
+let bgReaderRef: ReadableStreamDefaultReader<Uint8Array> | null = null;
+
 // Unified Progress Bar Computeds (shared between initial/manual stream and background sync)
 const isBgSyncProgressActive = computed(
   () =>
     isBackgroundSyncing.value ||
-    (backgroundSyncStatus.value === "paused" && bgSyncLoadedBytes.value > 0)
+    ((backgroundSyncStatus.value === "paused" || backgroundSyncStatus.value === "syncing") &&
+      bgSyncLoadedBytes.value > 0)
 );
 
 const displayProgressIsUsingLz4 = computed(() =>
@@ -756,18 +793,24 @@ const stopStallWatchdog = () => {
 const startStallWatchdog = () => {
   stopStallWatchdog();
   stallWatchdogTimer = setInterval(() => {
-    if (isStreaming.value && !isPaused.value && readerRef) {
+    if (isStreaming.value && !isPaused.value && abortController) {
       const elapsed = Date.now() - lastChunkReceivedTime;
-      // If 20 seconds pass with zero bytes received during active streaming, network is throttled/stalled
-      if (elapsed > 20000) {
-        console.warn(`[Stream Watchdog] Stall detected (${Math.round(elapsed / 1000)}s without incoming data). Triggering Range resumption from byte ${loadedBytes.value}...`);
+      // If 15 seconds pass with zero bytes received (including stalled fetch or stalled body stream),
+      // abort the stalled request and trigger an automatic HTTP Range resume from loadedBytes.
+      if (elapsed > STREAM_STALL_TIMEOUT_MS) {
+        console.warn(
+          `[Stream Watchdog] Stall detected (${Math.round(elapsed / 1000)}s without incoming data). Cancelling old fetch and triggering Range resumption from byte ${loadedBytes.value}...`
+        );
         isStallTriggered = true;
+        if (readerRef) {
+          void readerRef.cancel().catch(() => {});
+        }
         if (abortController) {
           abortController.abort();
         }
       }
     }
-  }, 2500);
+  }, STREAM_STALL_CHECK_INTERVAL_MS);
 };
 
 // RFC 7233 / 9110 Content-Range parser
@@ -782,11 +825,6 @@ export interface ParsedContentRange {
 const parseContentRangeHeader = (headerValue: string | null): ParsedContentRange | null => {
   if (!headerValue) return null;
   const raw = headerValue.trim();
-  // Examples:
-  // "bytes 0-1048575/88906687"
-  // "bytes 88906687-88906686/88906687"
-  // "bytes */88906687"
-  // "bytes 1000-2000/*"
   const match = raw.match(/^([a-zA-Z]+)\s+(?:(\d+)-(\d+)|\*)\/(\d+|\*)$/);
   if (match) {
     const unit = match[1];
@@ -796,7 +834,6 @@ const parseContentRangeHeader = (headerValue: string | null): ParsedContentRange
     return { unit, start, end, total, raw };
   }
 
-  // Fallback: extract /<number> total if present
   const totalMatch = raw.match(/\/(\d+)/);
   return {
     unit: "bytes",
@@ -807,10 +844,182 @@ const parseContentRangeHeader = (headerValue: string | null): ParsedContentRange
   };
 };
 
-// Stream Ingestion Logic with HTTP Range Resume and LZ4 Frame Stream Decompression
-const startStreaming = async (resume = false) => {
+const flushFgBatch = () => {
+  if (fgBatch.length > 0) {
+    const itemsToSave: ClassifiedChannel[] = [];
+    for (let i = 0; i < fgBatch.length; i++) {
+      const item = fgBatch[i];
+      const channelKey = normalizeChannelKey(item.channel);
+      if (!channelKey) continue;
+      itemsToSave.push(item);
+
+      const compactRec = toCompactRecord(item);
+      const existingIdx = channelIndexMap.get(channelKey);
+      if (existingIdx !== undefined) {
+        compactItems.value[existingIdx] = compactRec;
+      } else {
+        channelIndexMap.set(channelKey, compactItems.value.length);
+        compactItems.value.push(compactRec);
+      }
+      hydratedPageMap.set(channelKey, item);
+    }
+
+    batchSaveClassifiedChannels(itemsToSave)
+      .then(() => {
+        cachedChannelsCount.value = Math.max(cachedChannelsCount.value, compactItems.value.length);
+      })
+      .catch((e) => {
+        console.warn("IndexedDB batch save error:", e);
+      });
+
+    fgBatch.length = 0;
+    fgLastFlushTime = Date.now();
+  }
+};
+
+const resetFgStreamState = (clearPersisted = false) => {
+  fgLz4Chunks = [];
+  fgLz4ChunksTotalBytes = 0;
+  fgLastCheckpointedBytes = 0;
+  fgLz4Decoder = null;
+  fgTextDecoder = null;
+  fgBatch = [];
+  streamLineRemainder = "";
+  if (clearPersisted) {
+    void clearPartialLz4Checkpoint("fg");
+  }
+};
+
+const ensureFgDecoders = () => {
+  if (!fgTextDecoder) {
+    fgTextDecoder = new TextDecoder("utf-8");
+  }
+  if (isUsingLz4.value && !fgLz4Decoder) {
+    fgLz4Decoder = new StreamingLz4FrameDecoder((decompBlock) => {
+      decompressedBytesCount.value += decompBlock.byteLength;
+      const chunkText = fgTextDecoder!.decode(decompBlock, { stream: true });
+      const lines = (streamLineRemainder + chunkText).split("\n");
+      streamLineRemainder = lines.pop() || "";
+
+      for (let i = 0; i < lines.length; i++) {
+        const rawLine = lines[i].trim();
+        if (!rawLine) continue;
+
+        totalParsedLines.value++;
+        const item = parseLineToItem(rawLine);
+        if (item) {
+          fgBatch.push(item);
+          if (items.value.length + fgBatch.length >= memoryLimit.value) {
+            break;
+          }
+        }
+      }
+    });
+  }
+};
+
+const persistFgCheckpointNow = async () => {
+  if (!isUsingLz4.value || fgLz4Chunks.length === 0 || fgLz4ChunksTotalBytes <= fgLastCheckpointedBytes) {
+    return;
+  }
+  try {
+    const blob = new Blob(fgLz4Chunks, { type: "application/octet-stream" });
+    fgLastCheckpointedBytes = fgLz4ChunksTotalBytes;
+    await savePartialLz4Checkpoint("fg", {
+      blob,
+      loadedBytes: fgLz4ChunksTotalBytes,
+      totalBytes: contentRangeTotalLength.value ?? serverTotalLength.value,
+      etag: probedStreamEtag,
+      lastModified: probedStreamLastModified
+    });
+  } catch (err) {
+    console.warn("[LZ4 Checkpoint] Failed to persist foreground partial blob:", err);
+  }
+};
+
+const replayFgChunksIntoDecoder = async () => {
+  fgLz4Decoder = null;
+  fgTextDecoder = new TextDecoder("utf-8");
+  streamLineRemainder = "";
+  decompressedBytesCount.value = 0;
+  totalParsedLines.value = 0;
+  fgBatch = [];
+  items.value = [];
+  channelIndexMap.clear();
+  ensureFgDecoders();
+
+  const SLICE_SIZE = 256 * 1024;
+  for (let c = 0; c < fgLz4Chunks.length; c++) {
+    const chunk = fgLz4Chunks[c];
+    for (let off = 0; off < chunk.byteLength; off += SLICE_SIZE) {
+      const sub = chunk.subarray(off, Math.min(off + SLICE_SIZE, chunk.byteLength));
+      fgLz4Decoder!.append(sub);
+      if (fgBatch.length >= 2500) {
+        flushFgBatch();
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    }
+  }
+  flushFgBatch();
+};
+
+const tryRestoreFgPartialCheckpoint = async (): Promise<boolean> => {
+  if (!isUsingLz4.value) return false;
+  const cp = await getPartialLz4Checkpoint("fg");
+  if (!cp || cp.loadedBytes <= 0) return false;
+
+  const expectedTotal = contentRangeTotalLength.value ?? serverTotalLength.value;
+  if (probedStreamEtag && cp.etag && probedStreamEtag !== cp.etag) {
+    void clearPartialLz4Checkpoint("fg");
+    return false;
+  }
+  if (probedStreamLastModified && cp.lastModified && probedStreamLastModified !== cp.lastModified) {
+    void clearPartialLz4Checkpoint("fg");
+    return false;
+  }
+  if (expectedTotal !== null && cp.totalBytes !== null && expectedTotal !== cp.totalBytes) {
+    void clearPartialLz4Checkpoint("fg");
+    return false;
+  }
+  if (expectedTotal !== null && cp.loadedBytes >= expectedTotal) {
+    void clearPartialLz4Checkpoint("fg");
+    return false;
+  }
+
+  try {
+    const buf = await cp.blob.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    if (bytes.byteLength === 0) return false;
+
+    fgLz4Chunks = [bytes];
+    fgLz4ChunksTotalBytes = bytes.byteLength;
+    fgLastCheckpointedBytes = bytes.byteLength;
+    loadedBytes.value = bytes.byteLength;
+    lastResumedByteOffset.value = bytes.byteLength;
+    if (cp.totalBytes && !serverTotalLength.value) {
+      serverTotalLength.value = cp.totalBytes;
+      totalBytesEstimated.value = cp.totalBytes;
+    }
+
+    await replayFgChunksIntoDecoder();
+    console.log(
+      `[LZ4 Resume] Restored ${(bytes.byteLength / (1024 * 1024)).toFixed(2)} MB foreground checkpoint from IndexedDB; resuming with Range: bytes=${loadedBytes.value}-`
+    );
+    return true;
+  } catch (err) {
+    console.warn("[LZ4 Resume] Failed to restore foreground checkpoint, starting from 0:", err);
+    resetFgStreamState(true);
+    loadedBytes.value = 0;
+    return false;
+  }
+};
+
+// Stream Ingestion Logic with HTTP Range Resume (LZ4 + NDJSON) and Stall Watchdog
+const startStreaming = async (resume = false, ignoreSavedCheckpoint = false) => {
   clearRetryTimers();
   if (isStreaming.value && !isPaused.value) return;
+
+  let restoredFromCheckpoint = false;
 
   if (!resume) {
     items.value = [];
@@ -818,7 +1027,6 @@ const startStreaming = async (resume = false) => {
     loadedBytes.value = 0;
     decompressedBytesCount.value = 0;
     totalParsedLines.value = 0;
-    streamLineRemainder = "";
     lastResumedByteOffset.value = null;
     isCompleted.value = false;
     streamError.value = null;
@@ -828,6 +1036,7 @@ const startStreaming = async (resume = false) => {
     serverTotalLength.value = null;
     probedStreamLastModified = null;
     probedStreamEtag = null;
+    resetFgStreamState(ignoreSavedCheckpoint);
 
     // Step 1: Probe whether compressed object classify.json.lz4 is available
     isProbingLz4.value = true;
@@ -880,70 +1089,137 @@ const startStreaming = async (resume = false) => {
     } finally {
       isProbingLz4.value = false;
     }
+
+    // Check if an interrupted partial LZ4 download exists in IndexedDB for this exact remote object
+    if (!ignoreSavedCheckpoint && isUsingLz4.value) {
+      restoredFromCheckpoint = await tryRestoreFgPartialCheckpoint();
+    }
   } else {
+    // Resuming an active/paused/stalled download
+    if (isUsingLz4.value && loadedBytes.value > 0) {
+      if (fgLz4ChunksTotalBytes === 0) {
+        restoredFromCheckpoint = await tryRestoreFgPartialCheckpoint();
+        if (!restoredFromCheckpoint) {
+          loadedBytes.value = 0;
+          resetFgStreamState(false);
+        }
+      } else if (fgLz4ChunksTotalBytes !== loadedBytes.value || !fgLz4Decoder) {
+        loadedBytes.value = fgLz4ChunksTotalBytes;
+        await replayFgChunksIntoDecoder();
+      }
+    }
     lastResumedByteOffset.value = loadedBytes.value;
   }
+
+  const isEffectiveResume = (resume || restoredFromCheckpoint) && loadedBytes.value > 0;
 
   isStreaming.value = true;
   isPaused.value = false;
   abortController = new AbortController();
   lastChunkReceivedTime = Date.now();
+  isStallTriggered = false;
+  fgLastFlushTime = Date.now();
 
-  const batch: ClassifiedChannel[] = [];
-  const FLUSH_INTERVAL = 150; // flush to Vue state every 150ms to keep UI silky smooth
-  let lastFlushTime = Date.now();
-  let receivedChunks = 0;
-  const lz4Chunks: Uint8Array[] = [];
+  const FLUSH_INTERVAL = 150;
+  let bytesReceivedThisAttempt = 0;
+  let shouldRestartFromZero = false;
 
-  const flushBatch = () => {
-    if (batch.length > 0) {
-      const itemsToSave: ClassifiedChannel[] = [];
-      for (let i = 0; i < batch.length; i++) {
-        const item = batch[i];
-        const channelKey = normalizeChannelKey(item.channel);
-        if (!channelKey) continue;
-        itemsToSave.push(item);
+  const finalizeCompletedStream = async (resHeaders: Headers | null, targetUrl: string, streamReachedEof: boolean) => {
+    isCompleted.value = true;
+    isCacheLoaded.value = true;
+    retryAttempt.value = 0;
+    isAutoRetrying.value = false;
+    streamError.value = null;
 
-        const compactRec = toCompactRecord(item);
-        const existingIdx = channelIndexMap.get(channelKey);
-        if (existingIdx !== undefined) {
-          compactItems.value[existingIdx] = compactRec;
-        } else {
-          channelIndexMap.set(channelKey, compactItems.value.length);
-          compactItems.value.push(compactRec);
-        }
-        hydratedPageMap.set(channelKey, item);
+    const expectedFullLength = contentRangeTotalLength.value ?? serverTotalLength.value;
+    const lz4FrameComplete = !isUsingLz4.value || Boolean(fgLz4Decoder?.completed);
+    const isFullObjectLengthConfirmed =
+      streamReachedEof &&
+      loadedBytes.value > 0 &&
+      lz4FrameComplete &&
+      (expectedFullLength !== null
+        ? loadedBytes.value === expectedFullLength
+        : isUsingLz4.value && lz4FrameComplete);
+
+    // Save raw LZ4 blob only when the entire LZ4 frame & object length are confirmed complete
+    if (isFullObjectLengthConfirmed && isUsingLz4.value && fgLz4Chunks.length > 0) {
+      try {
+        const lz4Blob = new Blob(fgLz4Chunks, { type: "application/octet-stream" });
+        await saveLz4Blob(lz4Blob);
+        void clearPartialLz4Checkpoint("fg");
+        // Release raw compressed chunks from RAM now that latest_blob is persisted
+        fgLz4Chunks = [];
+        fgLz4ChunksTotalBytes = 0;
+        fgLastCheckpointedBytes = 0;
+        fgLz4Decoder = null;
+      } catch (blobErr) {
+        console.warn("Failed to cache LZ4 blob:", blobErr);
       }
+    }
 
-      batchSaveClassifiedChannels(itemsToSave).then(() => {
-        cachedChannelsCount.value = Math.max(cachedChannelsCount.value, compactItems.value.length);
-      }).catch((e) => {
-        console.warn("IndexedDB batch save error:", e);
+    try {
+      let etag =
+        resHeaders?.get("etag") ||
+        resHeaders?.get("x-amz-version-id") ||
+        probedStreamEtag;
+      let lastModified =
+        resHeaders?.get("last-modified")?.trim() ||
+        probedStreamLastModified;
+      if (isFullObjectLengthConfirmed && !lastModified) {
+        const headMeta = await fetchHeadMetadata(targetUrl);
+        lastModified = headMeta.lastModified;
+        etag = etag || headMeta.etag;
+      }
+      if (isFullObjectLengthConfirmed) {
+        cachedTotalBytes.value = loadedBytes.value;
+      }
+      await saveTypesCacheMeta({
+        id: "classify_meta",
+        etag: isFullObjectLengthConfirmed ? etag : null,
+        lastModified: isFullObjectLengthConfirmed ? lastModified : null,
+        contentLength: isFullObjectLengthConfirmed ? loadedBytes.value : null,
+        totalChannels: compactItems.value.length,
+        cachedAt: Date.now(),
+        lastCheckedAt: Date.now(),
+        isUsingLz4: isUsingLz4.value,
+        channelCasePreserved: true
       });
-
-      batch.length = 0;
-      lastFlushTime = Date.now();
+      cachedChannelsCount.value = await getCachedChannelsCount();
+      void saveCompactRecordsSnapshot(compactItems.value);
+      setTimeout(() => {
+        void handleBuildOrRebuildSimIndex(true);
+      }, 500);
+    } catch (metaErr) {
+      console.warn("Failed to save cache metadata:", metaErr);
     }
   };
 
   try {
     const headers: Record<string, string> = {};
-    // Only send Range header when resuming from an already fetched offset > 0 (for raw NDJSON streams)
-    if (resume && loadedBytes.value > 0 && !isUsingLz4.value) {
+    // Send HTTP Range header when resuming from any fetched offset > 0 (both LZ4 & raw NDJSON)
+    if (isEffectiveResume) {
       headers["Range"] = `bytes=${loadedBytes.value}-`;
     }
 
     const targetUrl = isUsingLz4.value ? CLASSIFY_LZ4_URL : CLASSIFY_RAW_URL;
+
+    // Start stall watchdog BEFORE fetch so even a hung HTTP handshake is cancelled and auto-retried
+    lastChunkReceivedTime = Date.now();
+    startStallWatchdog();
+
     let res = await fetch(targetUrl, {
       signal: abortController.signal,
       headers
     });
 
-    // If LZ4 mode was requested but returned 404, immediately fallback to raw stream on i.gogingko.net
-    if (isUsingLz4.value && (res.status === 404 || (!res.ok && res.status !== 206))) {
+    // If LZ4 mode was requested on fresh start and returned 404, fallback to raw NDJSON stream
+    if (isUsingLz4.value && !isEffectiveResume && (res.status === 404 || (!res.ok && res.status !== 206))) {
       console.warn(`[LZ4 Stream] ${targetUrl} returned ${res.status}. Falling back to ${CLASSIFY_RAW_URL}.`);
       isUsingLz4.value = false;
+      resetFgStreamState(true);
+      loadedBytes.value = 0;
       totalBytesEstimated.value = 88906687;
+      delete headers["Range"];
       res = await fetch(CLASSIFY_RAW_URL, {
         signal: abortController.signal,
         headers
@@ -952,13 +1228,25 @@ const startStreaming = async (resume = false) => {
 
     // 416: Range Not Satisfiable
     if (res.status === 416) {
+      stopStallWatchdog();
+      const expectedTotal = contentRangeTotalLength.value ?? serverTotalLength.value;
+      // If we already hold the complete LZ4 frame locally, finalize cleanly
+      if (
+        isUsingLz4.value &&
+        fgLz4Decoder?.completed &&
+        fgLz4ChunksTotalBytes > 0 &&
+        (expectedTotal === null || loadedBytes.value >= expectedTotal)
+      ) {
+        flushFgBatch();
+        await finalizeCompletedStream(res.headers, targetUrl, true);
+        return;
+      }
+
       const headerMeta: Record<string, string> = {};
       res.headers.forEach((val, key) => {
         headerMeta[key] = val;
       });
 
-      // User instruction: Only parse Content-Range from 206, 200 response.
-      // If we already parsed total object length from Content-Range in a previous 206 response:
       if (hasParsedTotalFromContentRange.value && contentRangeTotalLength.value !== null) {
         console.warn(
           `[Stream 416 Warning] Received HTTP 416 (Range Not Satisfiable), but total object length was previously parsed from Content-Range as ${contentRangeTotalLength.value} bytes (currently loaded ${loadedBytes.value} bytes). Not marking stream as completed.`,
@@ -998,48 +1286,74 @@ const startStreaming = async (resume = false) => {
       throw new Error(`HTTP error! status: ${res.status} (${res.statusText})`);
     }
 
+    let bytesToSkip = 0;
+
     // Inspect server response status (only parse Content-Range on 206 / 200)
     if (res.status === 206) {
       isRangeSupported.value = true;
+      const respEtag = res.headers.get("etag") || res.headers.get("x-amz-version-id");
+      const respLastMod = res.headers.get("last-modified")?.trim() || null;
       const contentRange = res.headers.get("content-range");
-      if (contentRange) {
-        const cr = parseContentRangeHeader(contentRange);
-        if (cr && cr.total !== null && cr.total > 0) {
+      const cr = contentRange ? parseContentRangeHeader(contentRange) : null;
+
+      // Verify remote object identity did not change mid-download
+      const prevTotal = contentRangeTotalLength.value ?? serverTotalLength.value;
+      const totalChanged = Boolean(cr && cr.total !== null && prevTotal !== null && cr.total !== prevTotal);
+      const etagChanged = Boolean(probedStreamEtag && respEtag && probedStreamEtag !== respEtag);
+      const lastModChanged = Boolean(probedStreamLastModified && respLastMod && probedStreamLastModified !== respLastMod);
+
+      if (isEffectiveResume && (totalChanged || etagChanged || lastModChanged)) {
+        console.warn("[Stream Sync] Remote object changed mid-download; restarting cleanly from byte 0.");
+        shouldRestartFromZero = true;
+        return;
+      }
+
+      if (respEtag && !probedStreamEtag) probedStreamEtag = respEtag;
+      if (respLastMod && !probedStreamLastModified) probedStreamLastModified = respLastMod;
+
+      if (cr) {
+        if (cr.total !== null && cr.total > 0) {
           serverTotalLength.value = cr.total;
           contentRangeTotalLength.value = cr.total;
           totalBytesEstimated.value = cr.total;
           hasParsedTotalFromContentRange.value = true;
         }
 
-        // Synchronize loadedBytes with range start if server specified start offset
-        if (cr && cr.start !== null && resume && loadedBytes.value !== cr.start && !isUsingLz4.value) {
-          console.log(`[Stream Sync] Syncing loadedBytes offset from ${loadedBytes.value} to server range start ${cr.start}`);
-          loadedBytes.value = cr.start;
+        if (cr.start !== null && isEffectiveResume) {
+          if (isUsingLz4.value) {
+            if (cr.start > loadedBytes.value) {
+              console.warn(`[LZ4 Range] Server returned start offset ${cr.start} > loadedBytes ${loadedBytes.value}; restarting from 0.`);
+              shouldRestartFromZero = true;
+              return;
+            } else if (cr.start < loadedBytes.value) {
+              bytesToSkip = loadedBytes.value - cr.start;
+              console.log(`[LZ4 Range] Server returned overlapping start ${cr.start}; skipping ${bytesToSkip} duplicate bytes.`);
+            }
+          } else if (loadedBytes.value !== cr.start) {
+            console.log(`[Stream Sync] Syncing loadedBytes offset from ${loadedBytes.value} to server range start ${cr.start}`);
+            loadedBytes.value = cr.start;
+          }
         }
 
-        // If server indicated range is already at or past the end, e.g. bytes 88906687-88906686/88906687
-        if (cr && cr.total !== null && cr.start !== null && cr.start >= cr.total) {
+        // If server indicated range is already at or past the end
+        if (cr.total !== null && cr.start !== null && cr.start >= cr.total) {
           console.log(`[Stream Complete] Server 206 confirmed offset ${cr.start} has reached total object length ${cr.total} bytes.`);
           loadedBytes.value = cr.total;
-          isCompleted.value = true;
-          isStreaming.value = false;
-          retryAttempt.value = 0;
-          streamError.value = null;
+          flushFgBatch();
+          await finalizeCompletedStream(res.headers, targetUrl, true);
           return;
         }
       }
     } else if (res.status === 200) {
-      // Server returned 200 OK (initial request, LZ4 full restart, or server ignored Range header)
-      if (resume && loadedBytes.value > 0) {
-        if (!isUsingLz4.value) {
-          console.warn("Server responded with 200 OK instead of 206 Partial Content. Resetting offset to 0 to prevent duplicates.");
-          items.value = [];
-          channelIndexMap.clear();
-          totalParsedLines.value = 0;
-        }
+      // Server returned 200 OK (initial request, or server ignored Range header)
+      if (isEffectiveResume) {
+        console.warn("Server responded with 200 OK instead of 206 Partial Content. Resetting offset to 0 to prevent corruption.");
+        resetFgStreamState(true);
+        items.value = [];
+        channelIndexMap.clear();
+        totalParsedLines.value = 0;
         loadedBytes.value = 0;
         decompressedBytesCount.value = 0;
-        streamLineRemainder = "";
         lastResumedByteOffset.value = 0;
       }
       const contentLength =
@@ -1059,37 +1373,10 @@ const startStreaming = async (resume = false) => {
 
     const reader = res.body.getReader();
     readerRef = reader;
-    const decoder = new TextDecoder("utf-8");
+    ensureFgDecoders();
 
-    // Initialize Streaming LZ4 Frame Decompressor if streaming compressed file
-    let lz4Decoder: StreamingLz4FrameDecoder | null = null;
-    if (isUsingLz4.value) {
-      lz4Decoder = new StreamingLz4FrameDecoder((decompBlock) => {
-        decompressedBytesCount.value += decompBlock.byteLength;
-        const chunkText = decoder.decode(decompBlock, { stream: true });
-        const lines = (streamLineRemainder + chunkText).split("\n");
-        streamLineRemainder = lines.pop() || "";
-
-        for (let i = 0; i < lines.length; i++) {
-          const rawLine = lines[i].trim();
-          if (!rawLine) continue;
-
-          totalParsedLines.value++;
-          const item = parseLineToItem(rawLine);
-          if (item) {
-            batch.push(item);
-            if (items.value.length + batch.length >= memoryLimit.value) {
-              break;
-            }
-          }
-        }
-      });
-    }
-
-    // Start stall watchdog now that reader is actively acquired
+    // Refresh stall timer right as body stream begins
     lastChunkReceivedTime = Date.now();
-    startStallWatchdog();
-
     let streamReachedEof = false;
 
     while (true) {
@@ -1097,26 +1384,32 @@ const startStreaming = async (resume = false) => {
         break;
       }
 
-      if (items.value.length + batch.length >= memoryLimit.value) {
-        // Reached user memory limit
+      if (items.value.length + fgBatch.length >= memoryLimit.value) {
         break;
       }
 
       const { done, value } = await reader.read();
       if (done) {
-        // Flush any trailing decompression buffer
-        if (isUsingLz4.value && lz4Decoder) {
-          lz4Decoder.finish();
+        if (isUsingLz4.value && fgLz4Decoder) {
+          fgLz4Decoder.finish();
         }
 
-        // Check if stream closed prematurely on unreliable network
         const expectedTotal = contentRangeTotalLength.value ?? serverTotalLength.value;
         if (expectedTotal !== null && expectedTotal > 0) {
-          if (loadedBytes.value < expectedTotal && (items.value.length + batch.length < memoryLimit.value)) {
-            console.warn(`[Stream Premature Break] Reader returned done=true prematurely! Received ${loadedBytes.value} of ${expectedTotal} bytes (missing ${expectedTotal - loadedBytes.value} bytes). Auto-retrying with Range header...`);
-            throw new Error(`Connection closed prematurely (${(loadedBytes.value / (1024 * 1024)).toFixed(1)} MB of ${(expectedTotal / (1024 * 1024)).toFixed(1)} MB received)`);
+          if (loadedBytes.value < expectedTotal && items.value.length + fgBatch.length < memoryLimit.value) {
+            console.warn(
+              `[Stream Premature Break] Reader returned done=true prematurely! Received ${loadedBytes.value} of ${expectedTotal} bytes (missing ${expectedTotal - loadedBytes.value} bytes). Auto-retrying with Range header...`
+            );
+            throw new Error(
+              `Connection closed prematurely (${(loadedBytes.value / (1024 * 1024)).toFixed(1)} MB of ${(expectedTotal / (1024 * 1024)).toFixed(1)} MB received)`
+            );
           }
-        } else if (isUsingLz4.value && lz4Decoder && !lz4Decoder.completed && (items.value.length + batch.length < memoryLimit.value)) {
+        } else if (
+          isUsingLz4.value &&
+          fgLz4Decoder &&
+          !fgLz4Decoder.completed &&
+          items.value.length + fgBatch.length < memoryLimit.value
+        ) {
           console.warn(`[Stream Premature Break] LZ4 stream ended without EndMark at ${loadedBytes.value} bytes. Auto-retrying with Range header...`);
           throw new Error(`LZ4 stream ended prematurely at ${(loadedBytes.value / (1024 * 1024)).toFixed(1)} MB`);
         }
@@ -1125,26 +1418,41 @@ const startStreaming = async (resume = false) => {
         break;
       }
 
-      if (value) {
+      if (value && value.byteLength > 0) {
         lastChunkReceivedTime = Date.now();
-        receivedChunks++;
 
-        // Reset retry counters when data is actively flowing cleanly
-        if (receivedChunks > 2 && (retryAttempt.value > 0 || streamError.value)) {
+        let chunk: Uint8Array = value;
+        if (bytesToSkip > 0) {
+          if (chunk.byteLength <= bytesToSkip) {
+            bytesToSkip -= chunk.byteLength;
+            continue;
+          }
+          chunk = chunk.subarray(bytesToSkip);
+          bytesToSkip = 0;
+        }
+
+        bytesReceivedThisAttempt += chunk.byteLength;
+
+        // Reset consecutive retry counter immediately as soon as real byte progress occurs
+        if (retryAttempt.value > 0 || streamError.value || isAutoRetrying.value) {
           retryAttempt.value = 0;
           isAutoRetrying.value = false;
           streamError.value = null;
         }
 
-        loadedBytes.value += value.byteLength;
+        loadedBytes.value += chunk.byteLength;
 
-        if (isUsingLz4.value && lz4Decoder) {
-          lz4Chunks.push(new Uint8Array(value));
-          // Decode compressed chunk on the fly
-          lz4Decoder.append(value);
-        } else {
-          // Raw NDJSON chunk
-          const chunkText = decoder.decode(value, { stream: true });
+        if (isUsingLz4.value && fgLz4Decoder) {
+          const copy = new Uint8Array(chunk);
+          fgLz4Chunks.push(copy);
+          fgLz4ChunksTotalBytes += copy.byteLength;
+          fgLz4Decoder.append(copy);
+
+          if (fgLz4ChunksTotalBytes - fgLastCheckpointedBytes >= PARTIAL_CHECKPOINT_INTERVAL_BYTES) {
+            void persistFgCheckpointNow();
+          }
+        } else if (fgTextDecoder) {
+          const chunkText = fgTextDecoder.decode(chunk, { stream: true });
           const lines = (streamLineRemainder + chunkText).split("\n");
           streamLineRemainder = lines.pop() || "";
 
@@ -1155,17 +1463,16 @@ const startStreaming = async (resume = false) => {
             totalParsedLines.value++;
             const item = parseLineToItem(rawLine);
             if (item) {
-              batch.push(item);
-              if (items.value.length + batch.length >= memoryLimit.value) {
+              fgBatch.push(item);
+              if (items.value.length + fgBatch.length >= memoryLimit.value) {
                 break;
               }
             }
           }
         }
 
-        if (Date.now() - lastFlushTime > FLUSH_INTERVAL) {
-          flushBatch();
-          // Yield to main thread for render frame
+        if (Date.now() - fgLastFlushTime > FLUSH_INTERVAL) {
+          flushFgBatch();
           await new Promise((r) => setTimeout(r, 0));
         }
       }
@@ -1173,89 +1480,37 @@ const startStreaming = async (resume = false) => {
 
     stopStallWatchdog();
 
-    // Process leftover line only if completed naturally without pause
-    if (!isPaused.value && streamLineRemainder.trim() && items.value.length + batch.length < memoryLimit.value) {
+    // If the stall watchdog fired between reader.read() calls, force entry into catch so Range auto-resume runs
+    if (!isPaused.value && isStallTriggered) {
+      throw new Error(
+        `Stream stalled (${(loadedBytes.value / (1024 * 1024)).toFixed(1)} MB loaded, no incoming data for 15s)`
+      );
+    }
+
+    // Process leftover line only if completed naturally without pause/abort
+    if (!isPaused.value && !abortController?.signal.aborted && streamLineRemainder.trim() && items.value.length + fgBatch.length < memoryLimit.value) {
       const item = parseLineToItem(streamLineRemainder.trim());
       if (item) {
-        batch.push(item);
+        fgBatch.push(item);
       }
       streamLineRemainder = "";
     }
 
-    flushBatch();
+    flushFgBatch();
 
     if (!isPaused.value && !abortController?.signal.aborted) {
-      isCompleted.value = true;
-      isCacheLoaded.value = true;
-      retryAttempt.value = 0;
-      isAutoRetrying.value = false;
-      streamError.value = null;
-
-      const expectedFullLength = contentRangeTotalLength.value ?? serverTotalLength.value;
-      const lz4FrameComplete = !isUsingLz4.value || Boolean(lz4Decoder?.completed);
-      const isFullObjectLengthConfirmed =
-        streamReachedEof &&
-        loadedBytes.value > 0 &&
-        lz4FrameComplete &&
-        (expectedFullLength !== null
-          ? loadedBytes.value === expectedFullLength
-          : isUsingLz4.value && lz4FrameComplete);
-
-      // Save raw LZ4 blob only when the entire LZ4 frame & object length are confirmed complete
-      if (isFullObjectLengthConfirmed && isUsingLz4.value && lz4Chunks.length > 0) {
-        try {
-          const lz4Blob = new Blob(lz4Chunks, { type: "application/octet-stream" });
-          await saveLz4Blob(lz4Blob);
-        } catch (blobErr) {
-          console.warn("Failed to cache LZ4 blob:", blobErr);
-        }
-      }
-
-      try {
-        let etag =
-          res.headers.get("etag") ||
-          res.headers.get("x-amz-version-id") ||
-          probedStreamEtag;
-        let lastModified =
-          res.headers.get("last-modified")?.trim() ||
-          probedStreamLastModified;
-        if (isFullObjectLengthConfirmed && !lastModified) {
-          const headMeta = await fetchHeadMetadata(targetUrl);
-          lastModified = headMeta.lastModified;
-          etag = etag || headMeta.etag;
-        }
-        if (isFullObjectLengthConfirmed) {
-          cachedTotalBytes.value = loadedBytes.value;
-        }
-        await saveTypesCacheMeta({
-          id: "classify_meta",
-          etag: isFullObjectLengthConfirmed ? etag : null,
-          lastModified: isFullObjectLengthConfirmed ? lastModified : null,
-          contentLength: isFullObjectLengthConfirmed ? loadedBytes.value : null,
-          totalChannels: compactItems.value.length,
-          cachedAt: Date.now(),
-          lastCheckedAt: Date.now(),
-          isUsingLz4: isUsingLz4.value,
-          channelCasePreserved: true
-        });
-        cachedChannelsCount.value = await getCachedChannelsCount();
-        void saveCompactRecordsSnapshot(compactItems.value);
-        setTimeout(() => {
-          void handleBuildOrRebuildSimIndex(true);
-        }, 500);
-      } catch (metaErr) {
-        console.warn("Failed to save cache metadata:", metaErr);
-      }
+      await finalizeCompletedStream(res.headers, targetUrl, streamReachedEof);
     }
   } catch (err: any) {
     stopStallWatchdog();
     const wasStall = isStallTriggered;
     isStallTriggered = false;
 
-    // Flush any pending items parsed prior to the error/stall
-    flushBatch();
+    // Flush any parsed items and persist partial LZ4 bytes so Range resume picks up from exact offset
+    flushFgBatch();
+    void persistFgCheckpointNow();
 
-    // If user clicked Pause, exit cleanly without retrying
+    // If user clicked Pause, exit cleanly without retrying (preserving LZ4 chunks + decoder state)
     if (isPaused.value) {
       return;
     }
@@ -1267,12 +1522,16 @@ const startStreaming = async (resume = false) => {
     console.warn("[Classification Stream Error/Stall]:", errorMsg);
     streamError.value = errorMsg;
 
-    // Trigger auto-retry with HTTP Range header if under maxRetries and not paused
-    if (retryAttempt.value < maxRetries && !isPaused.value) {
-      retryAttempt.value++;
+    // If we made forward progress before stalling/dropping, resume rapidly with Range without burning retry budget
+    const madeProgressBeforeInterrupt = bytesReceivedThisAttempt > 0;
+    if (madeProgressBeforeInterrupt || retryAttempt.value < maxRetries) {
+      if (!madeProgressBeforeInterrupt) {
+        retryAttempt.value++;
+      }
       isAutoRetrying.value = true;
-      // Exponential backoff capped at 8s so resumption is snappy
-      const delaySec = Math.min(8, Math.max(1, retryAttempt.value * 1.5));
+      const delaySec = madeProgressBeforeInterrupt
+        ? 1
+        : Math.min(8, Math.max(1, retryAttempt.value * 1.5));
       retryCountdown.value = Math.ceil(delaySec);
 
       clearInterval(retryCountdownInterval);
@@ -1286,8 +1545,10 @@ const startStreaming = async (resume = false) => {
       clearTimeout(retryTimeoutId);
       retryTimeoutId = setTimeout(() => {
         if (!isPaused.value && !isCompleted.value) {
-          console.log(`Auto-resuming stream with Range header: bytes=${loadedBytes.value}- (Attempt ${retryAttempt.value}/${maxRetries})`);
-          startStreaming(true);
+          console.log(
+            `Auto-resuming ${isUsingLz4.value ? "LZ4" : "NDJSON"} stream with Range header: bytes=${loadedBytes.value}- (consecutive retries: ${retryAttempt.value}/${maxRetries})`
+          );
+          void startStreaming(true);
         }
       }, delaySec * 1000);
     } else {
@@ -1298,6 +1559,13 @@ const startStreaming = async (resume = false) => {
     isStreaming.value = false;
     readerRef = null;
     stopStallWatchdog();
+    if (shouldRestartFromZero && !isPaused.value) {
+      resetFgStreamState(true);
+      loadedBytes.value = 0;
+      setTimeout(() => {
+        void startStreaming(false, true);
+      }, 200);
+    }
   }
 };
 
@@ -1305,6 +1573,7 @@ const pauseStream = () => {
   isPaused.value = true;
   clearRetryTimers();
   stopStallWatchdog();
+  void persistFgCheckpointNow();
   if (abortController) {
     abortController.abort();
   }
@@ -1313,17 +1582,19 @@ const pauseStream = () => {
 
 const reloadStream = () => {
   pauseStream();
-  startStreaming(false);
+  resetFgStreamState(true);
+  void startStreaming(false, true);
 };
 
 const reprobeAndReload = () => {
   pauseStream();
-  startStreaming(false);
+  resetFgStreamState(true);
+  void startStreaming(false, true);
 };
 
 const manualResumeNow = () => {
   clearRetryTimers();
-  startStreaming(true);
+  void startStreaming(true);
 };
 
 const parsePositiveHeaderInt = (value: string | null): number | null => {
@@ -1475,209 +1746,222 @@ const scheduleBackgroundRevalidation = async (cachedEtag: string | null, lastSyn
   }
 };
 
-// Background stream sync for non-blocking database updates
+const stopBgSyncStallWatchdog = () => {
+  if (bgSyncStallTimer) {
+    clearInterval(bgSyncStallTimer);
+    bgSyncStallTimer = null;
+  }
+};
+
+const clearBgSyncRetryTimer = () => {
+  if (bgSyncRetryTimer) {
+    clearTimeout(bgSyncRetryTimer);
+    bgSyncRetryTimer = null;
+  }
+};
+
+const startBgSyncStallWatchdog = () => {
+  stopBgSyncStallWatchdog();
+  bgSyncStallTimer = setInterval(() => {
+    if (isBackgroundSyncing.value && !isBackgroundSyncPaused.value && backgroundSyncAbortController) {
+      const elapsed = Date.now() - bgSyncLastChunkTime;
+      if (elapsed > STREAM_STALL_TIMEOUT_MS) {
+        console.warn(
+          `[BG Sync Watchdog] Stall detected (${Math.round(elapsed / 1000)}s without incoming data). Cancelling stalled fetch and auto-resuming Range from byte ${bgSyncLoadedBytes.value}...`
+        );
+        bgSyncStallTriggered = true;
+        if (bgReaderRef) {
+          void bgReaderRef.cancel().catch(() => {});
+        }
+        backgroundSyncAbortController.abort();
+      }
+    }
+  }, STREAM_STALL_CHECK_INTERVAL_MS);
+};
+
+const resetBgStreamState = (clearPersisted = false) => {
+  bgLz4Chunks = [];
+  bgLz4ChunksTotalBytes = 0;
+  bgLastCheckpointedBytes = 0;
+  bgLz4Decoder = null;
+  bgTextDecoder = null;
+  bgSyncRemainder = "";
+  bgSyncBatch = [];
+  bgSyncLoadedBytes.value = 0;
+  bgSyncDecompressedBytes.value = 0;
+  if (clearPersisted) {
+    void clearPartialLz4Checkpoint("bg");
+  }
+};
+
+const flushBgSyncBatch = async () => {
+  if (bgSyncBatch.length > 0) {
+    const toSave = [...bgSyncBatch];
+    bgSyncBatch.length = 0;
+    await batchSaveClassifiedChannels(toSave);
+    for (const item of toSave) {
+      const compact = toCompactRecord(item);
+      const channelKey = normalizeChannelKey(compact.channel);
+      if (!channelKey) continue;
+      const idx = channelIndexMap.get(channelKey);
+      if (idx !== undefined) {
+        compactItems.value[idx] = compact;
+      } else {
+        channelIndexMap.set(channelKey, compactItems.value.length);
+        compactItems.value.push(compact);
+      }
+      hydratedPageMap.set(channelKey, item);
+    }
+    cachedChannelsCount.value = compactItems.value.length;
+  }
+};
+
+const ensureBgDecoders = () => {
+  if (!bgTextDecoder) {
+    bgTextDecoder = new TextDecoder("utf-8");
+  }
+  if (bgSyncIsUsingLz4.value && !bgLz4Decoder) {
+    bgLz4Decoder = new StreamingLz4FrameDecoder((decompBlock) => {
+      bgSyncDecompressedBytes.value += decompBlock.byteLength;
+      const chunkText = bgTextDecoder!.decode(decompBlock, { stream: true });
+      const lines = (bgSyncRemainder + chunkText).split("\n");
+      bgSyncRemainder = lines.pop() || "";
+      for (let i = 0; i < lines.length; i++) {
+        const item = parseLineToItem(lines[i].trim());
+        if (item) bgSyncBatch.push(item);
+      }
+    });
+  }
+};
+
+const persistBgCheckpointNow = async () => {
+  if (!bgSyncIsUsingLz4.value || bgLz4Chunks.length === 0 || bgLz4ChunksTotalBytes <= bgLastCheckpointedBytes) {
+    return;
+  }
+  try {
+    const blob = new Blob(bgLz4Chunks, { type: "application/octet-stream" });
+    bgLastCheckpointedBytes = bgLz4ChunksTotalBytes;
+    await savePartialLz4Checkpoint("bg", {
+      blob,
+      loadedBytes: bgLz4ChunksTotalBytes,
+      totalBytes: bgSyncExpectedLength ?? bgSyncTotalBytes.value,
+      etag: bgSyncEtag,
+      lastModified: bgSyncLastModified
+    });
+  } catch (err) {
+    console.warn("[BG Sync Checkpoint] Failed to persist partial LZ4 blob:", err);
+  }
+};
+
+const replayBgChunksIntoDecoder = async () => {
+  bgLz4Decoder = null;
+  bgTextDecoder = new TextDecoder("utf-8");
+  bgSyncRemainder = "";
+  bgSyncDecompressedBytes.value = 0;
+  bgSyncBatch = [];
+  ensureBgDecoders();
+
+  const SLICE_SIZE = 256 * 1024;
+  for (let c = 0; c < bgLz4Chunks.length; c++) {
+    const chunk = bgLz4Chunks[c];
+    for (let off = 0; off < chunk.byteLength; off += SLICE_SIZE) {
+      const sub = chunk.subarray(off, Math.min(off + SLICE_SIZE, chunk.byteLength));
+      bgLz4Decoder!.append(sub);
+      if (bgSyncBatch.length >= 2500) {
+        await flushBgSyncBatch();
+      }
+    }
+  }
+  await flushBgSyncBatch();
+};
+
+const tryRestoreBgPartialCheckpoint = async (): Promise<boolean> => {
+  if (!bgSyncIsUsingLz4.value) return false;
+  const cp = await getPartialLz4Checkpoint("bg");
+  if (!cp || cp.loadedBytes <= 0) return false;
+
+  if (bgSyncEtag && cp.etag && bgSyncEtag !== cp.etag) {
+    void clearPartialLz4Checkpoint("bg");
+    return false;
+  }
+  if (bgSyncLastModified && cp.lastModified && bgSyncLastModified !== cp.lastModified) {
+    void clearPartialLz4Checkpoint("bg");
+    return false;
+  }
+  if (bgSyncExpectedLength !== null && cp.totalBytes !== null && bgSyncExpectedLength !== cp.totalBytes) {
+    void clearPartialLz4Checkpoint("bg");
+    return false;
+  }
+  if (bgSyncExpectedLength !== null && cp.loadedBytes >= bgSyncExpectedLength) {
+    void clearPartialLz4Checkpoint("bg");
+    return false;
+  }
+
+  try {
+    const buf = await cp.blob.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    if (bytes.byteLength === 0) return false;
+
+    bgLz4Chunks = [bytes];
+    bgLz4ChunksTotalBytes = bytes.byteLength;
+    bgLastCheckpointedBytes = bytes.byteLength;
+    bgSyncLoadedBytes.value = bytes.byteLength;
+    if (cp.totalBytes && !bgSyncExpectedLength) {
+      bgSyncExpectedLength = cp.totalBytes;
+      bgSyncTotalBytes.value = cp.totalBytes;
+    }
+
+    await replayBgChunksIntoDecoder();
+    console.log(
+      `[BG Sync Resume] Restored ${(bytes.byteLength / (1024 * 1024)).toFixed(2)} MB background checkpoint from IndexedDB; resuming with Range: bytes=${bgSyncLoadedBytes.value}-`
+    );
+    return true;
+  } catch (err) {
+    console.warn("[BG Sync Resume] Failed to restore background checkpoint, restarting from 0:", err);
+    resetBgStreamState(true);
+    return false;
+  }
+};
+
+// Background stream sync with HTTP Range resumption (LZ4 + NDJSON) and stall auto-recovery
 const startBackgroundSync = async (isResume = false) => {
+  clearBgSyncRetryTimer();
   if (isBackgroundSyncing.value || isStreaming.value || isBackgroundSyncPaused.value) {
     return;
   }
 
   isBackgroundSyncing.value = true;
-  bgSyncIsProbing.value = true;
-  bgSyncLoadedBytes.value = 0;
-  bgSyncTotalBytes.value = null;
-  bgSyncDecompressedBytes.value = 0;
   backgroundSyncStatus.value = "syncing";
   backgroundSyncMessage.value = t("types.backgroundSyncActive");
   backgroundSyncAbortController = new AbortController();
+  bgSyncStallTriggered = false;
 
-  try {
-    let isLz4 = false;
-    let headLastModified: string | null = null;
-    let headEtag: string | null = null;
-    let headTotalBytes: number | null = null;
+  let bytesReceivedThisAttempt = 0;
+  let shouldRestartBgFromZero = false;
+  let scheduleAutoResumeAfterFinally = false;
+  let autoResumeDelayMs = 1000;
 
-    try {
-      const probe = await probeLz4Endpoint(CLASSIFY_LZ4_URL, 25000);
-      isLz4 = probe.available;
-      if (isLz4) {
-        headLastModified = probe.lastModified ?? null;
-        headEtag = probe.etag ?? null;
-        headTotalBytes = probe.totalBytes ?? null;
-      }
-    } catch {
-      isLz4 = false;
-    }
-
-    const targetUrl = isLz4 ? CLASSIFY_LZ4_URL : CLASSIFY_RAW_URL;
-    // GOS GET responses omit Last-Modified & x-gos-content-length; ensure we have HEAD metadata
-    if (!headLastModified || !headTotalBytes) {
-      const headMeta = await fetchHeadMetadata(targetUrl, backgroundSyncAbortController.signal);
-      headLastModified = headLastModified || headMeta.lastModified;
-      headEtag = headEtag || headMeta.etag;
-      headTotalBytes = headTotalBytes ?? headMeta.contentLength;
-    }
-
-    bgSyncIsUsingLz4.value = isLz4;
-    bgSyncTotalBytes.value = headTotalBytes;
-    bgSyncIsProbing.value = false;
-
-    const res = await fetch(targetUrl, {
-      signal: backgroundSyncAbortController.signal
-    });
-
-    if (!res.ok || !res.body) {
-      throw new Error(`Sync fetch failed with status ${res.status}`);
-    }
-
-    const etag =
-      res.headers.get("etag") ||
-      res.headers.get("x-amz-version-id") ||
-      headEtag;
-    const lastModified =
-      res.headers.get("last-modified")?.trim() ||
-      headLastModified;
-    const expectedRemoteLength =
-      parsePositiveHeaderInt(res.headers.get("x-gos-content-length")) ??
-      parsePositiveHeaderInt(res.headers.get("content-length")) ??
-      headTotalBytes;
-    if (expectedRemoteLength) {
-      bgSyncTotalBytes.value = expectedRemoteLength;
-    }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder("utf-8");
-
-    const syncBatch: ClassifiedChannel[] = [];
-    const lz4Chunks: Uint8Array[] = [];
-    let syncLoadedBytes = 0;
-    let syncDecompressedBytes = 0;
-    let syncRemainder = "";
-    let streamReachedEof = false;
-    let lastProgressUpdateMs = 0;
-
-    const flushSyncBatch = async () => {
-      if (syncBatch.length > 0) {
-        const toSave = [...syncBatch];
-        syncBatch.length = 0;
-        await batchSaveClassifiedChannels(toSave);
-        for (const item of toSave) {
-          const compact = toCompactRecord(item);
-          const channelKey = normalizeChannelKey(compact.channel);
-          if (!channelKey) continue;
-          const idx = channelIndexMap.get(channelKey);
-          if (idx !== undefined) {
-            compactItems.value[idx] = compact;
-          } else {
-            channelIndexMap.set(channelKey, compactItems.value.length);
-            compactItems.value.push(compact);
-          }
-          hydratedPageMap.set(channelKey, item);
-        }
-        cachedChannelsCount.value = compactItems.value.length;
-      }
-    };
-
-    let lz4Decoder: StreamingLz4FrameDecoder | null = null;
-    if (isLz4) {
-      lz4Decoder = new StreamingLz4FrameDecoder((decompBlock) => {
-        syncDecompressedBytes += decompBlock.byteLength;
-        const chunkText = decoder.decode(decompBlock, { stream: true });
-        const lines = (syncRemainder + chunkText).split("\n");
-        syncRemainder = lines.pop() || "";
-        for (const l of lines) {
-          const item = parseLineToItem(l.trim());
-          if (item) syncBatch.push(item);
-        }
-      });
-    }
-
-    while (true) {
-      if (isBackgroundSyncPaused.value || backgroundSyncAbortController?.signal.aborted) {
-        break;
-      }
-      const { done, value } = await reader.read();
-      if (done) {
-        if (isLz4 && lz4Decoder) lz4Decoder.finish();
-        streamReachedEof = true;
-        break;
-      }
-      if (value) {
-        syncLoadedBytes += value.byteLength;
-        if (isLz4 && lz4Decoder) {
-          lz4Chunks.push(new Uint8Array(value));
-          lz4Decoder.append(value);
-        } else {
-          const chunkText = decoder.decode(value, { stream: true });
-          const lines = (syncRemainder + chunkText).split("\n");
-          syncRemainder = lines.pop() || "";
-          for (const l of lines) {
-            const item = parseLineToItem(l.trim());
-            if (item) syncBatch.push(item);
-          }
-        }
-        const now = Date.now();
-        if (now - lastProgressUpdateMs >= 100) {
-          bgSyncLoadedBytes.value = syncLoadedBytes;
-          bgSyncDecompressedBytes.value = syncDecompressedBytes;
-          lastProgressUpdateMs = now;
-        }
-        if (syncBatch.length >= 2500) {
-          await flushSyncBatch();
-        }
-      }
-    }
-
-    bgSyncLoadedBytes.value = syncLoadedBytes;
-    bgSyncDecompressedBytes.value = syncDecompressedBytes;
-
-    const wasStoppedByUser =
-      isBackgroundSyncPaused.value || Boolean(backgroundSyncAbortController?.signal.aborted);
-
-    // Only parse trailing remainder when the stream reached EOF naturally
-    if (!wasStoppedByUser && streamReachedEof && syncRemainder.trim()) {
-      const item = parseLineToItem(syncRemainder.trim());
-      if (item) syncBatch.push(item);
-    }
-    await flushSyncBatch();
-
-    if (wasStoppedByUser) {
-      backgroundSyncStatus.value = "paused";
-      backgroundSyncMessage.value = t("types.syncPaused");
-      return;
-    }
-
-    const lz4FrameComplete = !isLz4 || Boolean(lz4Decoder?.completed);
-    const fullLengthConfirmed =
-      streamReachedEof &&
-      syncLoadedBytes > 0 &&
-      lz4FrameComplete &&
-      (expectedRemoteLength !== null
-        ? syncLoadedBytes === expectedRemoteLength
-        : isLz4 && lz4FrameComplete);
-
-    if (!fullLengthConfirmed) {
-      console.warn(
-        `[Types Cache] Background sync ended with incomplete object (${syncLoadedBytes} bytes received` +
-          `${expectedRemoteLength !== null ? ` of ${expectedRemoteLength} expected` : ""}` +
-          `${isLz4 ? `, lz4FrameComplete=${lz4FrameComplete}` : ""}). Skipping lz4_blob & contentLength metadata save.`
-      );
-      backgroundSyncStatus.value = "error";
-      backgroundSyncMessage.value = t("types.syncInterrupted");
-      return;
-    }
-
-    // Cache LZ4 blob only after confirming the full LZ4 object arrived intact
-    if (isLz4 && lz4Chunks.length > 0) {
-      const blob = new Blob(lz4Chunks, { type: "application/octet-stream" });
+  const finalizeCompletedBgSync = async (
+    etag: string | null,
+    lastModified: string | null,
+    finalBytes: number,
+    isLz4: boolean
+  ) => {
+    if (isLz4 && bgLz4Chunks.length > 0) {
+      const blob = new Blob(bgLz4Chunks, { type: "application/octet-stream" });
       await saveLz4Blob(blob);
+      void clearPartialLz4Checkpoint("bg");
+      bgLz4Chunks = [];
+      bgLz4ChunksTotalBytes = 0;
+      bgLastCheckpointedBytes = 0;
+      bgLz4Decoder = null;
     }
 
-    // Save meta only when syncLoadedBytes is verified to be the full object length
     await saveTypesCacheMeta({
       id: "classify_meta",
       etag,
       lastModified,
-      contentLength: syncLoadedBytes,
+      contentLength: finalBytes,
       totalChannels: compactItems.value.length,
       cachedAt: Date.now(),
       lastCheckedAt: Date.now(),
@@ -1685,28 +1969,349 @@ const startBackgroundSync = async (isResume = false) => {
       channelCasePreserved: true
     });
 
-    cachedTotalBytes.value = syncLoadedBytes;
+    cachedTotalBytes.value = finalBytes;
     isUsingLz4.value = isLz4;
     cachedChannelsCount.value = compactItems.value.length;
+    bgSyncRetryAttempt = 0;
     void saveCompactRecordsSnapshot(compactItems.value);
     setTimeout(() => {
       void handleBuildOrRebuildSimIndex(true);
     }, 500);
     backgroundSyncStatus.value = "fresh";
     backgroundSyncMessage.value = t("types.syncComplete");
+  };
+
+  try {
+    let restoredFromCheckpoint = false;
+
+    if (!isResume) {
+      bgSyncIsProbing.value = true;
+      bgSyncRetryAttempt = 0;
+      bgSyncTotalBytes.value = null;
+      bgSyncEtag = null;
+      bgSyncLastModified = null;
+      bgSyncExpectedLength = null;
+      resetBgStreamState(false);
+
+      let isLz4 = false;
+      try {
+        const probe = await probeLz4Endpoint(CLASSIFY_LZ4_URL, 25000);
+        isLz4 = probe.available;
+        if (isLz4) {
+          bgSyncLastModified = probe.lastModified ?? null;
+          bgSyncEtag = probe.etag ?? null;
+          bgSyncExpectedLength = probe.totalBytes ?? null;
+        }
+      } catch {
+        isLz4 = false;
+      }
+
+      const targetUrl = isLz4 ? CLASSIFY_LZ4_URL : CLASSIFY_RAW_URL;
+      if (!bgSyncLastModified || !bgSyncExpectedLength) {
+        const headMeta = await fetchHeadMetadata(targetUrl, backgroundSyncAbortController.signal);
+        bgSyncLastModified = bgSyncLastModified || headMeta.lastModified;
+        bgSyncEtag = bgSyncEtag || headMeta.etag;
+        bgSyncExpectedLength = bgSyncExpectedLength ?? headMeta.contentLength;
+      }
+
+      bgSyncIsUsingLz4.value = isLz4;
+      bgSyncTotalBytes.value = bgSyncExpectedLength;
+      bgSyncIsProbing.value = false;
+
+      if (isLz4) {
+        restoredFromCheckpoint = await tryRestoreBgPartialCheckpoint();
+      }
+    } else {
+      bgSyncIsProbing.value = false;
+      if (bgSyncIsUsingLz4.value && bgSyncLoadedBytes.value > 0) {
+        if (bgLz4ChunksTotalBytes === 0) {
+          restoredFromCheckpoint = await tryRestoreBgPartialCheckpoint();
+          if (!restoredFromCheckpoint) {
+            resetBgStreamState(false);
+          }
+        } else if (bgLz4ChunksTotalBytes !== bgSyncLoadedBytes.value || !bgLz4Decoder) {
+          bgSyncLoadedBytes.value = bgLz4ChunksTotalBytes;
+          await replayBgChunksIntoDecoder();
+        }
+      }
+    }
+
+    const isLz4 = bgSyncIsUsingLz4.value;
+    const targetUrl = isLz4 ? CLASSIFY_LZ4_URL : CLASSIFY_RAW_URL;
+    const isEffectiveBgResume = (isResume || restoredFromCheckpoint) && bgSyncLoadedBytes.value > 0;
+
+    const headers: Record<string, string> = {};
+    if (isEffectiveBgResume) {
+      headers["Range"] = `bytes=${bgSyncLoadedBytes.value}-`;
+    }
+
+    // Start background sync stall watchdog BEFORE fetch so stalled handshakes also auto-recover
+    bgSyncLastChunkTime = Date.now();
+    startBgSyncStallWatchdog();
+
+    const res = await fetch(targetUrl, {
+      signal: backgroundSyncAbortController.signal,
+      headers
+    });
+
+    if (res.status === 416) {
+      stopBgSyncStallWatchdog();
+      if (
+        isLz4 &&
+        bgLz4Decoder?.completed &&
+        bgLz4ChunksTotalBytes > 0 &&
+        (bgSyncExpectedLength === null || bgSyncLoadedBytes.value >= bgSyncExpectedLength)
+      ) {
+        await flushBgSyncBatch();
+        await finalizeCompletedBgSync(bgSyncEtag, bgSyncLastModified, bgSyncLoadedBytes.value, true);
+        return;
+      }
+      // Range rejected unexpectedly; restart from byte 0
+      shouldRestartBgFromZero = true;
+      return;
+    }
+
+    if (!res.ok || !res.body) {
+      throw new Error(`Sync fetch failed with status ${res.status}`);
+    }
+
+    const respEtag = res.headers.get("etag") || res.headers.get("x-amz-version-id");
+    const respLastMod = res.headers.get("last-modified")?.trim() || null;
+    let bytesToSkip = 0;
+
+    if (res.status === 206) {
+      const contentRange = res.headers.get("content-range");
+      const cr = contentRange ? parseContentRangeHeader(contentRange) : null;
+
+      const totalChanged = Boolean(
+        cr && cr.total !== null && bgSyncExpectedLength !== null && cr.total !== bgSyncExpectedLength
+      );
+      const etagChanged = Boolean(bgSyncEtag && respEtag && bgSyncEtag !== respEtag);
+      const lastModChanged = Boolean(bgSyncLastModified && respLastMod && bgSyncLastModified !== respLastMod);
+
+      if (isEffectiveBgResume && (totalChanged || etagChanged || lastModChanged)) {
+        console.warn("[BG Sync] Remote object changed mid-sync; restarting cleanly from byte 0.");
+        shouldRestartBgFromZero = true;
+        return;
+      }
+
+      if (cr) {
+        if (cr.total !== null && cr.total > 0) {
+          bgSyncExpectedLength = cr.total;
+          bgSyncTotalBytes.value = cr.total;
+        }
+        if (cr.start !== null && isEffectiveBgResume) {
+          if (isLz4) {
+            if (cr.start > bgSyncLoadedBytes.value) {
+              console.warn(`[BG Sync] Server returned Range start ${cr.start} > loaded ${bgSyncLoadedBytes.value}; restarting from 0.`);
+              shouldRestartBgFromZero = true;
+              return;
+            } else if (cr.start < bgSyncLoadedBytes.value) {
+              bytesToSkip = bgSyncLoadedBytes.value - cr.start;
+            }
+          } else if (bgSyncLoadedBytes.value !== cr.start) {
+            bgSyncLoadedBytes.value = cr.start;
+          }
+        }
+        if (cr.total !== null && cr.start !== null && cr.start >= cr.total) {
+          await flushBgSyncBatch();
+          if (!isLz4 || bgLz4Decoder?.completed) {
+            await finalizeCompletedBgSync(
+              respEtag || bgSyncEtag,
+              respLastMod || bgSyncLastModified,
+              cr.total,
+              isLz4
+            );
+            return;
+          }
+        }
+      }
+    } else if (res.status === 200) {
+      if (isEffectiveBgResume) {
+        console.warn("[BG Sync] Server returned 200 OK instead of 206 Partial Content. Resetting background sync to byte 0.");
+        resetBgStreamState(true);
+      }
+      const cl =
+        parsePositiveHeaderInt(res.headers.get("x-gos-content-length")) ??
+        parsePositiveHeaderInt(res.headers.get("content-length"));
+      if (cl) {
+        bgSyncExpectedLength = cl;
+        bgSyncTotalBytes.value = cl;
+      }
+    }
+
+    if (respEtag) bgSyncEtag = respEtag;
+    if (respLastMod) bgSyncLastModified = respLastMod;
+
+    const reader = res.body.getReader();
+    bgReaderRef = reader;
+    ensureBgDecoders();
+
+    let streamReachedEof = false;
+    let lastProgressUpdateMs = 0;
+    let localLoadedBytes = bgSyncLoadedBytes.value;
+    bgSyncLastChunkTime = Date.now();
+
+    while (true) {
+      if (isBackgroundSyncPaused.value || backgroundSyncAbortController?.signal.aborted) {
+        break;
+      }
+      const { done, value } = await reader.read();
+      if (done) {
+        if (isLz4 && bgLz4Decoder) bgLz4Decoder.finish();
+        streamReachedEof = true;
+        break;
+      }
+      if (value && value.byteLength > 0) {
+        bgSyncLastChunkTime = Date.now();
+
+        let chunk: Uint8Array = value;
+        if (bytesToSkip > 0) {
+          if (chunk.byteLength <= bytesToSkip) {
+            bytesToSkip -= chunk.byteLength;
+            continue;
+          }
+          chunk = chunk.subarray(bytesToSkip);
+          bytesToSkip = 0;
+        }
+
+        bytesReceivedThisAttempt += chunk.byteLength;
+        if (bgSyncRetryAttempt > 0) {
+          bgSyncRetryAttempt = 0;
+        }
+
+        localLoadedBytes += chunk.byteLength;
+        if (isLz4 && bgLz4Decoder) {
+          const copy = new Uint8Array(chunk);
+          bgLz4Chunks.push(copy);
+          bgLz4ChunksTotalBytes += copy.byteLength;
+          bgLz4Decoder.append(copy);
+
+          if (bgLz4ChunksTotalBytes - bgLastCheckpointedBytes >= PARTIAL_CHECKPOINT_INTERVAL_BYTES) {
+            void persistBgCheckpointNow();
+          }
+        } else if (bgTextDecoder) {
+          const chunkText = bgTextDecoder.decode(chunk, { stream: true });
+          const lines = (bgSyncRemainder + chunkText).split("\n");
+          bgSyncRemainder = lines.pop() || "";
+          for (let i = 0; i < lines.length; i++) {
+            const item = parseLineToItem(lines[i].trim());
+            if (item) bgSyncBatch.push(item);
+          }
+        }
+
+        const now = Date.now();
+        if (now - lastProgressUpdateMs >= 100) {
+          bgSyncLoadedBytes.value = localLoadedBytes;
+          lastProgressUpdateMs = now;
+        }
+        if (bgSyncBatch.length >= 2500) {
+          await flushBgSyncBatch();
+        }
+      }
+    }
+
+    stopBgSyncStallWatchdog();
+    bgSyncLoadedBytes.value = localLoadedBytes;
+
+    const wasStoppedByUser = isBackgroundSyncPaused.value;
+    const wasAbortedByWatchdog = bgSyncStallTriggered;
+
+    if (wasStoppedByUser) {
+      await flushBgSyncBatch();
+      void persistBgCheckpointNow();
+      backgroundSyncStatus.value = "paused";
+      backgroundSyncMessage.value = t("types.syncPaused");
+      return;
+    }
+
+    if (wasAbortedByWatchdog) {
+      throw new Error(
+        `Background sync stalled (${(bgSyncLoadedBytes.value / (1024 * 1024)).toFixed(1)} MB loaded, no incoming data for 15s)`
+      );
+    }
+
+    if (streamReachedEof && bgSyncRemainder.trim()) {
+      const item = parseLineToItem(bgSyncRemainder.trim());
+      if (item) bgSyncBatch.push(item);
+      bgSyncRemainder = "";
+    }
+    await flushBgSyncBatch();
+
+    const lz4FrameComplete = !isLz4 || Boolean(bgLz4Decoder?.completed);
+    const fullLengthConfirmed =
+      streamReachedEof &&
+      bgSyncLoadedBytes.value > 0 &&
+      lz4FrameComplete &&
+      (bgSyncExpectedLength !== null
+        ? bgSyncLoadedBytes.value === bgSyncExpectedLength
+        : isLz4 && lz4FrameComplete);
+
+    if (!fullLengthConfirmed) {
+      throw new Error(
+        `Background sync closed prematurely (${bgSyncLoadedBytes.value} of ${bgSyncExpectedLength ?? "unknown"} bytes)`
+      );
+    }
+
+    await finalizeCompletedBgSync(bgSyncEtag, bgSyncLastModified, bgSyncLoadedBytes.value, isLz4);
   } catch (syncErr: any) {
+    stopBgSyncStallWatchdog();
+    const wasStall = bgSyncStallTriggered;
+    bgSyncStallTriggered = false;
+
+    await flushBgSyncBatch().catch(() => {});
+    void persistBgCheckpointNow();
+
     if (isBackgroundSyncPaused.value) {
       backgroundSyncStatus.value = "paused";
       backgroundSyncMessage.value = t("types.syncPaused");
+      return;
+    }
+
+    const madeProgress = bytesReceivedThisAttempt > 0;
+    console.warn(
+      `[BG Sync ${wasStall ? "Stall" : "Error"}]:`,
+      syncErr?.message || syncErr
+    );
+
+    if (madeProgress || bgSyncRetryAttempt < BG_SYNC_MAX_RETRIES) {
+      if (!madeProgress) {
+        bgSyncRetryAttempt++;
+      }
+      autoResumeDelayMs = madeProgress
+        ? 1000
+        : Math.min(10000, Math.max(1500, bgSyncRetryAttempt * 1500));
+      scheduleAutoResumeAfterFinally = true;
+      backgroundSyncStatus.value = "syncing";
+      backgroundSyncMessage.value = `${t("types.backgroundSyncActive")} (Range ${(bgSyncLoadedBytes.value / (1024 * 1024)).toFixed(1)} MB...)`;
     } else {
-      console.warn("Background sync error:", syncErr);
       backgroundSyncStatus.value = "error";
       backgroundSyncMessage.value = t("types.syncInterrupted");
     }
   } finally {
+    stopBgSyncStallWatchdog();
+    bgReaderRef = null;
     bgSyncIsProbing.value = false;
     isBackgroundSyncing.value = false;
     backgroundSyncAbortController = null;
+
+    if (shouldRestartBgFromZero && !isBackgroundSyncPaused.value) {
+      resetBgStreamState(true);
+      bgSyncRetryTimer = setTimeout(() => {
+        if (!isBackgroundSyncPaused.value && !isStreaming.value) {
+          void startBackgroundSync(false);
+        }
+      }, 500);
+    } else if (scheduleAutoResumeAfterFinally && !isBackgroundSyncPaused.value) {
+      bgSyncRetryTimer = setTimeout(() => {
+        if (!isBackgroundSyncPaused.value && !isStreaming.value) {
+          console.log(
+            `[BG Sync Auto-Resume] Starting Range fetch from byte ${bgSyncLoadedBytes.value} (consecutive retries: ${bgSyncRetryAttempt}/${BG_SYNC_MAX_RETRIES})`
+          );
+          void startBackgroundSync(bgSyncLoadedBytes.value > 0);
+        }
+      }, autoResumeDelayMs);
+    }
   }
 };
 
@@ -1714,6 +2319,9 @@ const startBackgroundSync = async (isResume = false) => {
 const toggleBackgroundSync = () => {
   isBackgroundSyncPaused.value = !isBackgroundSyncPaused.value;
   if (isBackgroundSyncPaused.value) {
+    stopBgSyncStallWatchdog();
+    clearBgSyncRetryTimer();
+    void persistBgCheckpointNow();
     if (backgroundSyncAbortController) {
       backgroundSyncAbortController.abort();
       backgroundSyncAbortController = null;
@@ -1725,7 +2333,7 @@ const toggleBackgroundSync = () => {
   } else {
     backgroundSyncStatus.value = "syncing";
     backgroundSyncMessage.value = t("types.backgroundSyncActive");
-    startBackgroundSync(true);
+    void startBackgroundSync(bgSyncLoadedBytes.value > 0);
   }
 };
 
@@ -1737,11 +2345,15 @@ const handleClearCache = async () => {
   isClearingCache.value = true;
   try {
     pauseStream();
+    stopBgSyncStallWatchdog();
+    clearBgSyncRetryTimer();
     if (backgroundSyncAbortController) {
       backgroundSyncAbortController.abort();
       backgroundSyncAbortController = null;
     }
     clearTimeout(backgroundSyncTimer);
+    resetFgStreamState(true);
+    resetBgStreamState(true);
     await clearTypesCache();
     invalidateChannelSimilarityCache();
     simIndexStatus.value = {
@@ -1766,7 +2378,7 @@ const handleClearCache = async () => {
     backgroundSyncStatus.value = "";
     backgroundSyncMessage.value = "";
     memoryLimit.value = Infinity;
-    startStreaming(false);
+    void startStreaming(false, true);
   } catch (err) {
     console.warn("Failed to clear cache:", err);
   } finally {
@@ -2001,8 +2613,12 @@ onUnmounted(() => {
     unsubscribeSimProgress = null;
   }
   stopStallWatchdog();
+  stopBgSyncStallWatchdog();
   clearRetryTimers();
+  clearBgSyncRetryTimer();
   clearTimeout(backgroundSyncTimer);
+  void persistFgCheckpointNow();
+  void persistBgCheckpointNow();
   if (backgroundSyncAbortController) {
     backgroundSyncAbortController.abort();
   }
