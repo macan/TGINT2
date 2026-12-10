@@ -179,7 +179,7 @@ const errorMessage = ref<string>("");
 const queryResult = ref<SimilarityQueryResult | null>(null);
 const resolvedForwardGraph = ref<ForwardGraphInput | null>(null);
 const isLoadingForwardGraph = ref(false);
-const brokenAvatars = ref<Set<string>>(new Set());
+const avatarFallbackStage = ref<Record<string, number>>({});
 
 const isActiveBuildPhase = (phase: IndexingProgressEvent["phase"]): boolean =>
   phase === "reading" || phase === "packing" || phase === "saving_cache" || phase === "loading_cache";
@@ -258,18 +258,40 @@ const forwardLinksTotal = computed(() => {
   return set.size;
 });
 
-const getChannelAvatarSrc = (channel: string): string => {
+const getAvatarFallbackCandidates = (channel: string): string[] => {
   const clean = cleanHandleDisplay(channel);
-  return `https://i.gogingko.net/api/v1/v/avatars/${encodeURIComponent(clean)}`;
+  if (!clean) return [];
+  const encoded = encodeURIComponent(clean);
+  const candidates = [`https://i.gogingko.net/api/v1/v/telegram-profile/${encoded}`];
+  if (/^-?\d+$/.test(clean)) {
+    const toggled = clean.startsWith("-100") ? clean.slice(4) : `-100${clean}`;
+    candidates.push(`https://i.gogingko.net/api/v1/v/telegram-profile/${encodeURIComponent(toggled)}`);
+  }
+  candidates.push(`https://i.gogingko.net/api/v1/v/avatars/${encoded}`);
+  return candidates;
 };
 
-const markAvatarBroken = (channel: string) => {
-  const next = new Set(brokenAvatars.value);
-  next.add(channel.toLowerCase());
-  brokenAvatars.value = next;
+const getChannelAvatarSrc = (channel: string): string => {
+  const key = channel.toLowerCase();
+  const stage = avatarFallbackStage.value[key] || 0;
+  const candidates = getAvatarFallbackCandidates(channel);
+  return candidates[stage] || "";
 };
 
-const isAvatarBroken = (channel: string): boolean => brokenAvatars.value.has(channel.toLowerCase());
+const handleAvatarError = (channel: string) => {
+  const key = channel.toLowerCase();
+  const current = avatarFallbackStage.value[key] || 0;
+  avatarFallbackStage.value = {
+    ...avatarFallbackStage.value,
+    [key]: current + 1,
+  };
+};
+
+const isAvatarBroken = (channel: string): boolean => {
+  const key = channel.toLowerCase();
+  const stage = avatarFallbackStage.value[key] || 0;
+  return stage >= getAvatarFallbackCandidates(channel).length;
+};
 
 const getGraphRelationLabel = (rel: GraphRelation): string => {
   if (rel === "mutual") return t("channelSuggestions.relationMutual") || "Mutual fwd";
@@ -1024,7 +1046,7 @@ const isCompact = computed(() => props.variant === "sidebar");
                 :src="getChannelAvatarSrc(hit.channel)"
                 :alt="`@${hit.channel}`"
                 referrerpolicy="no-referrer"
-                @error="markAvatarBroken(hit.channel)"
+                @error="handleAvatarError(hit.channel)"
                 class="w-7 h-7 rounded-full object-cover border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-700"
               />
               <span
