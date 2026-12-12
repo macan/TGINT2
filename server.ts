@@ -861,6 +861,40 @@ ${JSON.stringify(chunk)}`;
 });
 
 // ---------------------------------------------------------------------------
+// Explorer Deep-Link Route: /explore/<CHANNEL_NAME> -> /?explore=<CHANNEL_NAME>
+// ---------------------------------------------------------------------------
+
+app.get(/^\/explore(?:\/(.*))?$/i, (req, res) => {
+  const rawRemainder = req.path
+    .replace(/^\/explore\/?/i, '')
+    .replace(/\/+$/, '')
+    .trim();
+
+  if (!rawRemainder) {
+    return res.redirect(302, '/');
+  }
+
+  let decoded = rawRemainder;
+  try {
+    decoded = decodeURIComponent(rawRemainder).trim();
+  } catch {
+    // keep rawRemainder as-is if malformed percent encoding
+  }
+
+  if (!decoded) {
+    return res.redirect(302, '/');
+  }
+
+  const params = new URLSearchParams();
+  params.set('explore', decoded);
+  if (typeof req.query.b === 'string' && req.query.b.trim()) {
+    params.set('b', req.query.b.trim());
+  }
+
+  return res.redirect(302, `/?${params.toString()}`);
+});
+
+// ---------------------------------------------------------------------------
 // Server Bootstrap: Vite middlewares in dev, static files in production
 // ---------------------------------------------------------------------------
 

@@ -3,6 +3,10 @@ import { ref, shallowRef, markRaw, onMounted, onUnmounted, watch, computed, next
 import DOMPurify from "dompurify";
 import pako from "pako";
 import {
+  parseExplorerChannelInput,
+  extractExploreRouteTarget,
+} from "./utils/telegramChannelInput";
+import {
   Search,
   Loader2,
   AlertCircle,
@@ -12595,6 +12599,15 @@ const clearExplorerInput = () => {
     document.getElementById("explorer-search-input")?.focus();
   });
 };
+const handleExplorerInputPaste = (event: ClipboardEvent) => {
+  const pasted = event.clipboardData?.getData("text");
+  if (!pasted) return;
+  const parsed = parseExplorerChannelInput(pasted);
+  if (parsed.isTelegramUrl && parsed.displayValue) {
+    event.preventDefault();
+    channelName.value = parsed.displayValue;
+  }
+};
 const currentChannelName = ref("");
 const forwardsChannels = ref<string[]>([]);
 const ftoChannels = ref<string[]>([]);
@@ -15520,7 +15533,8 @@ onMounted(() => {
 
 watch(channelName, (newVal) => {
     if (searchTimeout) clearTimeout(searchTimeout);
-    if (loading.value || newVal.trim().length === 0 || !isLoginTokenValid.value) {
+    const normalizedPrefix = parseExplorerChannelInput(newVal).name;
+    if (loading.value || normalizedPrefix.length === 0 || !isLoginTokenValid.value) {
         suggestedChannels.value = [];
         return;
     }
@@ -15528,7 +15542,7 @@ watch(channelName, (newVal) => {
     searchTimeout = setTimeout(async () => {
          if (loading.value) return;
          try {
-            const response = await fetch(`https://i.gogingko.net/api/v1/zr/telegram-channel?prefix=${encodeURIComponent(newVal)}&k=24`, {
+            const response = await fetch(`https://i.gogingko.net/api/v1/zr/telegram-channel?prefix=${encodeURIComponent(normalizedPrefix)}&k=24`, {
                 headers: { 'x-gos-token': loginToken.value }
             });
             if (response.ok) {
@@ -17168,7 +17182,13 @@ const onGraphZoomOut = () => {
 };
 
 const searchChannel = async () => {
-  if (!channelName.value.trim()) return;
+  const parsedInput = parseExplorerChannelInput(channelName.value);
+  if (!parsedInput.name) return;
+
+  // Normalize Explorer input box to standard username (e.g., t.me/s/youthoctober1 -> youthoctober1)
+  if (channelName.value !== parsedInput.displayValue) {
+    channelName.value = parsedInput.displayValue;
+  }
 
   // Clear any pending suggestion timer and clear suggestion results
   if (searchTimeout) {
@@ -17230,12 +17250,8 @@ const searchChannel = async () => {
   isFetchingChannelLanguage.value = false;
   languageLookupRequestId++;
   
-  let name = channelName.value.trim().replace(/^@/, "");
-  let binit = null;
-  if (name.includes('?b=')) {
-    binit = name.split('?b=')[1];
-    name = name.split('?b=')[0];
-  }
+  const name = parsedInput.name;
+  const binit = parsedInput.binit;
   
   currentChannelName.value = name;
   addToLastVisited(name);
@@ -18108,10 +18124,37 @@ const onPhotoFallback = (e: any) => {
 
 let observer: IntersectionObserver | null = null;
 
+const applyExploreRouteFromLocation = () => {
+  if (isShareCardView.value) return;
+  const { matched, target } = extractExploreRouteTarget(
+    window.location.pathname,
+    window.location.search
+  );
+  if (!matched) return;
+
+  // Clean URL to main site root '/' without forcing a second page reload
+  try {
+    window.history.replaceState(null, "", "/");
+  } catch {
+    // ignore history API restriction if any
+  }
+
+  activeTab.value = "explorer";
+  if (target?.name) {
+    channelName.value = target.displayValue;
+    nextTick(() => {
+      void searchChannel();
+    });
+  }
+};
+
 onMounted(() => {
   window.addEventListener("keydown", handleKeydown);
   window.addEventListener("photo-fetched-success", onPhotoFetchedSuccess);
   window.addEventListener("photo-fallback", onPhotoFallback);
+  window.addEventListener("popstate", applyExploreRouteFromLocation);
+
+  applyExploreRouteFromLocation();
 
   observer = new IntersectionObserver(
     (entries) => {
@@ -18153,6 +18196,7 @@ onUnmounted(() => {
   window.removeEventListener("keydown", handleKeydown);
   window.removeEventListener("photo-fetched-success", onPhotoFetchedSuccess);
   window.removeEventListener("photo-fallback", onPhotoFallback);
+  window.removeEventListener("popstate", applyExploreRouteFromLocation);
   if (listenObserver) {
     listenObserver.disconnect();
   }
@@ -22464,6 +22508,7 @@ onUnmounted(() => {
                   v-model="channelName"
                   @focus="handleInputFocus"
                   @blur="handleBlur"
+                  @paste="handleExplorerInputPaste"
                   type="text"
                   class="block w-full pl-14 pr-44 sm:pr-56 py-4 border border-gray-200 dark:border-gray-700 rounded-2xl leading-5 bg-white/95 dark:bg-gray-800/95 text-gray-900 dark:text-white placeholder-gray-400 focus:outline-none focus:ring-4 focus:ring-teal-500/10 focus:border-teal-500 text-sm font-semibold shadow-sm hover:shadow-md focus:shadow-lg transition-all duration-300"
                   :placeholder="t('explorer.placeholder')"
