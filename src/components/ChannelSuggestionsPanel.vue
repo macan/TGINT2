@@ -27,6 +27,7 @@ import {
   type SimilarChannelHit,
   type SimilarityQueryResult,
 } from "../utils/channelSimilarityClient";
+import { isWorkerAutoStartAllowed } from "../utils/computeWorkerRegistry";
 
 const props = withDefaults(
   defineProps<{
@@ -389,7 +390,10 @@ async function executeQuery(options?: { bypassCache?: boolean; silent?: boolean 
   }
 }
 
-async function ensureForwardGraphAndRequery(target: string) {
+async function ensureForwardGraphAndRequery(target: string, isAutoTrigger = false) {
+  if (isAutoTrigger && !isWorkerAutoStartAllowed("channel-similarity")) {
+    return;
+  }
   if (forwardGraphAbortController) {
     forwardGraphAbortController.abort();
     forwardGraphAbortController = null;
@@ -567,7 +571,7 @@ watch(
     lookupSuggestions.value = [];
     activeTarget.value = clean;
     if (clean) {
-      void ensureForwardGraphAndRequery(clean);
+      void ensureForwardGraphAndRequery(clean, true);
     } else {
       queryResult.value = null;
       status.value = "idle";

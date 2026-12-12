@@ -208,10 +208,15 @@ const MemoryMonitorWidget = defineAsyncComponent(() => import("./components/memo
 import TrendingAlertDrawer from "./components/alerts/TrendingAlertDrawer.vue";
 import TrendingSpikeToastStack from "./components/alerts/TrendingSpikeToastStack.vue";
 import KeywordSpikeInspectModal from "./components/alerts/KeywordSpikeInspectModal.vue";
+import ComputeWorkersDrawer from "./components/ComputeWorkersDrawer.vue";
 import { useTrendingAlerts } from "./composables/useTrendingAlerts";
 import type { TrendingSpikeAlert } from "./utils/trendingSpikeEngine";
 import VisualSimilaritySearchWidget from "./components/channels/VisualSimilaritySearchWidget.vue";
 import { useVisualProfileSearch } from "./composables/useVisualProfileSearch";
+import {
+  useComputeWorkers,
+  isWorkerAutoStartAllowed,
+} from "./utils/computeWorkerRegistry";
 import {
   resolveMemoryChannelTarget,
   type MemoryItemRecord,
@@ -3043,6 +3048,23 @@ const isShareCardView = ref(false);
 const avatarLoadError = ref(false);
 const isNumName = ref(false);
 const activeTab = ref<"explorer" | "search" | "network" | "listen" | "types" | "monitor" | "auto-finding" | "workspace" | "profile" | "channel">("explorer");
+const hasVisitedTypesTab = ref(false);
+const hasVisitedListenTab = ref(false);
+const isComputeManagerOpen = ref(false);
+const {
+  activeWorkerCount: activeComputeWorkerCount,
+  busyWorkerCount: busyComputeWorkerCount,
+} = useComputeWorkers();
+
+watch(
+  activeTab,
+  (tab) => {
+    if (tab === "types") hasVisitedTypesTab.value = true;
+    if (tab === "listen") hasVisitedListenTab.value = true;
+  },
+  { immediate: true }
+);
+
 watch(hasValidAccessToken, (isValid) => {
   if (!isValid && (activeTab.value === 'auto-finding' || activeTab.value === 'workspace' || activeTab.value === 'profile')) {
     activeTab.value = 'explorer';
@@ -13372,19 +13394,8 @@ onMounted(() => {
   unsubscribeNerMlState = subscribeNerMlState((s) => {
     explorerNerMlState.value = s;
   });
-  checkLocalMlModelCached()
-    .then((cached) => {
-      if (
-        cached &&
-        explorerNerMlState.value.enabled &&
-        activeTab.value === "explorer" &&
-        explorerNerMlState.value.status === "idle" &&
-        !explorerNerMlState.value.executionProvider
-      ) {
-        warmupExplorerNerLocalMl();
-      }
-    })
-    .catch(() => {});
+  // Only inspect Cache Storage on page load; defer ONNX worker warmup until posts are loaded
+  checkLocalMlModelCached().catch(() => {});
 });
 
 onUnmounted(() => {
@@ -13997,17 +14008,20 @@ watch(
 watch(
   [
     activeTab,
+    () => posts.value.length,
     () => explorerNerMlState.value.enabled,
     () => explorerNerMlState.value.isModelCached,
     () => explorerNerMlState.value.status,
   ],
-  ([tab, mlEnabled, isCached, status]) => {
+  ([tab, postCount, mlEnabled, isCached, status]) => {
     if (
       tab === "explorer" &&
+      postCount > 0 &&
       mlEnabled &&
       isCached &&
       status === "idle" &&
-      !explorerNerMlState.value.executionProvider
+      !explorerNerMlState.value.executionProvider &&
+      isWorkerAutoStartAllowed("ner-ml")
     ) {
       warmupExplorerNerLocalMl();
     }
@@ -17250,7 +17264,7 @@ const searchChannel = async () => {
   isFetchingChannelLanguage.value = false;
   languageLookupRequestId++;
   
-  const name = parsedInput.name;
+  let name = parsedInput.name;
   const binit = parsedInput.binit;
   
   currentChannelName.value = name;
@@ -20868,62 +20882,89 @@ onUnmounted(() => {
                 </button>
               </div>
             </div>
+
+            <!-- Global Utility Icon Buttons (Top Right of Whole Page) -->
+            <div class="flex items-center gap-1.5 ml-0.5 pl-2 border-l border-gray-200/80 dark:border-gray-700/80 shrink-0">
+              <button
+                type="button"
+                @click="isComputeManagerOpen = !isComputeManagerOpen"
+                :class="[
+                  'h-[34px] w-[34px] rounded-xl flex items-center justify-center transition shadow-xs border relative cursor-pointer focus:outline-none focus:ring-2 focus:ring-teal-500/60',
+                  isComputeManagerOpen || busyComputeWorkerCount > 0
+                    ? 'bg-teal-50 hover:bg-teal-100 text-teal-700 border-teal-300 dark:bg-teal-950/60 dark:hover:bg-teal-900/60 dark:text-teal-300 dark:border-teal-700/80'
+                    : 'bg-white/80 dark:bg-gray-800/80 backdrop-blur-md border-gray-200/90 dark:border-gray-700/80 text-gray-600 dark:text-gray-300 hover:bg-white dark:hover:bg-gray-800'
+                ]"
+                :aria-label="t('computeManager.title')"
+                :title="t('computeManager.headerTooltip', { active: activeComputeWorkerCount })"
+              >
+                <Cpu class="h-4 w-4" />
+                <span
+                  v-if="activeComputeWorkerCount > 0"
+                  :class="[
+                    'absolute -top-1.5 -right-1.5 min-w-[17px] h-[17px] px-1 rounded-full text-[10px] font-mono font-bold tabular-nums text-white border-2 border-white dark:border-gray-900 flex items-center justify-center leading-none',
+                    busyComputeWorkerCount > 0 ? 'bg-amber-600' : 'bg-teal-600'
+                  ]"
+                >
+                  {{ activeComputeWorkerCount }}
+                </span>
+              </button>
+              <button
+                type="button"
+                @click="toggleTrendingDrawer('alerts')"
+                :class="[
+                  'h-[34px] w-[34px] rounded-xl flex items-center justify-center transition shadow-xs border relative cursor-pointer focus:outline-none focus:ring-2 focus:ring-amber-500/60',
+                  isTrendingDrawerOpen || trendingUnreadCount > 0
+                    ? 'bg-amber-50 hover:bg-amber-100 text-amber-700 border-amber-300 dark:bg-amber-950/60 dark:hover:bg-amber-900/60 dark:text-amber-300 dark:border-amber-700/80'
+                    : 'bg-white/80 dark:bg-gray-800/80 backdrop-blur-md border-gray-200/90 dark:border-gray-700/80 text-gray-600 dark:text-gray-300 hover:bg-white dark:hover:bg-gray-800'
+                ]"
+                :aria-label="t('trendingAlerts.drawerTitle') || 'Trending Alerts'"
+                :title="t('trendingAlerts.bellTooltip') || 'Trending Topic Alerts'"
+              >
+                <Bell class="h-4 w-4" />
+                <span
+                  v-if="trendingUnreadCount > 0"
+                  class="absolute -top-1.5 -right-1.5 min-w-[17px] h-[17px] px-1 rounded-full text-[10px] font-mono font-bold tabular-nums bg-amber-600 text-white border-2 border-white dark:border-gray-900 flex items-center justify-center leading-none"
+                >
+                  {{ trendingUnreadCount > 99 ? '99+' : trendingUnreadCount }}
+                </span>
+              </button>
+              <button
+                type="button"
+                @click="openLoginModal()"
+                :class="[
+                  'h-[34px] w-[34px] rounded-xl flex items-center justify-center transition shadow-xs border relative cursor-pointer',
+                  isLoginTokenValid
+                    ? 'bg-emerald-500 hover:bg-emerald-600 text-white border-emerald-600 shadow-sm shadow-emerald-500/20 dark:bg-emerald-600 dark:hover:bg-emerald-500 dark:text-emerald-50 dark:border-emerald-400 ring-2 ring-emerald-400/40 dark:ring-emerald-500/40'
+                    : 'bg-blue-100 dark:bg-blue-900 border-blue-200 dark:border-blue-800 text-blue-600 dark:text-blue-400 hover:bg-blue-200 dark:hover:bg-blue-800'
+                ]"
+                :aria-label="t('header.accessTokens')"
+                :title="isLoginTokenValid ? t('header.tokenValidated') : t('header.accessTokens')"
+              >
+                <User class="h-4 w-4" />
+                <span
+                  v-if="isLoginTokenValid"
+                  class="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 bg-emerald-500 dark:bg-emerald-400 rounded-full border-2 border-white dark:border-gray-900"
+                ></span>
+              </button>
+              <button
+                type="button"
+                @click="toggleDark"
+                class="h-[34px] w-[34px] rounded-xl bg-white/80 dark:bg-gray-800/80 backdrop-blur-md border border-gray-200/90 dark:border-gray-700/80 text-gray-600 dark:text-gray-300 hover:bg-white dark:hover:bg-gray-800 transition-all shadow-xs focus:outline-none focus:ring-2 focus:ring-blue-500 hover:shadow-md cursor-pointer flex items-center justify-center"
+                :aria-label="t('header.toggleTheme')"
+                :title="t('header.toggleTheme')"
+              >
+                <Moon v-if="!isDark" class="h-4 w-4" />
+                <Sun v-else class="h-4 w-4" />
+              </button>
+            </div>
           </div>
         </div>
       </div>
 
       <!-- Sticky Navigation Header -->
       <header
-        class="sticky top-0 z-50 bg-gray-50/80 dark:bg-gray-900/80 backdrop-blur-md mb-4 sm:mb-6 relative flex items-center justify-center border-b border-gray-200 dark:border-gray-800 py-2 sm:py-2.5"
+        class="sticky top-0 z-50 bg-gray-50/80 dark:bg-gray-900/80 backdrop-blur-md mb-4 sm:mb-6 relative flex items-center justify-center border-b border-gray-200 dark:border-gray-800 py-2 sm:py-2.5 px-3"
       >
-        <div class="absolute right-4 z-50 flex items-center space-x-2">
-          <button
-            type="button"
-            @click="toggleTrendingDrawer('alerts')"
-            :class="[
-              'h-10 w-10 rounded-full flex items-center justify-center transition shadow-sm border relative cursor-pointer focus:outline-none focus:ring-2 focus:ring-amber-500/60',
-              isTrendingDrawerOpen || trendingUnreadCount > 0
-                ? 'bg-amber-50 hover:bg-amber-100 text-amber-700 border-amber-300 dark:bg-amber-950/60 dark:hover:bg-amber-900/60 dark:text-amber-300 dark:border-amber-700/80'
-                : 'bg-white/60 dark:bg-gray-800/60 backdrop-blur-md border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 hover:bg-white dark:hover:bg-gray-800'
-            ]"
-            :aria-label="t('trendingAlerts.drawerTitle') || 'Trending Alerts'"
-            :title="t('trendingAlerts.bellTooltip') || 'Trending Topic Alerts'"
-          >
-            <Bell class="h-4 w-4" />
-            <span
-              v-if="trendingUnreadCount > 0"
-              class="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-mono font-bold tabular-nums bg-amber-600 text-white border-2 border-white dark:border-gray-900 flex items-center justify-center leading-none"
-            >
-              {{ trendingUnreadCount > 99 ? '99+' : trendingUnreadCount }}
-            </span>
-          </button>
-          <button
-            @click="openLoginModal()"
-            :class="[
-              'h-10 w-10 rounded-full flex items-center justify-center transition shadow-sm border relative cursor-pointer',
-              isLoginTokenValid
-                ? 'bg-emerald-500 hover:bg-emerald-600 text-white border-emerald-600 shadow-md shadow-emerald-500/20 dark:bg-emerald-600 dark:hover:bg-emerald-500 dark:text-emerald-50 dark:border-emerald-400 ring-2 ring-emerald-400/40 dark:ring-emerald-500/40'
-                : 'bg-blue-100 dark:bg-blue-900 border-blue-200 dark:border-blue-800 text-blue-600 dark:text-blue-400 hover:bg-blue-200 dark:hover:bg-blue-800'
-            ]"
-            :aria-label="t('header.accessTokens')"
-            :title="isLoginTokenValid ? t('header.tokenValidated') : t('header.accessTokens')"
-          >
-            <User class="h-5 w-5" />
-            <span
-              v-if="isLoginTokenValid"
-              class="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 bg-emerald-500 dark:bg-emerald-400 rounded-full border-2 border-white dark:border-gray-900"
-            ></span>
-          </button>
-          <button
-            @click="toggleDark"
-            class="p-2.5 rounded-full bg-white/50 dark:bg-gray-800/50 backdrop-blur-md border border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 hover:bg-white dark:hover:bg-gray-800 transition-all shadow-sm focus:outline-none focus:ring-2 focus:ring-blue-500 hover:shadow-md cursor-pointer"
-            :aria-label="t('header.toggleTheme')"
-            :title="t('header.toggleTheme')"
-          >
-            <Moon v-if="!isDark" class="h-4 w-4" />
-            <Sun v-else class="h-4 w-4" />
-          </button>
-        </div>
 
         <!-- Login / Access Token Modal -->
         <div v-if="showLoginModal" class="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/60 backdrop-blur-md">
@@ -21538,7 +21579,7 @@ onUnmounted(() => {
 
         <!-- Glass Tabs -->
         <div
-          class="flex items-center overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden max-w-[calc(100vw-7.5rem)] md:max-w-full bg-gray-200/50 dark:bg-gray-800/50 p-1.5 rounded-2xl backdrop-blur-xl border border-gray-200/50 dark:border-gray-700/50 shadow-inner whitespace-nowrap scroll-smooth mr-20 md:mr-0"
+          class="flex items-center overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden max-w-full bg-gray-200/50 dark:bg-gray-800/50 p-1.5 rounded-2xl backdrop-blur-xl border border-gray-200/50 dark:border-gray-700/50 shadow-inner whitespace-nowrap scroll-smooth"
         >
           <button
             @click="activeTab = 'channel'"
@@ -28511,7 +28552,7 @@ onUnmounted(() => {
         />
 
         <!-- Hots Mode (Hot Intelligence: Topics, Posts & Channels) -->
-        <template v-if="listenLayoutMode === 'hots'">
+        <template v-if="hasVisitedListenTab && listenLayoutMode === 'hots'">
           <HotsDashboard
             :is-dark="isDark"
             :last-db-update="lastListenPostsDbSyncTime"
@@ -33534,6 +33575,7 @@ onUnmounted(() => {
       <!-- Types Tab -->
       <div v-show="activeTab === 'types'" class="w-full max-w-full mx-auto px-0 pt-1 pb-16 space-y-6">
         <TypesTab
+          v-if="hasVisitedTypesTab"
           :listen-directory="listenDirectory"
           @explore-channel="jumpToExplorerFromTypes"
           @add-to-listen="({ name, username }) => addChannelToListenDirectory(name, username)"
@@ -36088,6 +36130,13 @@ onUnmounted(() => {
 
     <!-- Global Memory (记忆) Toast Notification with Undo -->
     <MemoryToast />
+
+    <!-- Global Compute & Workers Quick Manager Drawer -->
+    <ComputeWorkersDrawer
+      :open="isComputeManagerOpen"
+      :current-tab="activeTab"
+      @close="isComputeManagerOpen = false"
+    />
 
     <!-- Global Trending Topic Spike Alert Center, Floating Toasts & Inspect Modal -->
     <TrendingAlertDrawer />

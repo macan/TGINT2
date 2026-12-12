@@ -29,6 +29,11 @@ import type {
   VisualEmbedWorkerInMessage,
   VisualEmbedWorkerOutMessage,
 } from "../workers/visualEmbed.worker";
+import {
+  isWorkerAutoStartAllowed,
+  registerComputeWorkerActions,
+  updateComputeWorkerState,
+} from "../utils/computeWorkerRegistry";
 
 export type VisualModelStage =
   | "idle"
@@ -177,6 +182,54 @@ async function refreshStats(): Promise<void> {
   }
 }
 
+function syncVisualWorkerRegistry() {
+  const alive = Boolean(workerInstance);
+  let status: "stopped" | "idle" | "loading" | "running" | "paused" | "error" = "stopped";
+  let detail = "Not started";
+
+  if (workerError.value) {
+    status = "error";
+    detail = workerError.value;
+  } else if (
+    modelStage.value === "downloading" ||
+    modelStage.value === "retrying" ||
+    modelStage.value === "loading_cache" ||
+    modelStage.value === "initializing" ||
+    modelStage.value === "checking"
+  ) {
+    status = "loading";
+    detail =
+      modelStage.value === "downloading"
+        ? `Downloading vision model (${modelPercent.value}%)`
+        : modelStage.value === "initializing"
+          ? "Initializing ONNX vision runtime..."
+          : "Loading vision model...";
+  } else if (isPaused.value) {
+    status = alive ? "paused" : "stopped";
+    detail = alive ? "Paused (worker resident)" : "Paused";
+  } else if (isIndexing.value || pendingCount.value > 0) {
+    status = "running";
+    detail = `Indexing avatars (${pendingCount.value} queued)`;
+  } else if (alive) {
+    status = "idle";
+    detail = provider.value
+      ? `Ready (${provider.value.toUpperCase()})`
+      : "Worker idle";
+  } else {
+    status = "stopped";
+    detail = indexedTotal.value > 0
+      ? `${indexedTotal.value.toLocaleString()} indexed · unloaded`
+      : "Not started";
+  }
+
+  updateComputeWorkerState("visual-embed", {
+    workerAlive: alive,
+    status,
+    provider: alive ? provider.value : null,
+    detail,
+  });
+}
+
 function handleWorkerMessage(ev: MessageEvent<VisualEmbedWorkerOutMessage>) {
   const msg = ev.data;
   if (!msg) return;
@@ -194,6 +247,7 @@ function handleWorkerMessage(ev: MessageEvent<VisualEmbedWorkerOutMessage>) {
       modelCached.value = true;
       workerError.value = null;
     }
+    syncVisualWorkerRegistry();
     return;
   }
 
@@ -213,6 +267,7 @@ function handleWorkerMessage(ev: MessageEvent<VisualEmbedWorkerOutMessage>) {
     if (msg.newlyEmbeddedCount !== prevNewly) {
       scheduleLiveRerank();
     }
+    syncVisualWorkerRegistry();
     return;
   }
 
@@ -278,17 +333,83 @@ function getOrCreateWorker(): Worker | null {
         workerInstance.terminate();
         workerInstance = null;
       }
+      syncVisualWorkerRegistry();
     });
     workerInstance = w;
     if (isPaused.value) {
       w.postMessage({ id: ++rpcCounter, type: "pause" } satisfies VisualEmbedWorkerInMessage);
     }
+    syncVisualWorkerRegistry();
     return w;
   } catch (err) {
     workerError.value = err instanceof Error ? err.message : "Failed to start visual worker";
+    syncVisualWorkerRegistry();
     return null;
   }
 }
+
+export function terminateVisualEmbedWorker(): void {
+  if (workerInstance) {
+    try {
+      workerInstance.terminate();
+    } catch {
+      // ignore
+    }
+    workerInstance = null;
+  }
+  for (const [, rpc] of pendingQueryRpcs) {
+    rpc.reject(new DOMException("Visual worker unloaded by user", "AbortError") as unknown as Error);
+  }
+  pendingQueryRpcs.clear();
+  for (const [, resolve] of pendingClearRpcs) {
+    resolve();
+  }
+  pendingClearRpcs.clear();
+  isIndexing.value = false;
+  pendingCount.value = 0;
+  modelStage.value = "idle";
+  provider.value = null;
+  workerError.value = null;
+  syncVisualWorkerRegistry();
+}
+
+registerComputeWorkerActions("visual-embed", {
+  stop: () => terminateVisualEmbedWorker(),
+  pause: () => {
+    isPaused.value = true;
+    try {
+      localStorage.setItem(PAUSE_STORAGE_KEY, "1");
+    } catch {
+      // ignore
+    }
+    if (workerInstance) {
+      workerInstance.postMessage({ id: ++rpcCounter, type: "pause" } satisfies VisualEmbedWorkerInMessage);
+    }
+    syncVisualWorkerRegistry();
+  },
+  resume: () => {
+    isPaused.value = false;
+    try {
+      localStorage.setItem(PAUSE_STORAGE_KEY, "0");
+    } catch {
+      // ignore
+    }
+    const w = getOrCreateWorker();
+    if (w) {
+      w.postMessage({
+        id: ++rpcCounter,
+        type: "resume",
+        executor: "auto",
+      } satisfies VisualEmbedWorkerInMessage);
+    }
+    syncVisualWorkerRegistry();
+  },
+  onAutoStartChange: (enabled) => {
+    if (!enabled && workerInstance) {
+      terminateVisualEmbedWorker();
+    }
+  },
+});
 
 function embedQueryInWorker(payload: {
   photoUrl?: string;
@@ -479,6 +600,12 @@ export function useVisualProfileSearch() {
     }
     if (snapshots.length === 0) return 0;
 
+    // Avoid spawning the heavy vision ONNX worker when indexing is paused or auto-start is disabled
+    if (isPaused.value || !isWorkerAutoStartAllowed("visual-embed")) {
+      syncVisualWorkerRegistry();
+      return 0;
+    }
+
     const w = getOrCreateWorker();
     if (!w) return 0;
 
@@ -502,6 +629,7 @@ export function useVisualProfileSearch() {
     if (workerInstance) {
       workerInstance.postMessage({ id: ++rpcCounter, type: "pause" } satisfies VisualEmbedWorkerInMessage);
     }
+    syncVisualWorkerRegistry();
   }
 
   function resumeIndexing() {
@@ -519,6 +647,7 @@ export function useVisualProfileSearch() {
         executor: "auto",
       } satisfies VisualEmbedWorkerInMessage);
     }
+    syncVisualWorkerRegistry();
   }
 
   function togglePauseIndexing() {

@@ -26,6 +26,10 @@ import type {
   BriefingWorkerResponse,
   BriefingWorkerResult,
 } from "../workers/briefing.worker";
+import {
+  registerComputeWorkerActions,
+  updateComputeWorkerState,
+} from "./computeWorkerRegistry";
 
 export type BriefingEngineChoice = "auto" | "local" | "gemini";
 export type BriefingEngineUsed = "gemini-3.1-flash-lite" | "local-neural" | "local-fast";
@@ -86,15 +90,48 @@ function getBriefingWorker(): Worker | null {
       if (briefingWorker === w) {
         briefingWorker.terminate();
         briefingWorker = null;
+        updateComputeWorkerState("explorer-briefing", {
+          workerAlive: false,
+          status: "error",
+          provider: null,
+          detail: "Worker crashed",
+        });
       }
     });
     briefingWorker = w;
+    updateComputeWorkerState("explorer-briefing", {
+      workerAlive: true,
+      status: "idle",
+      provider: "cpu",
+      detail: "Worker active",
+    });
     return w;
   } catch (err) {
     console.warn("[ExplorerBriefing] Failed to spawn worker:", err);
     return null;
   }
 }
+
+export function terminateBriefingWorker(): void {
+  if (briefingWorker) {
+    try {
+      briefingWorker.terminate();
+    } catch {
+      // ignore
+    }
+    briefingWorker = null;
+  }
+  updateComputeWorkerState("explorer-briefing", {
+    workerAlive: false,
+    status: "stopped",
+    provider: null,
+    detail: "Unloaded (memory freed)",
+  });
+}
+
+registerComputeWorkerActions("explorer-briefing", {
+  stop: () => terminateBriefingWorker(),
+});
 
 function runBriefingWorker(
   payload: Omit<BriefingWorkerRequest, "id">,
@@ -108,12 +145,26 @@ function runBriefingWorker(
     return Promise.reject(new Error("Web Worker is unavailable in this browser"));
   }
   const id = ++briefingRpcCounter;
+  updateComputeWorkerState("explorer-briefing", {
+    workerAlive: true,
+    status: "running",
+    provider: "cpu",
+    detail: "Synthesizing feed briefing...",
+  });
 
   return new Promise((resolve, reject) => {
     const cleanup = () => {
       w.removeEventListener("message", onMsg);
       w.removeEventListener("error", onErr);
       signal?.removeEventListener("abort", onAbort);
+      if (briefingWorker === w) {
+        updateComputeWorkerState("explorer-briefing", {
+          workerAlive: true,
+          status: "idle",
+          provider: "cpu",
+          detail: "Worker idle",
+        });
+      }
     };
 
     const onAbort = () => {

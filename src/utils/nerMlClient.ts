@@ -21,6 +21,10 @@ import type {
   WorkerOutMessage,
   WorkerPostInput,
 } from "../workers/nerInference.worker";
+import {
+  registerComputeWorkerActions,
+  updateComputeWorkerState,
+} from "./computeWorkerRegistry";
 
 export type { BatchModelHint, NerModelId, WorkerExecutorPreference, WorkerMlModelFlavor, WorkerMlSpan };
 
@@ -109,8 +113,62 @@ function notify() {
   });
 }
 
+function syncRegistryState() {
+  const alive = Boolean(workerInstance);
+  let status: "stopped" | "idle" | "loading" | "running" | "paused" | "error" = "stopped";
+  let detail = "Not started";
+
+  if (!state.enabled) {
+    status = alive ? "paused" : "stopped";
+    detail = alive ? "Disabled (worker resident)" : "Disabled";
+  } else if (state.status === "error") {
+    status = "error";
+    detail = state.error || "Worker error";
+  } else if (
+    state.status === "downloading" ||
+    state.status === "retrying" ||
+    state.status === "loading_cache" ||
+    state.status === "initializing" ||
+    state.status === "checking"
+  ) {
+    status = "loading";
+    detail =
+      state.status === "downloading"
+        ? `Downloading model (${state.downloadPercent}%)`
+        : state.status === "initializing"
+          ? "Initializing ONNX runtime..."
+          : state.status === "loading_cache"
+            ? "Loading cached model..."
+            : "Checking model...";
+  } else if (state.status === "inferring") {
+    status = "running";
+    detail = state.executionProvider
+      ? `Inferring entities (${state.executionProvider.toUpperCase()})`
+      : "Inferring entities...";
+  } else if (state.status === "ready" && alive) {
+    status = "idle";
+    detail = state.executionProvider
+      ? `Model loaded (${state.executionProvider.toUpperCase()})`
+      : "Model loaded";
+  } else if (alive) {
+    status = "idle";
+    detail = "Worker idle";
+  } else {
+    status = "stopped";
+    detail = state.isModelCached ? "Cached · unloaded" : "Not started";
+  }
+
+  updateComputeWorkerState("ner-ml", {
+    workerAlive: alive,
+    status,
+    provider: alive ? state.executionProvider : null,
+    detail,
+  });
+}
+
 function patchState(partial: Partial<NerMlState>) {
   state = { ...state, ...partial };
+  syncRegistryState();
   notify();
 }
 
@@ -282,8 +340,10 @@ function getOrCreateWorker(): Worker {
     pendingRpcs.clear();
     workerInstance?.terminate();
     workerInstance = null;
+    syncRegistryState();
   });
   workerInstance = w;
+  syncRegistryState();
   return w;
 }
 
@@ -437,6 +497,47 @@ export function abortLocalMlModel(): void {
     });
   }
 }
+
+export function terminateLocalMlWorker(): void {
+  if (warmupAbortController) {
+    warmupAbortController.abort();
+    warmupAbortController = null;
+  }
+  activeWarmupPromise = null;
+  if (workerInstance) {
+    try {
+      workerInstance.terminate();
+    } catch {
+      // ignore
+    }
+    workerInstance = null;
+  }
+  for (const [, p] of pendingRpcs) {
+    p.reject(new DOMException("Worker unloaded by user", "AbortError") as unknown as Error);
+  }
+  pendingRpcs.clear();
+  patchState({
+    status: state.enabled ? "idle" : "disabled",
+    executionProvider: null,
+    downloadingModel: null,
+    retryAttempt: 0,
+    maxRetries: 0,
+  });
+}
+
+registerComputeWorkerActions("ner-ml", {
+  stop: () => terminateLocalMlWorker(),
+  pause: () => {
+    setLocalMlEnabled(false);
+    terminateLocalMlWorker();
+  },
+  resume: () => setLocalMlEnabled(true),
+  onAutoStartChange: (enabled) => {
+    if (!enabled && workerInstance) {
+      terminateLocalMlWorker();
+    }
+  },
+});
 
 export async function clearLocalMlModelCache(): Promise<void> {
   abortLocalMlModel();

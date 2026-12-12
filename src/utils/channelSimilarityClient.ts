@@ -19,6 +19,10 @@ import type {
   SimilarityQueryResult,
   TargetProfileSummary,
 } from "../workers/channelSimilarity.worker";
+import {
+  registerComputeWorkerActions,
+  updateComputeWorkerState,
+} from "./computeWorkerRegistry";
 
 export type {
   ForwardGraphInput,
@@ -97,6 +101,23 @@ function toPlainStringArray(val: unknown): string[] {
 
 function notifyProgressListeners(progress: IndexingProgressEvent) {
   latestProgress = progress;
+  const activePhase =
+    progress.phase === "reading" ||
+    progress.phase === "packing" ||
+    progress.phase === "saving_cache" ||
+    progress.phase === "loading_cache";
+  updateComputeWorkerState("channel-similarity", {
+    workerAlive: Boolean(workerInstance),
+    status: activePhase ? "running" : workerInstance ? "idle" : "stopped",
+    provider: workerInstance ? "cpu" : null,
+    detail: activePhase
+      ? `${progress.phase === "reading" ? "Indexing" : progress.phase === "packing" ? "Packing" : "Caching"} ${progress.percent}%`
+      : workerInstance
+        ? progress.total > 0
+          ? `Index ready (${progress.total.toLocaleString()} ch)`
+          : "Worker idle"
+        : "Not started",
+  });
   for (const listener of progressListeners) {
     try {
       listener(progress);
@@ -168,11 +189,49 @@ function getWorker(): Worker {
     }
     pendingRpcs.clear();
     workerInstance = null;
+    updateComputeWorkerState("channel-similarity", {
+      workerAlive: false,
+      status: "error",
+      provider: null,
+      detail: error.message,
+    });
   };
 
   workerInstance = w;
+  updateComputeWorkerState("channel-similarity", {
+    workerAlive: true,
+    status: "idle",
+    provider: "cpu",
+    detail: "Worker active",
+  });
   return w;
 }
+
+export function terminateChannelSimilarityWorker(): void {
+  if (workerInstance) {
+    try {
+      workerInstance.terminate();
+    } catch {
+      // ignore
+    }
+    workerInstance = null;
+  }
+  for (const p of pendingRpcs.values()) {
+    p.reject(new DOMException("Similarity worker unloaded by user", "AbortError") as unknown as Error);
+  }
+  pendingRpcs.clear();
+  latestProgress = { phase: "idle", processed: 0, total: 0, percent: 0 };
+  updateComputeWorkerState("channel-similarity", {
+    workerAlive: false,
+    status: "stopped",
+    provider: null,
+    detail: "Unloaded (memory freed)",
+  });
+}
+
+registerComputeWorkerActions("channel-similarity", {
+  stop: () => terminateChannelSimilarityWorker(),
+});
 
 function sendRpc<T>(
   type: "query" | "search_handles" | "invalidate" | "status" | "warm" | "rebuild",

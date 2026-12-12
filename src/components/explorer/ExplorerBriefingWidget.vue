@@ -348,6 +348,7 @@ import {
   type BriefingEngineChoice,
   type ExplorerBriefingData,
 } from "../../utils/explorerBriefing";
+import { isWorkerAutoStartAllowed } from "../../utils/computeWorkerRegistry";
 
 const props = defineProps<{
   posts: any[];
@@ -669,6 +670,10 @@ watch(
     }
 
     if (isCollapsed.value) {
+      return;
+    }
+
+    if (!isWorkerAutoStartAllowed("explorer-briefing")) {
       return;
     }
 

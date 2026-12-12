@@ -1480,6 +1480,10 @@ import type {
   WorkerGraphNodeInput,
 } from "../../utils/nerGraphLayoutSolver";
 import {
+  registerComputeWorkerActions,
+  updateComputeWorkerState,
+} from "../../utils/computeWorkerRegistry";
+import {
   NER_CLASSES,
   NER_CLASS_MAP,
   RELATION_CLASSES,
@@ -2583,6 +2587,29 @@ const applySettledPositions = (
   isGraphLayouting.value = false;
 };
 
+const terminateLayoutWorker = () => {
+  activeLayoutReqId += 1;
+  if (layoutWorker) {
+    try {
+      layoutWorker.terminate();
+    } catch {
+      // ignore
+    }
+    layoutWorker = null;
+  }
+  isGraphLayouting.value = false;
+  updateComputeWorkerState("ner-graph-layout", {
+    workerAlive: false,
+    status: "stopped",
+    provider: null,
+    detail: "Stopped",
+  });
+};
+
+registerComputeWorkerActions("ner-graph-layout", {
+  stop: () => terminateLayoutWorker(),
+});
+
 const ensureLayoutWorker = (): Worker | null => {
   if (layoutWorker) return layoutWorker;
   if (typeof Worker === "undefined") return null;
@@ -2591,13 +2618,31 @@ const ensureLayoutWorker = (): Worker | null => {
       new URL("../../workers/nerGraphLayout.worker.ts", import.meta.url),
       { type: "module" }
     );
+    updateComputeWorkerState("ner-graph-layout", {
+      workerAlive: true,
+      status: "running",
+      provider: "cpu",
+      detail: "Solving entity graph layout...",
+    });
     layoutWorker.onmessage = (ev: MessageEvent<NerGraphLayoutResponse>) => {
       const { id, positions } = ev.data;
       if (id !== activeLayoutReqId) return;
       applySettledPositions(id, positions, activeWorkerNodeIds);
+      updateComputeWorkerState("ner-graph-layout", {
+        workerAlive: Boolean(layoutWorker),
+        status: "idle",
+        provider: "cpu",
+        detail: "Layout settled",
+      });
     };
     layoutWorker.onerror = () => {
       isGraphLayouting.value = false;
+      updateComputeWorkerState("ner-graph-layout", {
+        workerAlive: false,
+        status: "error",
+        provider: null,
+        detail: "Layout worker error",
+      });
     };
     return layoutWorker;
   } catch {
@@ -2850,12 +2895,8 @@ watch([selectedInspectorEntityId, selectedInspectorRelId], () => {
 
 onBeforeUnmount(() => {
   isUnmounted = true;
-  activeLayoutReqId += 1;
   destroyCytoscape();
-  if (layoutWorker) {
-    layoutWorker.terminate();
-    layoutWorker = null;
-  }
+  terminateLayoutWorker();
   if (resizeObserver) {
     resizeObserver.disconnect();
     resizeObserver = null;

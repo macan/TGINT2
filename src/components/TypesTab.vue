@@ -95,6 +95,7 @@ import {
   type IndexingProgressEvent,
   type SimilarityIndexStatus,
 } from "../utils/channelSimilarityClient";
+import { isWorkerAutoStartAllowed } from "../utils/computeWorkerRegistry";
 
 import type { ListenItem } from "../types";
 
@@ -2601,7 +2602,9 @@ onMounted(async () => {
       void refreshSimIndexStatus();
     }
   });
-  void refreshSimIndexStatus();
+  if (isWorkerAutoStartAllowed("channel-similarity")) {
+    void refreshSimIndexStatus();
+  }
 
   // Initialize from cache or stream
   await checkAndInitializeFromCache();

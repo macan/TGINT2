@@ -50,6 +50,10 @@ import type {
   HotsEmbedWorkerInMessage,
   HotsEmbedWorkerOutMessage,
 } from '../workers/hotsEmbed.worker';
+import {
+  registerComputeWorkerActions,
+  updateComputeWorkerState,
+} from './computeWorkerRegistry';
 
 export type {
   HotsClusterMode,
@@ -320,9 +324,22 @@ function getOrCreateEmbedWorker(): Worker | null {
       if (embedWorkerInstance === w) {
         embedWorkerInstance.terminate();
         embedWorkerInstance = null;
+        lastKnownEmbedProvider = null;
+        updateComputeWorkerState('hots-embed', {
+          workerAlive: false,
+          status: 'error',
+          provider: null,
+          detail: 'Embedding worker crashed',
+        });
       }
     });
     embedWorkerInstance = w;
+    updateComputeWorkerState('hots-embed', {
+      workerAlive: true,
+      status: 'idle',
+      provider: lastKnownEmbedProvider,
+      detail: 'Worker active',
+    });
     return w;
   } catch (err) {
     console.warn('Embedding Web Worker creation failed:', err);
@@ -347,7 +364,45 @@ export function abortHotsEmbedWorker(): void {
   } catch {
     // ignore
   }
+  updateComputeWorkerState('hots-embed', {
+    workerAlive: true,
+    status: 'idle',
+    provider: lastKnownEmbedProvider,
+    detail: lastKnownEmbedProvider
+      ? `Idle (${lastKnownEmbedProvider.toUpperCase()})`
+      : 'Worker idle',
+  });
 }
+
+export function terminateHotsEmbedWorker(): void {
+  if (activeSpamAbortController) {
+    try {
+      activeSpamAbortController.abort();
+    } catch {
+      // ignore
+    }
+    activeSpamAbortController = null;
+  }
+  if (embedWorkerInstance) {
+    try {
+      embedWorkerInstance.terminate();
+    } catch {
+      // ignore
+    }
+    embedWorkerInstance = null;
+  }
+  lastKnownEmbedProvider = null;
+  updateComputeWorkerState('hots-embed', {
+    workerAlive: false,
+    status: 'stopped',
+    provider: null,
+    detail: 'Unloaded (memory freed)',
+  });
+}
+
+registerComputeWorkerActions('hots-embed', {
+  stop: () => terminateHotsEmbedWorker(),
+});
 
 export async function getHotsEmbedCacheStatus(): Promise<HotsNeuralCacheStatus> {
   const [model, vecs] = await Promise.all([
@@ -421,6 +476,12 @@ export async function warmupHotsEmbedModel(
                 : m.stage === 'initializing'
                   ? 'Initializing ONNX embedding runtime...'
                   : 'Checking model cache...';
+        updateComputeWorkerState('hots-embed', {
+          workerAlive: Boolean(embedWorkerInstance),
+          status: 'loading',
+          provider: m.provider || lastKnownEmbedProvider,
+          detail: stageMsg,
+        });
         onProgress?.({
           step: 'embedding_download',
           stage: 'stage2',
@@ -436,9 +497,21 @@ export async function warmupHotsEmbedModel(
       if (m.id !== id) return;
       if (m.type === 'warmup-done') {
         lastKnownEmbedProvider = m.provider;
+        updateComputeWorkerState('hots-embed', {
+          workerAlive: Boolean(embedWorkerInstance),
+          status: 'idle',
+          provider: m.provider,
+          detail: `Model loaded (${m.provider.toUpperCase()})`,
+        });
         cleanup();
         resolve({ provider: m.provider, cached: m.cached });
       } else if (m.type === 'error') {
+        updateComputeWorkerState('hots-embed', {
+          workerAlive: Boolean(embedWorkerInstance),
+          status: m.aborted ? 'idle' : 'error',
+          provider: lastKnownEmbedProvider,
+          detail: m.aborted ? 'Aborted' : m.message,
+        });
         cleanup();
         reject(new Error(m.aborted ? 'Model download aborted' : m.message));
       }
@@ -446,6 +519,12 @@ export async function warmupHotsEmbedModel(
 
     w.addEventListener('message', onMsg);
     w.addEventListener('error', onErr);
+    updateComputeWorkerState('hots-embed', {
+      workerAlive: true,
+      status: 'loading',
+      provider: lastKnownEmbedProvider,
+      detail: 'Warming up embedding model...',
+    });
     w.postMessage({ id, type: 'warmup', executor } satisfies HotsEmbedWorkerInMessage);
   });
 }
@@ -507,6 +586,12 @@ export async function embedBriefingItemsWithCachedModel(
 
       if (m.type === 'embed-done') {
         lastKnownEmbedProvider = m.provider;
+        updateComputeWorkerState('hots-embed', {
+          workerAlive: Boolean(embedWorkerInstance),
+          status: 'idle',
+          provider: m.provider,
+          detail: `Model loaded (${m.provider.toUpperCase()})`,
+        });
         cleanup();
         resolve({
           vectors: m.vectors,
@@ -515,6 +600,12 @@ export async function embedBriefingItemsWithCachedModel(
           newlyEmbedded: m.newlyEmbedded,
         });
       } else if (m.type === 'error') {
+        updateComputeWorkerState('hots-embed', {
+          workerAlive: Boolean(embedWorkerInstance),
+          status: m.aborted ? 'idle' : 'error',
+          provider: lastKnownEmbedProvider,
+          detail: m.aborted ? 'Aborted' : m.message,
+        });
         cleanup();
         if (m.aborted) {
           reject(new DOMException('Embedding aborted', 'AbortError'));
@@ -527,6 +618,12 @@ export async function embedBriefingItemsWithCachedModel(
     signal?.addEventListener('abort', onAbort, { once: true });
     w.addEventListener('message', onMsg);
     w.addEventListener('error', onErr);
+    updateComputeWorkerState('hots-embed', {
+      workerAlive: true,
+      status: 'running',
+      provider: lastKnownEmbedProvider,
+      detail: `Embedding ${items.length} posts...`,
+    });
     w.postMessage({
       id: rpcId,
       type: 'embed-batch',
@@ -599,11 +696,18 @@ async function computePostEmbeddingsInWorker(
         if (m.provider) lastKnownEmbedProvider = m.provider;
         if (m.stage === 'embedding') {
           const pct = 48 + Math.round((m.percent / 100) * 28);
+          const msgText = `Embedding posts (${m.embedDone ?? 0}/${m.embedTotal ?? posts.length}, ${m.cachedHits ?? 0} cached)...`;
+          updateComputeWorkerState('hots-embed', {
+            workerAlive: Boolean(embedWorkerInstance),
+            status: 'running',
+            provider: m.provider || lastKnownEmbedProvider,
+            detail: msgText,
+          });
           onProgress?.({
             step: 'embedding',
             stage: 'stage2',
             percent: pct,
-            message: `Embedding posts (${m.embedDone ?? 0}/${m.embedTotal ?? posts.length}, ${m.cachedHits ?? 0} cached)...`,
+            message: msgText,
             embedDone: m.embedDone,
             embedTotal: m.embedTotal,
             cachedHits: m.cachedHits,
@@ -618,6 +722,12 @@ async function computePostEmbeddingsInWorker(
                 : m.stage === 'loading_cache'
                   ? 'Loading semantic model from cache...'
                   : 'Initializing ONNX embedding engine...';
+          updateComputeWorkerState('hots-embed', {
+            workerAlive: Boolean(embedWorkerInstance),
+            status: 'loading',
+            provider: m.provider || lastKnownEmbedProvider,
+            detail: dlMsg,
+          });
           onProgress?.({
             step: 'embedding_download',
             stage: 'stage2',
@@ -644,6 +754,12 @@ async function computePostEmbeddingsInWorker(
         });
       } else if (m.type === 'embed-done') {
         lastKnownEmbedProvider = m.provider;
+        updateComputeWorkerState('hots-embed', {
+          workerAlive: Boolean(embedWorkerInstance),
+          status: 'idle',
+          provider: m.provider,
+          detail: `Model loaded (${m.provider.toUpperCase()})`,
+        });
         cleanup();
         resolve({
           vectors: m.vectors,
@@ -653,6 +769,12 @@ async function computePostEmbeddingsInWorker(
           newlyEmbedded: m.newlyEmbedded,
         });
       } else if (m.type === 'error') {
+        updateComputeWorkerState('hots-embed', {
+          workerAlive: Boolean(embedWorkerInstance),
+          status: m.aborted ? 'idle' : 'error',
+          provider: lastKnownEmbedProvider,
+          detail: m.aborted ? 'Aborted' : m.message,
+        });
         cleanup();
         if (m.aborted) {
           reject(new DOMException('Embedding aborted', 'AbortError'));
@@ -664,6 +786,12 @@ async function computePostEmbeddingsInWorker(
 
     w.addEventListener('message', onMsg);
     w.addEventListener('error', onErr);
+    updateComputeWorkerState('hots-embed', {
+      workerAlive: true,
+      status: 'running',
+      provider: lastKnownEmbedProvider,
+      detail: `Embedding ${items.length} Hots posts...`,
+    });
     w.postMessage({
       id: rpcId,
       type: 'embed-batch',
@@ -985,14 +1113,46 @@ let activeHotsWorker: Worker | null = null;
 let progressiveRefineWorker: Worker | null = null;
 let currentRequestId = 0;
 
+function syncHotsComputeRegistry(detail?: string) {
+  const alive = Boolean(activeHotsWorker || progressiveRefineWorker);
+  updateComputeWorkerState('hots-compute', {
+    workerAlive: alive,
+    status: alive ? 'running' : 'stopped',
+    provider: alive ? 'cpu' : null,
+    detail: detail ?? (alive ? 'Clustering Hots topics...' : 'Stopped'),
+  });
+}
+
 function terminateProgressiveRefineWorker() {
   if (progressiveRefineWorker) {
     try {
       progressiveRefineWorker.terminate();
     } catch {}
     progressiveRefineWorker = null;
+    syncHotsComputeRegistry();
   }
 }
+
+export function terminateHotsComputeWorkers(): void {
+  currentRequestId++;
+  if (activeHotsWorker) {
+    try {
+      activeHotsWorker.terminate();
+    } catch {}
+    activeHotsWorker = null;
+  }
+  if (progressiveRefineWorker) {
+    try {
+      progressiveRefineWorker.terminate();
+    } catch {}
+    progressiveRefineWorker = null;
+  }
+  syncHotsComputeRegistry('Stopped by user');
+}
+
+registerComputeWorkerActions('hots-compute', {
+  stop: () => terminateHotsComputeWorkers(),
+});
 
 function createHotsWorker(): Worker | null {
   try {
@@ -1051,11 +1211,13 @@ async function runStage1Compute(options: {
   const worker = createHotsWorker();
   if (worker) {
     activeHotsWorker = worker;
+    syncHotsComputeRegistry('Running Stage 1 clustering...');
     return new Promise<HotsAnalysisResult>((resolve, reject) => {
       const cleanup = () => {
         if (activeHotsWorker === worker) {
           worker.terminate();
           activeHotsWorker = null;
+          syncHotsComputeRegistry();
         }
       };
 
@@ -1213,6 +1375,7 @@ async function runStage2VectorClustering(options: {
       }
       activeHotsWorker = worker;
     }
+    syncHotsComputeRegistry('Refining neural clusters...');
 
     return new Promise<HotTopicCluster[]>((resolve, reject) => {
       const cleanup = () => {
@@ -1226,6 +1389,7 @@ async function runStage2VectorClustering(options: {
         } else if (activeHotsWorker === worker) {
           activeHotsWorker = null;
         }
+        syncHotsComputeRegistry();
       };
 
       worker.onmessage = (e: MessageEvent) => {
