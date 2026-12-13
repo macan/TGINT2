@@ -1,119 +1,514 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useI18n } from "../../i18n";
 import {
   AlertCircle,
-  CheckCircle2,
-  Download,
+  AtSign,
+  CopyCheck,
   ExternalLink,
   Hash,
   Image as ImageIcon,
   LayoutGrid,
   List,
   Loader2,
-  Pause,
-  Play,
+  RefreshCw,
   ScanSearch,
   Search,
-  Trash2,
+  Type,
   Upload,
-  User,
-  Users,
   X,
 } from "lucide-vue-next";
 import MemoryQuickToggle from "../memory/MemoryQuickToggle.vue";
-import { useVisualProfileSearch } from "../../composables/useVisualProfileSearch";
-import type {
-  VisualEntityType,
-  VisualProfileMetadataSnapshot,
-  VisualSearchScope,
-  VisualSimilarityMatch,
-} from "../../utils/visualEmbedStore";
-
-const props = defineProps<{
-  loadedProfilesCount?: number;
-}>();
+import {
+  PROFILE_VISUAL_REGIONS,
+  PROFILE_VISUAL_TOPICS,
+  fetchVisualProfileIndexStatus,
+  formatVisualRegionLabel,
+  formatVisualTopicLabel,
+  normalizeChannelQueryKey,
+  searchVisualProfilesByChannel,
+  searchVisualProfilesByText,
+  searchVisualProfilesByUpload,
+  validateUploadImageFile,
+  type ProfileIndexStats,
+  type ProfilePublicStatusResponse,
+  type ProfileSimilarityHit,
+  type ProfileVisualSearchMode,
+} from "../../utils/remoteProfileVisualSearch";
 
 const emit = defineEmits<{
   (e: "open-explorer", payload: { handle: string; channel: any }): void;
   (e: "inspect-profile", handle: string): void;
-  (e: "index-loaded-batch"): void;
 }>();
 
 const { t } = useI18n();
-const visual = useVisualProfileSearch();
 
 const rootRef = ref<HTMLElement | null>(null);
 const fileInputRef = ref<HTMLInputElement | null>(null);
-const importJsonInputRef = ref<HTMLInputElement | null>(null);
 
-const queryInput = ref("");
-const thresholdPercent = ref(55);
-const topK = ref(20);
-const scope = ref<VisualSearchScope>("all");
-const viewMode = ref<"card" | "list">("card");
+// Search mode & inputs
+const searchMode = ref<ProfileVisualSearchMode>("channel");
+const channelInput = ref("");
+const textPromptInput = ref("");
+const uploadedFile = ref<File | null>(null);
+const uploadedPreviewUrl = ref<string | null>(null);
 const isDraggingFile = ref(false);
-const confirmClear = ref(false);
-const failedImageKeys = ref<Record<string, boolean>>({});
+
+// Filters & view state
+const selectedTopic = ref("");
+const selectedRegion = ref("");
+const minSimilarityPercent = ref(0);
+const topK = ref(24);
+const viewMode = ref<"card" | "list">("card");
+const topKOptions = [12, 24, 48, 100];
+
+const sampleTextPrompts = [
+  "military emblem badge",
+  "national flag",
+  "bitcoin crypto logo",
+  "breaking news broadcast",
+  "cute cat",
+];
+
+// Index status (lazy fetched on mount)
+const indexStatus = ref<ProfilePublicStatusResponse | null>(null);
+const isLoadingStatus = ref(false);
+let statusAbortController: AbortController | null = null;
+
+// Active query & search result state
+interface ActiveQuerySummary {
+  mode: ProfileVisualSearchMode;
+  label: string;
+  sublabel?: string;
+  previewUrl?: string;
+  onTheFly?: boolean;
+  totalMs?: number;
+  encodeMs?: number;
+  searchMs?: number;
+  indexedCount?: number;
+}
+
+const isSearching = ref(false);
+const hasSearched = ref(false);
+const queryError = ref<string | null>(null);
+const results = ref<ProfileSimilarityHit[]>([]);
+const activeQuery = ref<ActiveQuerySummary | null>(null);
+const lastExecutedMode = ref<ProfileVisualSearchMode | null>(null);
+const lastChannelKey = ref("");
+const lastTextQuery = ref("");
 const queryImageFailed = ref(false);
-const transferNotice = ref<{ tone: "success" | "warning" | "error"; message: string } | null>(null);
-let transferNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+const failedImageKeys = ref<Record<string, boolean>>({});
 
-const topKOptions = [10, 20, 50, 100];
+let searchAbortController: AbortController | null = null;
+let searchRequestSeq = 0;
+let filterRerunTimer: ReturnType<typeof setTimeout> | null = null;
 
-const searchOptions = computed(() => ({
-  threshold: thresholdPercent.value / 100,
-  topK: topK.value,
-  scope: scope.value,
-}));
+const sliderMaxPercent = computed(() => (searchMode.value === "text" ? 40 : 95));
 
-watch([thresholdPercent, topK, scope], () => {
-  if (visual.hasSearched.value && !visual.isSearching.value) {
-    void visual.rerankLastQuery(searchOptions.value);
-  }
+const indexedCountDisplay = computed(() => {
+  const fromQuery = activeQuery.value?.indexedCount;
+  if (typeof fromQuery === "number" && fromQuery > 0) return fromQuery;
+  return indexStatus.value?.index?.indexed_count ?? indexStatus.value?.counts?.embedded ?? 0;
 });
 
-watch(
-  () => visual.activeQuery.value?.previewUrl,
-  () => {
-    queryImageFailed.value = false;
-  }
+const catalogTotalDisplay = computed(() => {
+  return typeof indexStatus.value?.counts?.total === "number" ? indexStatus.value.counts.total : 0;
+});
+
+const hasActiveFilters = computed(
+  () => Boolean(selectedTopic.value || selectedRegion.value || minSimilarityPercent.value > 0)
 );
 
-function formatMb(bytes: number): string {
-  if (!bytes || bytes <= 0) return "0 MB";
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+function setUploadedPreview(file: File | null) {
+  if (uploadedPreviewUrl.value) {
+    URL.revokeObjectURL(uploadedPreviewUrl.value);
+    uploadedPreviewUrl.value = null;
+  }
+  uploadedFile.value = file;
+  if (file) {
+    uploadedPreviewUrl.value = URL.createObjectURL(file);
+  }
 }
 
-function formatCompactCount(val: number | undefined): string {
-  if (val == null || !Number.isFinite(val)) return "";
-  return val.toLocaleString();
+function switchMode(mode: ProfileVisualSearchMode) {
+  if (searchMode.value === mode) return;
+  searchMode.value = mode;
+  queryError.value = null;
+  // Reset threshold if switching into text mode where scores are naturally lower
+  if (mode === "text" && minSimilarityPercent.value > 40) {
+    minSimilarityPercent.value = 0;
+  }
 }
 
-function formatScorePercent(score: number): string {
-  return `${(Math.max(0, Math.min(1, score)) * 100).toFixed(1)}%`;
+function updateStatsFromIndex(index?: ProfileIndexStats) {
+  if (!index) return;
+  if (indexStatus.value) {
+    indexStatus.value = {
+      ...indexStatus.value,
+      index,
+    };
+  } else {
+    indexStatus.value = { index };
+  }
 }
 
-function scoreBarWidth(score: number): string {
-  const pct = Math.max(4, Math.min(100, Math.round(score * 100)));
-  return `${pct}%`;
+async function loadIndexStatus() {
+  if (statusAbortController) {
+    statusAbortController.abort();
+  }
+  const controller = new AbortController();
+  statusAbortController = controller;
+  isLoadingStatus.value = true;
+  try {
+    const status = await fetchVisualProfileIndexStatus(controller.signal);
+    if (!controller.signal.aborted) {
+      indexStatus.value = status;
+    }
+  } catch (err: any) {
+    if (err?.name !== "AbortError") {
+      // Quietly ignore transient status errors; searches still work directly
+      console.warn("[VisualSearch] Status check skipped:", err?.message || err);
+    }
+  } finally {
+    if (statusAbortController === controller) {
+      isLoadingStatus.value = false;
+      statusAbortController = null;
+    }
+  }
 }
 
-function scoreTextClass(score: number): string {
-  if (score >= 0.8) return "text-emerald-700 dark:text-emerald-400";
-  if (score >= 0.65) return "text-teal-700 dark:text-teal-400";
-  return "text-gray-700 dark:text-gray-300";
+function buildSearchOptions(signal: AbortSignal) {
+  const minScore = minSimilarityPercent.value > 0 ? minSimilarityPercent.value / 100 : -1;
+  return {
+    topK: topK.value,
+    minScore,
+    topic: selectedTopic.value || undefined,
+    region: selectedRegion.value || undefined,
+    signal,
+  };
 }
 
-function scoreBarClass(score: number): string {
-  if (score >= 0.8) return "bg-emerald-600 dark:bg-emerald-400";
-  if (score >= 0.65) return "bg-teal-600 dark:bg-teal-400";
-  return "bg-slate-400 dark:bg-slate-500";
+function beginSearch(): { seq: number; controller: AbortController } {
+  if (searchAbortController) {
+    searchAbortController.abort();
+  }
+  const controller = new AbortController();
+  searchAbortController = controller;
+  searchRequestSeq += 1;
+  isSearching.value = true;
+  queryError.value = null;
+  queryImageFailed.value = false;
+  failedImageKeys.value = {};
+  return { seq: searchRequestSeq, controller };
 }
 
-function getDisplayTitle(meta: VisualProfileMetadataSnapshot): string {
-  const fullName = `${meta.first_name || ""} ${meta.last_name || ""}`.trim();
-  return meta.title || fullName || meta.name || meta.username || meta.entityKey;
+async function runChannelSearch(rawInput?: string) {
+  const source = typeof rawInput === "string" ? rawInput : channelInput.value;
+  const normalized = normalizeChannelQueryKey(source);
+  if (!normalized) return;
+
+  channelInput.value = normalized;
+  searchMode.value = "channel";
+  lastChannelKey.value = normalized;
+  lastExecutedMode.value = "channel";
+
+  const { seq, controller } = beginSearch();
+  activeQuery.value = {
+    mode: "channel",
+    label: `@${normalized}`,
+    sublabel: t("channels.visualModeChannel"),
+    previewUrl: `https://i.gogingko.net/api/v1/v/telegram-profile/${encodeURIComponent(normalized)}`,
+  };
+
+  try {
+    const res = await searchVisualProfilesByChannel(normalized, {
+      ...buildSearchOptions(controller.signal),
+      fetchIfMissing: true,
+    });
+    if (seq !== searchRequestSeq || controller.signal.aborted) return;
+
+    updateStatsFromIndex(res.index);
+    results.value = Array.isArray(res.results) ? res.results : [];
+    hasSearched.value = true;
+    const q = res.query;
+    const refTitle = q?.display_name?.trim() || `@${q?.channel_key || normalized}`;
+    const subParts: string[] = [];
+    if (q?.display_name && q?.channel_key) {
+      subParts.push(`@${q.channel_key}`);
+    }
+    if (q?.topic) {
+      subParts.push(formatVisualTopicLabel(q.topic));
+    }
+    if (q?.target_country) {
+      subParts.push(formatVisualRegionLabel(q.target_country));
+    }
+    activeQuery.value = {
+      mode: "channel",
+      label: refTitle,
+      sublabel: subParts.join(" · ") || `@${normalized}`,
+      previewUrl:
+        q?.image_url ||
+        `https://i.gogingko.net/api/v1/v/telegram-profile/${encodeURIComponent(q?.channel_key || normalized)}`,
+      onTheFly: Boolean(res.on_the_fly),
+      totalMs: res.total_ms,
+      searchMs: res.search_ms,
+      indexedCount: res.index?.indexed_count,
+    };
+  } catch (err: any) {
+    if (seq !== searchRequestSeq || err?.name === "AbortError") return;
+    results.value = [];
+    hasSearched.value = true;
+    queryError.value = err?.message || t("channels.visualSearchErrorTitle");
+  } finally {
+    if (seq === searchRequestSeq) {
+      isSearching.value = false;
+      searchAbortController = null;
+    }
+  }
+}
+
+async function runTextSearch(rawPrompt?: string) {
+  const prompt = (typeof rawPrompt === "string" ? rawPrompt : textPromptInput.value).trim();
+  if (!prompt) return;
+
+  textPromptInput.value = prompt;
+  searchMode.value = "text";
+  lastTextQuery.value = prompt;
+  lastExecutedMode.value = "text";
+
+  const { seq, controller } = beginSearch();
+  activeQuery.value = {
+    mode: "text",
+    label: `“${prompt}”`,
+    sublabel: t("channels.visualModeText"),
+  };
+
+  try {
+    const res = await searchVisualProfilesByText(prompt, buildSearchOptions(controller.signal));
+    if (seq !== searchRequestSeq || controller.signal.aborted) return;
+
+    updateStatsFromIndex(res.index);
+    results.value = Array.isArray(res.results) ? res.results : [];
+    hasSearched.value = true;
+    activeQuery.value = {
+      mode: "text",
+      label: `“${res.query?.text || prompt}”`,
+      sublabel: t("channels.visualModeText"),
+      totalMs: res.total_ms,
+      encodeMs: res.encode_ms,
+      searchMs: res.search_ms,
+      indexedCount: res.index?.indexed_count,
+    };
+  } catch (err: any) {
+    if (seq !== searchRequestSeq || err?.name === "AbortError") return;
+    results.value = [];
+    hasSearched.value = true;
+    queryError.value = err?.message || t("channels.visualSearchErrorTitle");
+  } finally {
+    if (seq === searchRequestSeq) {
+      isSearching.value = false;
+      searchAbortController = null;
+    }
+  }
+}
+
+async function runUploadSearch(fileOverride?: File | null) {
+  const file = fileOverride ?? uploadedFile.value;
+  if (!file) return;
+
+  const validationErr = validateUploadImageFile(file);
+  if (validationErr) {
+    searchMode.value = "upload";
+    queryError.value = validationErr;
+    return;
+  }
+
+  if (file !== uploadedFile.value) {
+    setUploadedPreview(file);
+  }
+
+  searchMode.value = "upload";
+  lastExecutedMode.value = "upload";
+
+  const { seq, controller } = beginSearch();
+  activeQuery.value = {
+    mode: "upload",
+    label: file.name || t("channels.visualUploadedImage"),
+    sublabel: formatFileSize(file.size),
+    previewUrl: uploadedPreviewUrl.value || undefined,
+  };
+
+  try {
+    const res = await searchVisualProfilesByUpload(file, buildSearchOptions(controller.signal));
+    if (seq !== searchRequestSeq || controller.signal.aborted) return;
+
+    updateStatsFromIndex(res.index);
+    results.value = Array.isArray(res.results) ? res.results : [];
+    hasSearched.value = true;
+    const dims =
+      res.query?.width && res.query?.height ? `${res.query.width}×${res.query.height}` : "";
+    const subParts = [formatFileSize(file.size), dims].filter(Boolean);
+    activeQuery.value = {
+      mode: "upload",
+      label: res.query?.filename || file.name || t("channels.visualUploadedImage"),
+      sublabel: subParts.join(" · "),
+      previewUrl: uploadedPreviewUrl.value || undefined,
+      totalMs: res.total_ms,
+      encodeMs: res.encode_ms,
+      searchMs: res.search_ms,
+      indexedCount: res.index?.indexed_count,
+    };
+  } catch (err: any) {
+    if (seq !== searchRequestSeq || err?.name === "AbortError") return;
+    results.value = [];
+    hasSearched.value = true;
+    queryError.value = err?.message || t("channels.visualSearchErrorTitle");
+  } finally {
+    if (seq === searchRequestSeq) {
+      isSearching.value = false;
+      searchAbortController = null;
+    }
+  }
+}
+
+function rerunActiveSearch() {
+  if (!hasSearched.value || !lastExecutedMode.value) return;
+  if (lastExecutedMode.value === "channel" && lastChannelKey.value) {
+    void runChannelSearch(lastChannelKey.value);
+  } else if (lastExecutedMode.value === "text" && lastTextQuery.value) {
+    void runTextSearch(lastTextQuery.value);
+  } else if (lastExecutedMode.value === "upload" && uploadedFile.value) {
+    void runUploadSearch(uploadedFile.value);
+  }
+}
+
+watch([selectedTopic, selectedRegion, topK, minSimilarityPercent], () => {
+  if (!hasSearched.value || !lastExecutedMode.value) return;
+  if (filterRerunTimer) clearTimeout(filterRerunTimer);
+  filterRerunTimer = setTimeout(() => {
+    filterRerunTimer = null;
+    rerunActiveSearch();
+  }, 240);
+});
+
+function clearSearch() {
+  if (searchAbortController) {
+    searchAbortController.abort();
+    searchAbortController = null;
+  }
+  searchRequestSeq += 1;
+  isSearching.value = false;
+  hasSearched.value = false;
+  queryError.value = null;
+  results.value = [];
+  activeQuery.value = null;
+  lastExecutedMode.value = null;
+  failedImageKeys.value = {};
+  queryImageFailed.value = false;
+}
+
+function resetFilters() {
+  selectedTopic.value = "";
+  selectedRegion.value = "";
+  minSimilarityPercent.value = 0;
+}
+
+function triggerFileDialog() {
+  fileInputRef.value?.click();
+}
+
+function handleFileSelected(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  void runUploadSearch(file);
+}
+
+function handleDrop(ev: DragEvent) {
+  isDraggingFile.value = false;
+  const file = ev.dataTransfer?.files?.[0];
+  if (!file || !file.type.startsWith("image/")) return;
+  void runUploadSearch(file);
+}
+
+function handlePaste(ev: ClipboardEvent) {
+  const items = ev.clipboardData?.items;
+  if (!items) return;
+  for (const item of Array.from(items)) {
+    if (item.type.startsWith("image/")) {
+      const file = item.getAsFile();
+      if (file) {
+        ev.preventDefault();
+        void runUploadSearch(file);
+        return;
+      }
+    }
+  }
+}
+
+async function triggerFindSimilarForProfile(rawProfile: any, _entityType?: "channel" | "user") {
+  const handle =
+    rawProfile?.username ||
+    rawProfile?.channel_key ||
+    rawProfile?.name ||
+    rawProfile?.key ||
+    rawProfile?.id ||
+    "";
+  const normalized = normalizeChannelQueryKey(String(handle));
+  if (!normalized) return;
+  searchMode.value = "channel";
+  channelInput.value = normalized;
+  rootRef.value?.scrollIntoView({ behavior: "smooth", block: "start" });
+  await runChannelSearch(normalized);
+}
+
+function handleOpenExplorer(hit: ProfileSimilarityHit) {
+  const handle = hit.channel_key;
+  if (!handle) return;
+  emit("open-explorer", {
+    handle,
+    channel: {
+      username: hit.channel_key,
+      key: hit.channel_key,
+      name: hit.channel_key,
+      title: hit.display_name || hit.channel_key,
+      photo: hit.image_url || `https://i.gogingko.net/api/v1/v/telegram-profile/${encodeURIComponent(hit.channel_key)}`,
+    },
+  });
+}
+
+function handleInspectProfile(hit: ProfileSimilarityHit) {
+  if (!hit.channel_key) return;
+  emit("inspect-profile", hit.channel_key);
+}
+
+function handleFindSimilarFromHit(hit: ProfileSimilarityHit) {
+  if (!hit.channel_key) return;
+  void runChannelSearch(hit.channel_key);
+}
+
+function buildMemoryChannelPayload(hit: ProfileSimilarityHit) {
+  return {
+    username: hit.channel_key,
+    key: hit.channel_key,
+    name: hit.channel_key,
+    title: hit.display_name || hit.channel_key,
+    photo:
+      hit.image_url ||
+      `https://i.gogingko.net/api/v1/v/telegram-profile/${encodeURIComponent(hit.channel_key)}`,
+    topic: hit.topic || undefined,
+    target_country: hit.target_country || undefined,
+  };
+}
+
+function getHitTitle(hit: ProfileSimilarityHit): string {
+  return (hit.display_name || "").trim() || hit.channel_key;
+}
+
+function getHitAvatarUrl(hit: ProfileSimilarityHit): string {
+  if (hit.image_url && hit.image_url.trim()) return hit.image_url.trim();
+  return `https://i.gogingko.net/api/v1/v/telegram-profile/${encodeURIComponent(hit.channel_key)}`;
 }
 
 function getDisplayInitial(label: string): string {
@@ -121,10 +516,76 @@ function getDisplayInitial(label: string): string {
   return clean ? clean.charAt(0).toUpperCase() : "?";
 }
 
-function getStatusText(meta: VisualProfileMetadataSnapshot): string {
-  if (!meta.status) return "";
-  if (typeof meta.status === "string") return meta.status;
-  return meta.status.status || "";
+function formatFileSize(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 KB";
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatLatency(ms?: number): string {
+  if (ms == null || !Number.isFinite(ms)) return "";
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)} s`;
+  return `${Math.round(ms)} ms`;
+}
+
+function formatScorePercent(score?: number | null): string {
+  if (score == null || !Number.isFinite(score)) return "—";
+  return `${(Math.max(0, Math.min(1, score)) * 100).toFixed(1)}%`;
+}
+
+function scoreBarWidth(score?: number | null): string {
+  if (score == null || !Number.isFinite(score)) return "0%";
+  const clamped = Math.max(0, Math.min(1, score));
+  // SigLIP text-to-image cosine scores naturally cluster in 0.05..0.28; scale bar proportionally so differences read clearly
+  const visualRatio =
+    activeQuery.value?.mode === "text" ? Math.min(1, clamped / 0.25) : clamped;
+  return `${Math.max(4, Math.min(100, Math.round(visualRatio * 100)))}%`;
+}
+
+function scoreTextClass(score?: number | null): string {
+  if (score == null || !Number.isFinite(score)) return "text-gray-500 dark:text-gray-400";
+  if (activeQuery.value?.mode === "text") {
+    if (score >= 0.14) return "text-emerald-700 dark:text-emerald-400";
+    if (score >= 0.09) return "text-teal-700 dark:text-teal-400";
+    return "text-gray-700 dark:text-gray-300";
+  }
+  if (score >= 0.8) return "text-emerald-700 dark:text-emerald-400";
+  if (score >= 0.65) return "text-teal-700 dark:text-teal-400";
+  return "text-gray-700 dark:text-gray-300";
+}
+
+function scoreBarClass(score?: number | null): string {
+  if (score == null || !Number.isFinite(score)) return "bg-gray-300 dark:bg-gray-600";
+  if (activeQuery.value?.mode === "text") {
+    if (score >= 0.14) return "bg-emerald-600 dark:bg-emerald-400";
+    if (score >= 0.09) return "bg-teal-600 dark:bg-teal-400";
+    return "bg-slate-400 dark:bg-slate-500";
+  }
+  if (score >= 0.8) return "bg-emerald-600 dark:bg-emerald-400";
+  if (score >= 0.65) return "bg-teal-600 dark:bg-teal-400";
+  return "bg-slate-400 dark:bg-slate-500";
+}
+
+function buildHitMetadataSegments(hit: ProfileSimilarityHit): string[] {
+  const segs: string[] = [];
+  if (hit.topic) {
+    segs.push(formatVisualTopicLabel(hit.topic));
+  }
+  if (hit.target_country && hit.target_country !== "none") {
+    segs.push(formatVisualRegionLabel(hit.target_country));
+  }
+  if (hit.listen_folder_path) {
+    segs.push(hit.listen_folder_path);
+  } else if (hit.in_listen) {
+    segs.push(t("channels.visualMonitored"));
+  }
+  if (hit.has_linked_group) {
+    segs.push(hit.group_title ? hit.group_title : t("channels.visualLinkedGroup"));
+  }
+  if (typeof hit.read_value_score === "number" && Number.isFinite(hit.read_value_score)) {
+    segs.push(`${t("channels.visualReadValue")} ${hit.read_value_score.toFixed(1)}`);
+  }
+  return segs;
 }
 
 function tryToggleNumericProfileUrl(img: HTMLImageElement): boolean {
@@ -153,208 +614,17 @@ function handleMatchImageError(ev: Event, key: string) {
   failedImageKeys.value = { ...failedImageKeys.value, [key]: true };
 }
 
-async function handleNameSearch() {
-  const trimmed = queryInput.value.trim();
-  if (!trimmed) return;
-  await visual.searchByName(trimmed, searchOptions.value);
-}
-
-function triggerFileDialog() {
-  fileInputRef.value?.click();
-}
-
-async function handleFileSelected(ev: Event) {
-  const input = ev.target as HTMLInputElement;
-  const file = input.files?.[0];
-  input.value = "";
-  if (!file) return;
-  await visual.searchByUploadedFile(file, searchOptions.value);
-}
-
-async function handleDrop(ev: DragEvent) {
-  isDraggingFile.value = false;
-  const file = ev.dataTransfer?.files?.[0];
-  if (!file || !file.type.startsWith("image/")) return;
-  await visual.searchByUploadedFile(file, searchOptions.value);
-}
-
-async function handlePaste(ev: ClipboardEvent) {
-  const items = ev.clipboardData?.items;
-  if (!items) return;
-  for (const item of Array.from(items)) {
-    if (item.type.startsWith("image/")) {
-      const file = item.getAsFile();
-      if (file) {
-        ev.preventDefault();
-        await visual.searchByUploadedFile(file, searchOptions.value);
-        return;
-      }
-    }
-  }
-}
-
-async function handleFindSimilarFromMatch(match: VisualSimilarityMatch) {
-  queryInput.value = match.metadata.username || match.entityKey;
-  await visual.searchByProfile(match.metadata, match.entityType, searchOptions.value);
-}
-
-async function triggerFindSimilarForProfile(rawProfile: any, entityType: VisualEntityType) {
-  const handle =
-    rawProfile?.username || rawProfile?.name || rawProfile?.key || rawProfile?.id || "";
-  if (handle) {
-    queryInput.value = String(handle).replace(/^@/, "");
-  }
-  rootRef.value?.scrollIntoView({ behavior: "smooth", block: "start" });
-  await visual.searchByProfile(rawProfile, entityType, searchOptions.value);
-}
-
-function handleOpenExplorer(match: VisualSimilarityMatch) {
-  const handle = match.metadata.username || match.metadata.name || match.metadata.key || match.entityKey;
-  if (!handle) return;
-  emit("open-explorer", { handle, channel: match.metadata });
-}
-
-function handleInspectProfile(match: VisualSimilarityMatch) {
-  const handle = match.metadata.username || match.metadata.name || match.entityKey;
-  if (!handle) return;
-  emit("inspect-profile", handle);
-}
-
-function handleLowerThreshold() {
-  thresholdPercent.value = Math.max(35, Math.min(thresholdPercent.value - 15, 40));
-}
-
-function showTransferNotice(tone: "success" | "warning" | "error", message: string) {
-  transferNotice.value = { tone, message };
-  if (transferNoticeTimer) clearTimeout(transferNoticeTimer);
-  transferNoticeTimer = setTimeout(() => {
-    transferNotice.value = null;
-    transferNoticeTimer = null;
-  }, 6000);
-}
-
-async function handleExportEmbeddings() {
-  if (visual.isExporting.value || visual.indexedTotal.value === 0) return;
-  try {
-    const bundle = await visual.exportIndexedEmbeddings();
-    const blob = new Blob([JSON.stringify(bundle)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    const stamp = new Date().toISOString().slice(0, 10);
-    a.href = url;
-    a.download = `gingko-visual-embeddings-${stamp}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    showTransferNotice("success", t("channels.visualExportSuccess", { count: bundle.count }));
-  } catch (err) {
-    console.error("[VisualEmbeddings] Export failed:", err);
-    showTransferNotice("error", t("channels.visualExportError"));
-  }
-}
-
-function triggerImportEmbeddingsDialog() {
-  if (visual.isImporting.value) return;
-  importJsonInputRef.value?.click();
-}
-
-async function handleImportEmbeddingsSelected(ev: Event) {
-  const input = ev.target as HTMLInputElement;
-  const file = input.files?.[0];
-  input.value = "";
-  if (!file) return;
-  try {
-    const text = await file.text();
-    const parsed = JSON.parse(text);
-    const summary = await visual.importIndexedEmbeddings(parsed);
-    const ignored = summary.skipped + summary.incompatible;
-    if (summary.totalImported === 0 && ignored > 0) {
-      showTransferNotice(
-        "warning",
-        t("channels.visualImportEmpty", { skipped: ignored })
-      );
-    } else if (ignored > 0) {
-      showTransferNotice(
-        "warning",
-        t("channels.visualImportPartial", {
-          added: summary.added,
-          updated: summary.updated,
-          skipped: ignored,
-        })
-      );
-    } else {
-      showTransferNotice(
-        "success",
-        t("channels.visualImportSuccess", {
-          added: summary.added,
-          updated: summary.updated,
-        })
-      );
-    }
-  } catch (err) {
-    console.error("[VisualEmbeddings] Import failed:", err);
-    showTransferNotice("error", t("channels.visualImportError"));
-  }
-}
-
-async function handleClearIndex() {
-  if (!confirmClear.value) {
-    confirmClear.value = true;
-    setTimeout(() => {
-      confirmClear.value = false;
-    }, 4000);
-    return;
-  }
-  confirmClear.value = false;
-  await visual.clearIndexedVectors(false);
-}
-
-const formattedQueryError = computed(() => {
-  const raw = visual.queryError.value;
-  if (!raw) return "";
-  if (raw === "NO_VALID_PROFILE_PHOTO") {
-    return t("channels.visualNoPhotoError");
-  }
-  return raw;
+onMounted(() => {
+  void loadIndexStatus();
 });
 
-const modelStatusMessage = computed(() => {
-  const stage = visual.modelStage.value;
-  if (stage === "downloading") {
-    return t("channels.visualDownloadingModel", {
-      loaded: formatMb(visual.modelLoadedBytes.value),
-      total: formatMb(visual.modelTotalBytes.value),
-      percent: visual.modelPercent.value,
-    });
+onUnmounted(() => {
+  if (searchAbortController) searchAbortController.abort();
+  if (statusAbortController) statusAbortController.abort();
+  if (filterRerunTimer) clearTimeout(filterRerunTimer);
+  if (uploadedPreviewUrl.value) {
+    URL.revokeObjectURL(uploadedPreviewUrl.value);
   }
-  if (stage === "retrying") {
-    return t("channels.visualRetryingModel", {
-      attempt: visual.retryAttempt.value,
-      max: visual.maxRetries.value,
-    });
-  }
-  if (stage === "loading_cache") {
-    return t("channels.visualLoadingCachedModel");
-  }
-  if (stage === "initializing") {
-    return t("channels.visualInitializingModel");
-  }
-  if (stage === "checking") {
-    return t("channels.visualCheckingModel");
-  }
-  return "";
-});
-
-const showActivityStrip = computed(
-  () => visual.isModelBusy.value || visual.isIndexing.value || (visual.isPaused.value && visual.pendingCount.value > 0)
-);
-
-const indexingProgressPercent = computed(() => {
-  if (visual.isModelBusy.value) {
-    return visual.modelStage.value === "downloading" ? visual.modelPercent.value : 100;
-  }
-  const total = visual.processedCount.value + visual.pendingCount.value;
-  if (total <= 0) return 0;
-  return Math.min(100, Math.round((visual.processedCount.value / total) * 100));
 });
 
 defineExpose({
@@ -387,271 +657,298 @@ defineExpose({
         </p>
       </div>
 
-      <!-- Functional Indexer Stats & Pause/Resume Controls -->
-      <div class="flex flex-wrap items-center gap-3 shrink-0">
-        <div class="flex items-center gap-2 text-xs text-gray-500 dark:text-gray-400 tabular-nums">
-          <span class="font-semibold text-gray-900 dark:text-gray-100">
-            {{ visual.indexedTotal.value.toLocaleString() }} {{ t("channels.visualIndexedLabel") }}
+      <!-- Quiet Unboxed Live Server Index Metadata -->
+      <div class="flex flex-wrap items-center gap-2 text-xs text-gray-500 dark:text-gray-400 tabular-nums shrink-0">
+        <template v-if="indexedCountDisplay > 0">
+          <span class="font-semibold font-mono text-gray-900 dark:text-gray-100">
+            {{ indexedCountDisplay.toLocaleString() }}
           </span>
-          <span aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
-          <span>{{ visual.indexedChannels.value.toLocaleString() }} {{ t("channels.channels") }}</span>
-          <span aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
-          <span>{{ visual.indexedUsers.value.toLocaleString() }} {{ t("channels.users") }}</span>
+          <span>{{ t("channels.visualIndexedLabel") }}</span>
+          <template v-if="catalogTotalDisplay > 0">
+            <span aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
+            <span class="font-mono">{{ catalogTotalDisplay.toLocaleString() }}</span>
+            <span>{{ t("channels.visualCatalogLabel") }}</span>
+          </template>
+        </template>
+        <span v-else-if="isLoadingStatus" class="inline-flex items-center gap-1.5">
+          <Loader2 class="w-3.5 h-3.5 animate-spin text-teal-600 dark:text-teal-400" />
+          <span>{{ t("channels.visualLoadingStatus") }}</span>
+        </span>
+        <button
+          type="button"
+          @click="loadIndexStatus"
+          :disabled="isLoadingStatus"
+          class="p-1.5 rounded-lg text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-700/60 transition-colors cursor-pointer disabled:opacity-40"
+          :title="t('channels.visualRefreshStatus')"
+          :aria-label="t('channels.visualRefreshStatus')"
+        >
+          <RefreshCw :class="['w-3.5 h-3.5', isLoadingStatus ? 'animate-spin' : '']" />
+        </button>
+      </div>
+    </div>
+
+    <!-- 3-Method Search Mode Switcher -->
+    <div class="flex flex-col gap-3">
+      <div
+        role="tablist"
+        :aria-label="t('channels.visualSearchTitle')"
+        class="inline-flex flex-wrap items-center gap-1 self-start bg-gray-100/90 dark:bg-gray-900 p-1 rounded-xl border border-gray-200/70 dark:border-gray-700"
+      >
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="searchMode === 'channel'"
+          @click="switchMode('channel')"
+          :class="[
+            'inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0',
+            searchMode === 'channel'
+              ? 'bg-white dark:bg-gray-800 text-teal-700 dark:text-teal-400 shadow-xs'
+              : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200',
+          ]"
+        >
+          <AtSign class="w-3.5 h-3.5 shrink-0" />
+          <span>{{ t("channels.visualModeChannel") }}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="searchMode === 'text'"
+          @click="switchMode('text')"
+          :class="[
+            'inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0',
+            searchMode === 'text'
+              ? 'bg-white dark:bg-gray-800 text-teal-700 dark:text-teal-400 shadow-xs'
+              : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200',
+          ]"
+        >
+          <Type class="w-3.5 h-3.5 shrink-0" />
+          <span>{{ t("channels.visualModeText") }}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="searchMode === 'upload'"
+          @click="switchMode('upload')"
+          :class="[
+            'inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0',
+            searchMode === 'upload'
+              ? 'bg-white dark:bg-gray-800 text-teal-700 dark:text-teal-400 shadow-xs'
+              : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200',
+          ]"
+        >
+          <Upload class="w-3.5 h-3.5 shrink-0" />
+          <span>{{ t("channels.visualModeUpload") }}</span>
+        </button>
+      </div>
+
+      <!-- Mode 1: Search by Channel Username -->
+      <div
+        v-if="searchMode === 'channel'"
+        class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5"
+      >
+        <div class="relative flex items-center bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl px-4 py-2.5 focus-within:ring-2 focus-within:ring-teal-500/20 focus-within:border-teal-500 transition-colors flex-1 min-w-0">
+          <ScanSearch class="w-4 h-4 text-teal-600 dark:text-teal-400 mr-2.5 shrink-0" />
+          <input
+            v-model="channelInput"
+            type="text"
+            @keyup.enter="runChannelSearch()"
+            :placeholder="t('channels.visualChannelPlaceholder')"
+            class="bg-transparent text-xs font-medium outline-none text-gray-900 dark:text-white placeholder-gray-400 w-full pr-2"
+          />
+          <button
+            v-if="channelInput"
+            type="button"
+            @click="channelInput = ''"
+            class="p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 rounded-lg transition-colors cursor-pointer shrink-0"
+            :title="t('channels.clearSearch')"
+            :aria-label="t('channels.clearSearch')"
+          >
+            <X class="w-3.5 h-3.5" />
+          </button>
         </div>
 
-        <input
-          ref="importJsonInputRef"
-          type="file"
-          accept=".json,application/json"
-          class="hidden"
-          @change="handleImportEmbeddingsSelected"
-        />
-
         <button
           type="button"
-          @click="triggerImportEmbeddingsDialog"
-          :disabled="visual.isImporting.value"
-          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border bg-gray-50 hover:bg-gray-100 dark:bg-gray-900 dark:hover:bg-gray-700/70 text-gray-700 dark:text-gray-200 border-gray-200 dark:border-gray-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap shrink-0"
-          :title="t('channels.visualImportIndexTooltip')"
+          @click="runChannelSearch()"
+          :disabled="isSearching || !channelInput.trim()"
+          class="px-5 py-2.5 bg-teal-600 hover:bg-teal-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-2xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
         >
-          <Loader2 v-if="visual.isImporting.value" class="w-3.5 h-3.5 animate-spin shrink-0" />
-          <Upload v-else class="w-3.5 h-3.5 shrink-0" />
-          <span>{{ t("channels.visualImportIndex") }}</span>
-        </button>
-
-        <button
-          type="button"
-          @click="handleExportEmbeddings"
-          :disabled="visual.isExporting.value || visual.indexedTotal.value === 0"
-          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border bg-gray-50 hover:bg-gray-100 dark:bg-gray-900 dark:hover:bg-gray-700/70 text-gray-700 dark:text-gray-200 border-gray-200 dark:border-gray-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap shrink-0"
-          :title="t('channels.visualExportIndexTooltip')"
-        >
-          <Loader2 v-if="visual.isExporting.value" class="w-3.5 h-3.5 animate-spin shrink-0" />
-          <Download v-else class="w-3.5 h-3.5 shrink-0" />
-          <span>{{ t("channels.visualExportIndex") }}</span>
-        </button>
-
-        <button
-          type="button"
-          @click="visual.togglePauseIndexing()"
-          :class="[
-            'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap shrink-0',
-            visual.isPaused.value
-              ? 'bg-teal-600 hover:bg-teal-700 text-white border-transparent'
-              : 'bg-gray-50 hover:bg-gray-100 dark:bg-gray-900 dark:hover:bg-gray-700/70 text-gray-700 dark:text-gray-200 border-gray-200 dark:border-gray-700',
-          ]"
-        >
-          <Play v-if="visual.isPaused.value" class="w-3.5 h-3.5 shrink-0" />
-          <Pause v-else class="w-3.5 h-3.5 shrink-0" />
-          <span>{{
-            visual.isPaused.value ? t("channels.visualResumeIndexing") : t("channels.visualPauseIndexing")
-          }}</span>
-        </button>
-
-        <button
-          v-if="visual.indexedTotal.value > 0"
-          type="button"
-          @click="handleClearIndex"
-          :class="[
-            'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap shrink-0',
-            confirmClear
-              ? 'bg-rose-600 hover:bg-rose-700 text-white border-transparent'
-              : 'bg-transparent hover:bg-gray-100 dark:hover:bg-gray-700/60 text-gray-500 dark:text-gray-400 border-gray-200 dark:border-gray-700',
-          ]"
-          :title="t('channels.visualClearIndex')"
-        >
-          <Trash2 class="w-3.5 h-3.5 shrink-0" />
-          <span>{{ confirmClear ? t("channels.visualConfirmClear") : t("channels.visualClearIndex") }}</span>
-        </button>
-      </div>
-    </div>
-
-    <!-- Export / Import Transfer Notice -->
-    <div
-      v-if="transferNotice"
-      :class="[
-        'flex items-center gap-2.5 px-4 py-2.5 rounded-2xl border text-xs',
-        transferNotice.tone === 'success'
-          ? 'bg-emerald-50/80 dark:bg-emerald-950/30 border-emerald-200/80 dark:border-emerald-900/60 text-emerald-800 dark:text-emerald-300'
-          : transferNotice.tone === 'warning'
-            ? 'bg-amber-50/80 dark:bg-amber-950/30 border-amber-200/80 dark:border-amber-900/60 text-amber-800 dark:text-amber-300'
-            : 'bg-rose-50/80 dark:bg-rose-950/30 border-rose-200/80 dark:border-rose-900/60 text-rose-700 dark:text-rose-300',
-      ]"
-    >
-      <CheckCircle2 v-if="transferNotice.tone === 'success'" class="w-4 h-4 shrink-0" />
-      <AlertCircle v-else class="w-4 h-4 shrink-0" />
-      <span class="flex-1">{{ transferNotice.message }}</span>
-      <button
-        type="button"
-        @click="transferNotice = null"
-        class="p-0.5 hover:opacity-80 cursor-pointer"
-        :aria-label="t('common.close')"
-      >
-        <X class="w-3.5 h-3.5" />
-      </button>
-    </div>
-
-    <!-- Real Activity Strip (only visible during model download or active/paused background queue) -->
-    <div
-      v-if="showActivityStrip"
-      class="pt-3 border-t border-gray-100 dark:border-gray-700/70 space-y-2"
-    >
-      <div class="flex items-center justify-between gap-3 text-xs text-gray-600 dark:text-gray-300 tabular-nums">
-        <span class="truncate">
-          <template v-if="visual.isModelBusy.value">
-            {{ modelStatusMessage }}
-          </template>
-          <template v-else-if="visual.isPaused.value">
-            {{ t("channels.visualIndexingPaused", { pending: visual.pendingCount.value }) }}
-          </template>
-          <template v-else>
-            {{
-              t("channels.visualIndexingActive", {
-                processed: visual.processedCount.value,
-                pending: visual.pendingCount.value,
-              })
-            }}
-          </template>
-        </span>
-        <span class="font-mono font-medium text-teal-700 dark:text-teal-400 shrink-0">
-          {{ indexingProgressPercent }}%
-        </span>
-      </div>
-      <div class="w-full h-1.5 bg-gray-100 dark:bg-gray-900 rounded-full overflow-hidden">
-        <div
-          class="h-full bg-teal-600 dark:bg-teal-500 transition-all duration-200"
-          :style="{ width: `${indexingProgressPercent}%` }"
-        ></div>
-      </div>
-    </div>
-
-    <!-- Worker Error Notice (if any) -->
-    <div
-      v-if="visual.workerError.value"
-      class="flex items-start gap-2.5 px-4 py-3 rounded-2xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200/80 dark:border-rose-900/60 text-xs text-rose-700 dark:text-rose-300"
-    >
-      <AlertCircle class="w-4 h-4 shrink-0 mt-0.5" />
-      <span class="flex-1">{{ visual.workerError.value }}</span>
-      <button
-        type="button"
-        @click="visual.workerError.value = null"
-        class="p-0.5 hover:opacity-80 cursor-pointer"
-        :aria-label="t('common.close')"
-      >
-        <X class="w-3.5 h-3.5" />
-      </button>
-    </div>
-
-    <!-- Query Bar: Name Lookup + Upload Photo -->
-    <div class="flex flex-col md:flex-row items-stretch md:items-center gap-2.5">
-      <div class="relative flex items-center bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl px-4 py-2.5 focus-within:ring-2 focus-within:ring-teal-500/20 focus-within:border-teal-500 transition-colors flex-1 min-w-0">
-        <ScanSearch class="w-4 h-4 text-teal-600 dark:text-teal-400 mr-2.5 shrink-0" />
-        <input
-          v-model="queryInput"
-          type="text"
-          @keyup.enter="handleNameSearch"
-          :placeholder="t('channels.visualSearchPlaceholder')"
-          class="bg-transparent text-xs font-medium outline-none text-gray-900 dark:text-white placeholder-gray-400 w-full pr-2"
-        />
-        <button
-          v-if="queryInput"
-          type="button"
-          @click="queryInput = ''"
-          class="p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 rounded-lg transition-colors cursor-pointer shrink-0"
-          :title="t('channels.clearSearch')"
-        >
-          <X class="w-3.5 h-3.5" />
-        </button>
-      </div>
-
-      <div class="flex items-center gap-2 shrink-0">
-        <button
-          type="button"
-          @click="handleNameSearch"
-          :disabled="visual.isSearching.value || !queryInput.trim()"
-          class="flex-1 md:flex-none px-4 py-2.5 bg-teal-600 hover:bg-teal-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-2xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-        >
-          <Loader2 v-if="visual.isSearching.value" class="w-3.5 h-3.5 animate-spin shrink-0" />
+          <Loader2 v-if="isSearching" class="w-3.5 h-3.5 animate-spin shrink-0" />
           <Search v-else class="w-3.5 h-3.5 shrink-0" />
           <span>{{ t("channels.visualFindSimilarBtn") }}</span>
         </button>
-
-        <input
-          ref="fileInputRef"
-          type="file"
-          accept="image/*"
-          class="hidden"
-          @change="handleFileSelected"
-        />
-        <button
-          type="button"
-          @click="triggerFileDialog"
-          :disabled="visual.isSearching.value"
-          class="px-3.5 py-2.5 bg-gray-50 hover:bg-gray-100 dark:bg-gray-900 dark:hover:bg-gray-700/70 disabled:opacity-50 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-700 rounded-2xl text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-          :title="t('channels.visualUploadHint')"
-        >
-          <Upload class="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
-          <span>{{ t("channels.visualUploadPhoto") }}</span>
-        </button>
       </div>
+
+      <!-- Mode 2: Search by Text Prompt -->
+      <div v-else-if="searchMode === 'text'" class="space-y-2.5">
+        <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+          <div class="relative flex items-center bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl px-4 py-2.5 focus-within:ring-2 focus-within:ring-teal-500/20 focus-within:border-teal-500 transition-colors flex-1 min-w-0">
+            <Type class="w-4 h-4 text-teal-600 dark:text-teal-400 mr-2.5 shrink-0" />
+            <input
+              v-model="textPromptInput"
+              type="text"
+              @keyup.enter="runTextSearch()"
+              :placeholder="t('channels.visualTextPlaceholder')"
+              class="bg-transparent text-xs font-medium outline-none text-gray-900 dark:text-white placeholder-gray-400 w-full pr-2"
+            />
+            <button
+              v-if="textPromptInput"
+              type="button"
+              @click="textPromptInput = ''"
+              class="p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 rounded-lg transition-colors cursor-pointer shrink-0"
+              :title="t('channels.clearSearch')"
+              :aria-label="t('channels.clearSearch')"
+            >
+              <X class="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            @click="runTextSearch()"
+            :disabled="isSearching || !textPromptInput.trim()"
+            class="px-5 py-2.5 bg-teal-600 hover:bg-teal-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-2xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Loader2 v-if="isSearching" class="w-3.5 h-3.5 animate-spin shrink-0" />
+            <Search v-else class="w-3.5 h-3.5 shrink-0" />
+            <span>{{ t("channels.visualSearchTextBtn") }}</span>
+          </button>
+        </div>
+
+        <!-- Subtle Clickable Example Prompts -->
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-500 dark:text-gray-400">
+          <span>{{ t("channels.visualTryExamples") }}</span>
+          <button
+            v-for="example in sampleTextPrompts"
+            :key="example"
+            type="button"
+            @click="runTextSearch(example)"
+            :disabled="isSearching"
+            class="text-teal-700 dark:text-teal-400 hover:underline disabled:opacity-50 cursor-pointer whitespace-nowrap"
+          >
+            {{ example }}
+          </button>
+        </div>
+      </div>
+
+      <!-- Mode 3: Search by Uploading an Image File -->
+      <div v-else class="space-y-2">
+        <div
+          @click="triggerFileDialog"
+          role="button"
+          tabindex="0"
+          @keydown.enter.prevent="triggerFileDialog"
+          @keydown.space.prevent="triggerFileDialog"
+          :class="[
+            'flex flex-col sm:flex-row sm:items-center justify-between gap-4 px-4 py-3.5 rounded-2xl border border-dashed transition-colors cursor-pointer',
+            isDraggingFile
+              ? 'border-teal-500 bg-teal-50/50 dark:bg-teal-950/30'
+              : 'border-gray-300 dark:border-gray-600 bg-gray-50/70 dark:bg-gray-900/60 hover:border-teal-500/70',
+          ]"
+        >
+          <div class="flex items-center gap-3.5 min-w-0">
+            <div class="w-12 h-12 rounded-xl overflow-hidden border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 shrink-0 flex items-center justify-center">
+              <img
+                v-if="uploadedPreviewUrl"
+                :src="uploadedPreviewUrl"
+                :alt="uploadedFile?.name || t('channels.visualUploadedImage')"
+                class="w-full h-full object-cover"
+              />
+              <Upload v-else class="w-5 h-5 text-teal-600 dark:text-teal-400" />
+            </div>
+            <div class="min-w-0">
+              <p class="text-xs font-semibold text-gray-900 dark:text-white truncate">
+                {{ uploadedFile ? uploadedFile.name : t("channels.visualUploadDropTitle") }}
+              </p>
+              <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                <template v-if="uploadedFile">
+                  {{ formatFileSize(uploadedFile.size) }} · {{ t("channels.visualUploadReplaceHint") }}
+                </template>
+                <template v-else>
+                  {{ t("channels.visualUploadDropSubtitle") }}
+                </template>
+              </p>
+            </div>
+          </div>
+
+          <div class="flex items-center gap-2 shrink-0" @click.stop>
+            <button
+              type="button"
+              @click="triggerFileDialog"
+              :disabled="isSearching"
+              class="px-3.5 py-2 rounded-xl text-xs font-medium bg-white dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              {{ uploadedFile ? t("channels.visualChangeImage") : t("channels.visualUploadPhoto") }}
+            </button>
+            <button
+              v-if="uploadedFile"
+              type="button"
+              @click="runUploadSearch()"
+              :disabled="isSearching"
+              class="px-4 py-2 rounded-xl text-xs font-semibold bg-teal-600 hover:bg-teal-700 disabled:opacity-50 text-white flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Loader2 v-if="isSearching" class="w-3.5 h-3.5 animate-spin shrink-0" />
+              <Search v-else class="w-3.5 h-3.5 shrink-0" />
+              <span>{{ t("channels.visualFindSimilarBtn") }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Hidden File Input (always available for upload mode & quick picker) -->
+      <input
+        ref="fileInputRef"
+        type="file"
+        accept="image/jpeg,image/png,image/webp,image/gif"
+        class="hidden"
+        @change="handleFileSelected"
+      />
     </div>
 
     <!-- Filter & View Controls Bar -->
     <div class="flex flex-wrap items-center justify-between gap-4 border-t border-gray-100 dark:border-gray-700/70 pt-4">
-      <div class="flex flex-wrap items-center gap-4">
-        <!-- Scope Segmented Control -->
-        <div class="inline-flex items-center gap-1 bg-gray-100/90 dark:bg-gray-900 p-1 rounded-xl border border-gray-200/70 dark:border-gray-700">
-          <button
-            type="button"
-            @click="scope = 'all'"
-            :class="[
-              'px-3 py-1 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0',
-              scope === 'all'
-                ? 'bg-white dark:bg-gray-800 text-gray-900 dark:text-white shadow-xs'
-                : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200',
-            ]"
+      <div class="flex flex-wrap items-center gap-x-4 gap-y-2.5">
+        <!-- Topic Filter -->
+        <label class="flex items-center gap-2 text-xs text-gray-600 dark:text-gray-300">
+          <span class="whitespace-nowrap shrink-0">{{ t("channels.visualTopicFilter") }}</span>
+          <select
+            v-model="selectedTopic"
+            class="bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-xl px-2.5 py-1 text-xs font-medium text-gray-900 dark:text-white outline-none focus:border-teal-500 cursor-pointer"
           >
-            {{ t("channels.visualScopeAll") }}
-          </button>
-          <button
-            type="button"
-            @click="scope = 'channel'"
-            :class="[
-              'px-3 py-1 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0',
-              scope === 'channel'
-                ? 'bg-white dark:bg-gray-800 text-gray-900 dark:text-white shadow-xs'
-                : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200',
-            ]"
-          >
-            {{ t("channels.channels") }}
-          </button>
-          <button
-            type="button"
-            @click="scope = 'user'"
-            :class="[
-              'px-3 py-1 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0',
-              scope === 'user'
-                ? 'bg-white dark:bg-gray-800 text-gray-900 dark:text-white shadow-xs'
-                : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200',
-            ]"
-          >
-            {{ t("channels.users") }}
-          </button>
-        </div>
+            <option value="">{{ t("channels.visualAllTopics") }}</option>
+            <option v-for="topic in PROFILE_VISUAL_TOPICS" :key="topic" :value="topic">
+              {{ formatVisualTopicLabel(topic) }}
+            </option>
+          </select>
+        </label>
 
-        <!-- Similarity Threshold Slider -->
-        <label class="flex items-center gap-2.5 text-xs text-gray-600 dark:text-gray-300 select-none">
+        <!-- Region Filter -->
+        <label class="flex items-center gap-2 text-xs text-gray-600 dark:text-gray-300">
+          <span class="whitespace-nowrap shrink-0">{{ t("channels.visualRegionFilter") }}</span>
+          <select
+            v-model="selectedRegion"
+            class="bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-xl px-2.5 py-1 text-xs font-medium text-gray-900 dark:text-white outline-none focus:border-teal-500 cursor-pointer"
+          >
+            <option value="">{{ t("channels.visualAllRegions") }}</option>
+            <option v-for="region in PROFILE_VISUAL_REGIONS" :key="region" :value="region">
+              {{ formatVisualRegionLabel(region) }}
+            </option>
+          </select>
+        </label>
+
+        <!-- Min Similarity Threshold Slider -->
+        <label class="flex items-center gap-2 text-xs text-gray-600 dark:text-gray-300 select-none">
           <span class="whitespace-nowrap shrink-0">{{ t("channels.visualThreshold") }}</span>
           <input
-            v-model.number="thresholdPercent"
+            v-model.number="minSimilarityPercent"
             type="range"
-            min="35"
-            max="95"
+            min="0"
+            :max="sliderMaxPercent"
             step="1"
-            class="w-28 sm:w-32 accent-teal-600 cursor-pointer"
+            class="w-24 sm:w-28 accent-teal-600 cursor-pointer"
           />
           <span class="font-mono font-semibold text-gray-900 dark:text-white tabular-nums w-10 text-right shrink-0">
-            {{ thresholdPercent }}%
+            {{ minSimilarityPercent === 0 ? t("channels.visualThresholdAny") : `${minSimilarityPercent}%` }}
           </span>
         </label>
 
@@ -665,6 +962,15 @@ defineExpose({
             <option v-for="k in topKOptions" :key="k" :value="k">{{ k }}</option>
           </select>
         </label>
+
+        <button
+          v-if="hasActiveFilters"
+          type="button"
+          @click="resetFilters"
+          class="text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline cursor-pointer whitespace-nowrap shrink-0"
+        >
+          {{ t("channels.visualResetFilters") }}
+        </button>
       </div>
 
       <!-- Card / List View Switcher -->
@@ -700,41 +1006,61 @@ defineExpose({
       </div>
     </div>
 
-    <!-- Active Query Subject Preview Bar -->
+    <!-- Active Query Subject Summary Strip -->
     <div
-      v-if="visual.activeQuery.value"
+      v-if="activeQuery"
       class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-4 border-t border-gray-100 dark:border-gray-700/70"
     >
       <div class="flex items-center gap-3.5 min-w-0">
-        <div class="w-12 h-12 rounded-2xl overflow-hidden border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-900 shrink-0 flex items-center justify-center">
+        <div
+          v-if="activeQuery.mode !== 'text'"
+          class="w-12 h-12 rounded-2xl overflow-hidden border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-900 shrink-0 flex items-center justify-center"
+        >
           <img
-            v-if="visual.activeQuery.value.previewUrl && !queryImageFailed"
-            :src="visual.activeQuery.value.previewUrl"
-            :alt="visual.activeQuery.value.label"
+            v-if="activeQuery.previewUrl && !queryImageFailed"
+            :src="activeQuery.previewUrl"
+            :alt="activeQuery.label"
             referrerPolicy="no-referrer"
             @error="handleQueryImageError($event)"
             class="w-full h-full object-cover"
           />
           <ImageIcon v-else class="w-5 h-5 text-gray-400" />
         </div>
+        <div
+          v-else
+          class="w-10 h-10 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 shrink-0 flex items-center justify-center"
+        >
+          <Type class="w-4 h-4 text-teal-600 dark:text-teal-400" />
+        </div>
+
         <div class="min-w-0">
           <div class="text-xs font-semibold text-gray-900 dark:text-white truncate">
-            {{ visual.activeQuery.value.label }}
+            {{ activeQuery.label }}
           </div>
-          <div class="flex flex-wrap items-center gap-2 text-xs text-gray-500 dark:text-gray-400 tabular-nums mt-0.5">
-            <span v-if="visual.activeQuery.value.sublabel" class="truncate">
-              {{ visual.activeQuery.value.sublabel }}
+          <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-gray-500 dark:text-gray-400 tabular-nums mt-0.5">
+            <span v-if="activeQuery.sublabel" class="truncate">
+              {{ activeQuery.sublabel }}
             </span>
-            <template v-if="visual.hasSearched.value && !visual.isSearching.value && !formattedQueryError">
+            <template v-if="activeQuery.onTheFly">
+              <span aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
+              <span class="text-teal-700 dark:text-teal-400 font-medium">
+                {{ t("channels.visualIndexedOnTheFly") }}
+              </span>
+            </template>
+            <template v-if="hasSearched && !isSearching && !queryError">
               <span aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
               <span>
                 {{
                   t("channels.visualMatchesSummary", {
-                    matches: visual.results.value.length,
-                    scanned: visual.scannedCount.value,
+                    matches: results.length.toLocaleString(),
+                    scanned: (activeQuery.indexedCount ?? indexedCountDisplay).toLocaleString(),
                   })
                 }}
               </span>
+              <template v-if="activeQuery.totalMs != null">
+                <span aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
+                <span class="font-mono">{{ formatLatency(activeQuery.totalMs) }}</span>
+              </template>
             </template>
           </div>
         </div>
@@ -742,7 +1068,7 @@ defineExpose({
 
       <button
         type="button"
-        @click="visual.clearQuery()"
+        @click="clearSearch"
         class="self-start sm:self-center inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-medium text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white hover:bg-gray-100 dark:hover:bg-gray-700/60 transition-colors cursor-pointer whitespace-nowrap shrink-0"
       >
         <X class="w-3.5 h-3.5 shrink-0" />
@@ -751,14 +1077,10 @@ defineExpose({
     </div>
 
     <!-- Loading Skeleton State -->
-    <div v-if="visual.isSearching.value" class="space-y-3 pt-2">
+    <div v-if="isSearching" class="space-y-3 pt-2">
       <div class="flex items-center gap-2 text-xs text-teal-700 dark:text-teal-400 font-medium">
         <Loader2 class="w-4 h-4 animate-spin shrink-0" />
-        <span>{{
-          visual.isModelBusy.value && modelStatusMessage
-            ? modelStatusMessage
-            : t("channels.visualComputingQuery")
-        }}</span>
+        <span>{{ t("channels.visualComputingQuery") }}</span>
       </div>
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div
@@ -767,13 +1089,13 @@ defineExpose({
           class="p-4 rounded-2xl border border-gray-200/70 dark:border-gray-700/70 space-y-3 animate-pulse"
         >
           <div class="flex items-center gap-3">
-            <div class="w-11 h-11 rounded-xl bg-gray-200 dark:bg-gray-700 shrink-0"></div>
+            <div class="w-12 h-12 rounded-2xl bg-gray-200 dark:bg-gray-700 shrink-0"></div>
             <div class="flex-1 space-y-1.5">
               <div class="h-3 bg-gray-200 dark:bg-gray-700 rounded w-3/4"></div>
               <div class="h-2.5 bg-gray-100 dark:bg-gray-700/60 rounded w-1/2"></div>
             </div>
           </div>
-          <div class="h-2.5 bg-gray-100 dark:bg-gray-700/60 rounded w-full"></div>
+          <div class="h-2 bg-gray-100 dark:bg-gray-700/60 rounded w-full"></div>
           <div class="h-2.5 bg-gray-100 dark:bg-gray-700/60 rounded w-2/3"></div>
         </div>
       </div>
@@ -781,42 +1103,30 @@ defineExpose({
 
     <!-- Query Error State -->
     <div
-      v-else-if="formattedQueryError"
-      class="flex items-start gap-3 p-4 rounded-2xl bg-rose-50/70 dark:bg-rose-950/25 border border-rose-200/70 dark:border-rose-900/50 text-xs text-rose-700 dark:text-rose-300"
+      v-else-if="queryError"
+      class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-2xl bg-rose-50/70 dark:bg-rose-950/25 border border-rose-200/70 dark:border-rose-900/50 text-xs text-rose-700 dark:text-rose-300"
     >
-      <AlertCircle class="w-4 h-4 shrink-0 mt-0.5" />
-      <div class="space-y-1">
-        <p class="font-semibold">{{ t("channels.visualSearchErrorTitle") }}</p>
-        <p class="text-rose-600/90 dark:text-rose-300/90 leading-relaxed">{{ formattedQueryError }}</p>
-      </div>
-    </div>
-
-    <!-- Empty Local Index Prompt (when 0 vectors indexed and not currently searching) -->
-    <div
-      v-else-if="visual.indexedTotal.value === 0 && !visual.isIndexing.value && !visual.isModelBusy.value"
-      class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-4 px-4 rounded-2xl bg-gray-50/80 dark:bg-gray-900/50 border border-gray-200/70 dark:border-gray-700/70"
-    >
-      <div class="space-y-0.5">
-        <p class="text-xs font-semibold text-gray-800 dark:text-gray-200">
-          {{ t("channels.visualEmptyIndexTitle") }}
-        </p>
-        <p class="text-xs text-gray-500 dark:text-gray-400">
-          {{ t("channels.visualEmptyIndexSubtitle") }}
-        </p>
+      <div class="flex items-start gap-2.5 min-w-0">
+        <AlertCircle class="w-4 h-4 shrink-0 mt-0.5" />
+        <div class="space-y-0.5 min-w-0">
+          <p class="font-semibold">{{ t("channels.visualSearchErrorTitle") }}</p>
+          <p class="text-rose-600/90 dark:text-rose-300/90 leading-relaxed break-words">
+            {{ queryError }}
+          </p>
+        </div>
       </div>
       <button
-        v-if="(props.loadedProfilesCount || 0) > 0"
         type="button"
-        @click="emit('index-loaded-batch')"
-        class="self-start sm:self-center px-3.5 py-2 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
+        @click="rerunActiveSearch"
+        class="self-start sm:self-center px-3 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-gray-800 hover:bg-rose-100/70 dark:hover:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
       >
-        {{ t("channels.visualIndexCurrentBatch", { count: props.loadedProfilesCount }) }}
+        {{ t("channels.visualRetry") }}
       </button>
     </div>
 
     <!-- No Matches State -->
     <div
-      v-else-if="visual.hasSearched.value && visual.results.value.length === 0"
+      v-else-if="hasSearched && results.length === 0"
       class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-5 px-4 rounded-2xl bg-gray-50/80 dark:bg-gray-900/50 border border-gray-200/70 dark:border-gray-700/70"
     >
       <div class="space-y-0.5">
@@ -824,33 +1134,36 @@ defineExpose({
           {{ t("channels.visualNoMatchesTitle") }}
         </p>
         <p class="text-xs text-gray-500 dark:text-gray-400">
-          {{ t("channels.visualNoMatchesSubtitle", { threshold: thresholdPercent }) }}
+          {{
+            hasActiveFilters
+              ? t("channels.visualNoMatchesFiltered")
+              : t("channels.visualNoMatchesGeneric")
+          }}
         </p>
       </div>
       <button
-        v-if="thresholdPercent > 40"
+        v-if="hasActiveFilters"
         type="button"
-        @click="handleLowerThreshold"
+        @click="resetFilters"
         class="self-start sm:self-center px-3.5 py-2 bg-white dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-800 dark:text-gray-200 border border-gray-200 dark:border-gray-700 rounded-xl text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
       >
-        {{ t("channels.visualLowerThreshold") }}
+        {{ t("channels.visualResetFilters") }}
       </button>
     </div>
 
     <!-- Populated Results: Card View -->
     <div
-      v-else-if="visual.results.value.length > 0 && viewMode === 'card'"
+      v-else-if="results.length > 0 && viewMode === 'card'"
       class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 pt-1"
     >
       <article
-        v-for="match in visual.results.value"
-        :key="match.recordId"
+        v-for="hit in results"
+        :key="hit.channel_key_lower || hit.channel_key"
         class="group relative flex flex-col justify-between p-4 rounded-2xl border border-gray-200/80 dark:border-gray-700/80 bg-gray-50/40 dark:bg-gray-900/35 hover:border-teal-500/40 transition-colors"
       >
         <MemoryQuickToggle
-          v-if="match.entityType === 'channel'"
           item-type="channel"
-          :channel="match.metadata"
+          :channel="buildMemoryChannelPayload(hit)"
           source-tab="explorer"
           offset-class="top-3 right-3"
         />
@@ -860,46 +1173,37 @@ defineExpose({
           <div class="flex items-start gap-3 pr-7">
             <div class="relative shrink-0 w-12 h-12 rounded-2xl overflow-hidden border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-900 flex items-center justify-center">
               <img
-                v-if="match.photoUrl && !failedImageKeys[match.recordId]"
-                :src="match.photoUrl"
-                :alt="getDisplayTitle(match.metadata)"
+                v-if="!failedImageKeys[hit.channel_key]"
+                :src="getHitAvatarUrl(hit)"
+                :alt="getHitTitle(hit)"
                 referrerPolicy="no-referrer"
-                @error="handleMatchImageError($event, match.recordId)"
+                @error="handleMatchImageError($event, hit.channel_key)"
                 class="w-full h-full object-cover"
               />
               <span
                 v-else
                 class="text-sm font-semibold text-gray-500 dark:text-gray-400 select-none"
               >
-                {{ getDisplayInitial(getDisplayTitle(match.metadata)) }}
+                {{ getDisplayInitial(getHitTitle(hit)) }}
               </span>
             </div>
 
             <div class="min-w-0 flex-1">
               <h4
                 class="text-xs font-semibold text-gray-900 dark:text-white truncate"
-                :title="getDisplayTitle(match.metadata)"
+                :title="getHitTitle(hit)"
               >
-                {{ getDisplayTitle(match.metadata) }}
+                {{ getHitTitle(hit) }}
               </h4>
               <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-gray-500 dark:text-gray-400 mt-0.5">
-                <span v-if="match.metadata.username" class="truncate max-w-[140px]">
-                  @{{ match.metadata.username }}
-                </span>
-                <span v-if="match.metadata.username" aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
-                <span>{{
-                  match.entityType === "channel"
-                    ? t("channels.visualTypeChannel")
-                    : match.metadata.bot
-                      ? t("channels.bot")
-                      : t("channels.user")
-                }}</span>
-              </div>
-              <div
-                v-if="match.metadata.id"
-                class="text-[11px] font-mono text-gray-400 dark:text-gray-500 tabular-nums mt-0.5 truncate"
-              >
-                ID {{ match.metadata.id }}
+                <span class="truncate max-w-[150px]">@{{ hit.channel_key }}</span>
+                <template v-if="hit.exact_clone">
+                  <span aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
+                  <span class="inline-flex items-center gap-0.5 font-semibold text-amber-700 dark:text-amber-400 whitespace-nowrap">
+                    <CopyCheck class="w-3 h-3 shrink-0" />
+                    <span>{{ t("channels.visualExactClone") }}</span>
+                  </span>
+                </template>
               </div>
             </div>
           </div>
@@ -908,77 +1212,52 @@ defineExpose({
           <div class="space-y-1">
             <div class="flex items-center justify-between text-[11px] tabular-nums">
               <span class="text-gray-500 dark:text-gray-400">{{ t("channels.visualSimilarityScore") }}</span>
-              <span :class="['font-mono font-semibold', scoreTextClass(match.score)]">
-                {{ formatScorePercent(match.score) }}
+              <span :class="['font-mono font-semibold', scoreTextClass(hit.similarity)]">
+                {{ formatScorePercent(hit.similarity) }}
               </span>
             </div>
             <div class="w-full h-1 bg-gray-200/80 dark:bg-gray-700/80 rounded-full overflow-hidden">
               <div
-                :class="['h-full rounded-full', scoreBarClass(match.score)]"
-                :style="{ width: scoreBarWidth(match.score) }"
+                :class="['h-full rounded-full', scoreBarClass(hit.similarity)]"
+                :style="{ width: scoreBarWidth(hit.similarity) }"
               ></div>
             </div>
           </div>
 
-          <!-- Description -->
-          <p
-            v-if="match.metadata.description || match.metadata.about"
-            class="text-xs text-gray-600 dark:text-gray-300 leading-relaxed line-clamp-2 break-words"
-          >
-            {{ match.metadata.description || match.metadata.about }}
-          </p>
-
           <!-- Clean Unboxed Metadata Line -->
-          <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-gray-500 dark:text-gray-400 tabular-nums">
-            <span v-if="match.metadata.members || match.metadata.participants_count">
-              {{ formatCompactCount(match.metadata.members || match.metadata.participants_count) }} {{ t("channels.members") }}
-            </span>
-            <span
-              v-if="(match.metadata.members || match.metadata.participants_count) && match.metadata.photos"
-              aria-hidden="true"
-              class="text-gray-300 dark:text-gray-600"
-            >·</span>
-            <span v-if="match.metadata.photos">
-              {{ formatCompactCount(match.metadata.photos) }} {{ t("channels.photos") }}
-            </span>
-            <span
-              v-if="(match.metadata.members || match.metadata.participants_count || match.metadata.photos) && match.metadata.cdnNumber"
-              aria-hidden="true"
-              class="text-gray-300 dark:text-gray-600"
-            >·</span>
-            <span v-if="match.metadata.cdnNumber" class="font-mono">
-              DC {{ match.metadata.cdnNumber }}
-            </span>
-            <span v-if="getStatusText(match.metadata)" class="truncate max-w-full">
-              {{ getStatusText(match.metadata) }}
-            </span>
+          <div
+            v-if="buildHitMetadataSegments(hit).length > 0"
+            class="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] text-gray-500 dark:text-gray-400 tabular-nums leading-relaxed"
+          >
+            <template v-for="(seg, idx) in buildHitMetadataSegments(hit)" :key="`${hit.channel_key}-seg-${idx}`">
+              <span v-if="idx > 0" aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
+              <span class="truncate max-w-full">{{ seg }}</span>
+            </template>
           </div>
         </div>
 
         <!-- Card Actions -->
-        <div class="flex items-center gap-2 mt-4 pt-3 border-t border-gray-200/70 dark:border-gray-700/60">
+        <div class="flex items-center gap-1.5 mt-4 pt-3 border-t border-gray-200/70 dark:border-gray-700/60">
           <button
-            v-if="match.entityType === 'channel'"
             type="button"
-            @click="handleOpenExplorer(match)"
-            class="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-gray-800 hover:bg-teal-600 text-teal-700 dark:text-teal-400 hover:text-white border border-gray-200 dark:border-gray-700 hover:border-transparent transition-colors cursor-pointer whitespace-nowrap"
+            @click="handleOpenExplorer(hit)"
+            class="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-gray-800 hover:bg-teal-600 text-teal-700 dark:text-teal-400 hover:text-white border border-gray-200 dark:border-gray-700 hover:border-transparent transition-colors cursor-pointer whitespace-nowrap"
           >
             <span>{{ t("channels.archive") }}</span>
             <ExternalLink class="w-3 h-3 shrink-0" />
           </button>
+
           <button
-            v-else
             type="button"
-            @click="handleInspectProfile(match)"
-            class="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-gray-800 hover:bg-teal-600 text-teal-700 dark:text-teal-400 hover:text-white border border-gray-200 dark:border-gray-700 hover:border-transparent transition-colors cursor-pointer whitespace-nowrap"
+            @click="handleInspectProfile(hit)"
+            class="inline-flex items-center justify-center px-2.5 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
-            <User class="w-3 h-3 shrink-0" />
-            <span>{{ t("channels.visualInspect") }}</span>
+            {{ t("channels.visualInspect") }}
           </button>
 
           <button
             type="button"
-            @click="handleFindSimilarFromMatch(match)"
+            @click="handleFindSimilarFromHit(hit)"
             class="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
             :title="t('channels.visualFindSimilarAction')"
           >
@@ -991,116 +1270,98 @@ defineExpose({
 
     <!-- Populated Results: List View -->
     <div
-      v-else-if="visual.results.value.length > 0 && viewMode === 'list'"
+      v-else-if="results.length > 0 && viewMode === 'list'"
       class="border border-gray-200/80 dark:border-gray-700/80 rounded-2xl divide-y divide-gray-100 dark:divide-gray-700/70 overflow-hidden"
     >
       <div
-        v-for="match in visual.results.value"
-        :key="match.recordId"
+        v-for="hit in results"
+        :key="hit.channel_key_lower || hit.channel_key"
         class="group relative flex flex-col md:flex-row md:items-center justify-between gap-3 px-4 py-3 bg-white dark:bg-gray-800 hover:bg-gray-50/80 dark:hover:bg-gray-750/60 transition-colors"
       >
         <!-- Left: Avatar + Identity -->
         <div class="flex items-center gap-3 min-w-[210px] md:w-64 shrink-0">
           <div class="w-10 h-10 rounded-xl overflow-hidden border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-900 shrink-0 flex items-center justify-center">
             <img
-              v-if="match.photoUrl && !failedImageKeys[match.recordId]"
-              :src="match.photoUrl"
-              :alt="getDisplayTitle(match.metadata)"
+              v-if="!failedImageKeys[hit.channel_key]"
+              :src="getHitAvatarUrl(hit)"
+              :alt="getHitTitle(hit)"
               referrerPolicy="no-referrer"
-              @error="handleMatchImageError($event, match.recordId)"
+              @error="handleMatchImageError($event, hit.channel_key)"
               class="w-full h-full object-cover"
             />
             <span v-else class="text-xs font-semibold text-gray-500 dark:text-gray-400">
-              {{ getDisplayInitial(getDisplayTitle(match.metadata)) }}
+              {{ getDisplayInitial(getHitTitle(hit)) }}
             </span>
           </div>
           <div class="min-w-0 flex-1">
             <div class="text-xs font-semibold text-gray-900 dark:text-white truncate">
-              {{ getDisplayTitle(match.metadata) }}
+              {{ getHitTitle(hit) }}
             </div>
             <div class="flex items-center gap-1.5 text-[11px] text-gray-500 dark:text-gray-400 truncate mt-0.5">
-              <Hash v-if="match.entityType === 'channel'" class="w-3 h-3 text-teal-600 dark:text-teal-400 shrink-0" />
-              <User v-else class="w-3 h-3 text-gray-400 shrink-0" />
-              <span v-if="match.metadata.username" class="truncate">@{{ match.metadata.username }}</span>
-              <span v-else class="font-mono tabular-nums">ID {{ match.metadata.id || match.entityKey }}</span>
+              <Hash class="w-3 h-3 text-teal-600 dark:text-teal-400 shrink-0" />
+              <span class="truncate">@{{ hit.channel_key }}</span>
             </div>
           </div>
         </div>
 
-        <!-- Middle: Description & Unboxed Metrics -->
-        <div class="flex-1 min-w-0 space-y-1">
-          <p
-            v-if="match.metadata.description || match.metadata.about"
-            class="text-xs text-gray-600 dark:text-gray-300 truncate"
-            :title="match.metadata.description || match.metadata.about"
-          >
-            {{ match.metadata.description || match.metadata.about }}
-          </p>
-          <div class="flex flex-wrap items-center gap-2 text-[11px] text-gray-400 dark:text-gray-500 tabular-nums">
-            <span>{{
-              match.entityType === "channel"
-                ? t("channels.visualTypeChannel")
-                : match.metadata.bot
-                  ? t("channels.bot")
-                  : t("channels.user")
-            }}</span>
-            <template v-if="match.metadata.members || match.metadata.participants_count">
-              <span aria-hidden="true">·</span>
-              <span class="inline-flex items-center gap-1">
-                <Users class="w-3 h-3 shrink-0" />
-                {{ formatCompactCount(match.metadata.members || match.metadata.participants_count) }}
-              </span>
+        <!-- Middle: Clean Unboxed Metadata -->
+        <div class="flex-1 min-w-0">
+          <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-gray-500 dark:text-gray-400 tabular-nums">
+            <span
+              v-if="hit.exact_clone"
+              class="inline-flex items-center gap-1 font-semibold text-amber-700 dark:text-amber-400 whitespace-nowrap"
+            >
+              <CopyCheck class="w-3 h-3 shrink-0" />
+              <span>{{ t("channels.visualExactClone") }}</span>
+            </span>
+            <template v-for="(seg, idx) in buildHitMetadataSegments(hit)" :key="`${hit.channel_key}-list-seg-${idx}`">
+              <span v-if="idx > 0 || hit.exact_clone" aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
+              <span class="truncate max-w-full">{{ seg }}</span>
             </template>
-            <template v-if="match.metadata.cdnNumber">
-              <span aria-hidden="true">·</span>
-              <span class="font-mono">DC {{ match.metadata.cdnNumber }}</span>
-            </template>
-            <template v-if="match.metadata.id">
-              <span aria-hidden="true">·</span>
-              <span class="font-mono">ID {{ match.metadata.id }}</span>
-            </template>
+            <span v-if="!hit.exact_clone && buildHitMetadataSegments(hit).length === 0" class="text-gray-400 dark:text-gray-500">
+              {{ hit.channel_url || `https://t.me/s/${hit.channel_key}` }}
+            </span>
           </div>
         </div>
 
         <!-- Right: Tabular Match Score + Actions -->
         <div class="flex items-center justify-between md:justify-end gap-3 shrink-0 pt-2 md:pt-0 border-t md:border-t-0 border-gray-100 dark:border-gray-700/60">
           <div class="w-24 space-y-1 shrink-0">
-            <div :class="['text-xs font-mono font-semibold text-right tabular-nums', scoreTextClass(match.score)]">
-              {{ formatScorePercent(match.score) }}
+            <div :class="['text-xs font-mono font-semibold text-right tabular-nums', scoreTextClass(hit.similarity)]">
+              {{ formatScorePercent(hit.similarity) }}
             </div>
             <div class="w-full h-1 bg-gray-200 dark:bg-gray-700 rounded-full overflow-hidden">
               <div
-                :class="['h-full rounded-full', scoreBarClass(match.score)]"
-                :style="{ width: scoreBarWidth(match.score) }"
+                :class="['h-full rounded-full', scoreBarClass(hit.similarity)]"
+                :style="{ width: scoreBarWidth(hit.similarity) }"
               ></div>
             </div>
           </div>
 
           <div class="flex items-center gap-1.5 shrink-0">
             <button
-              v-if="match.entityType === 'channel'"
               type="button"
-              @click="handleOpenExplorer(match)"
+              @click="handleOpenExplorer(hit)"
               class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-gray-50 dark:bg-gray-900 hover:bg-teal-600 text-teal-700 dark:text-teal-400 hover:text-white border border-gray-200 dark:border-gray-700 hover:border-transparent transition-colors cursor-pointer whitespace-nowrap"
             >
               <span>{{ t("channels.archive") }}</span>
               <ExternalLink class="w-3 h-3 shrink-0" />
             </button>
             <button
-              v-else
               type="button"
-              @click="handleInspectProfile(match)"
-              class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-gray-50 dark:bg-gray-900 hover:bg-teal-600 text-teal-700 dark:text-teal-400 hover:text-white border border-gray-200 dark:border-gray-700 hover:border-transparent transition-colors cursor-pointer whitespace-nowrap"
+              @click="handleInspectProfile(hit)"
+              class="inline-flex items-center px-2.5 py-1.5 rounded-xl text-xs font-medium bg-gray-50 dark:bg-gray-900 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-700 transition-colors cursor-pointer whitespace-nowrap"
             >
-              <span>{{ t("channels.visualInspect") }}</span>
+              {{ t("channels.visualInspect") }}
             </button>
             <button
               type="button"
-              @click="handleFindSimilarFromMatch(match)"
-              class="p-1.5 rounded-xl bg-gray-50 dark:bg-gray-900 hover:bg-gray-100 dark:hover:bg-gray-700 text-teal-600 dark:text-teal-400 border border-gray-200 dark:border-gray-700 transition-colors cursor-pointer shrink-0"
+              @click="handleFindSimilarFromHit(hit)"
+              class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-gray-50 dark:bg-gray-900 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-700 transition-colors cursor-pointer whitespace-nowrap"
               :title="t('channels.visualFindSimilarAction')"
             >
-              <ScanSearch class="w-3.5 h-3.5" />
+              <ScanSearch class="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
+              <span>{{ t("channels.visualSimilarShort") }}</span>
             </button>
           </div>
         </div>

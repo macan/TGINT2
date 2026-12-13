@@ -212,7 +212,6 @@ import ComputeWorkersDrawer from "./components/ComputeWorkersDrawer.vue";
 import { useTrendingAlerts } from "./composables/useTrendingAlerts";
 import type { TrendingSpikeAlert } from "./utils/trendingSpikeEngine";
 import VisualSimilaritySearchWidget from "./components/channels/VisualSimilaritySearchWidget.vue";
-import { useVisualProfileSearch } from "./composables/useVisualProfileSearch";
 import {
   useComputeWorkers,
   isWorkerAutoStartAllowed,
@@ -2207,10 +2206,6 @@ const fetchTelegramUser = async () => {
         }
 
         telegramUser.value = userData;
-        visualProfileSearch.enqueueProfilesForVisualIndexing(
-            [userData],
-            userData.isChannel ? "channel" : "user"
-        );
 
         if (!lookupUserHistory.value.includes(username)) {
             lookupUserHistory.value.unshift(username);
@@ -9986,7 +9981,6 @@ const computedFlag = computed(() => {
     return getFlagEmoji(countryCode);
 });
 
-const visualProfileSearch = useVisualProfileSearch();
 const visualSimilarityWidgetRef = ref<InstanceType<typeof VisualSimilaritySearchWidget> | null>(null);
 
 const handleVisualFindSimilar = (profile: any, entityType: "channel" | "user") => {
@@ -9999,21 +9993,12 @@ const handleVisualInspectProfile = (handle: string) => {
     void fetchTelegramUser();
 };
 
-const handleVisualIndexLoadedBatch = () => {
-    if (!channels.value.length) return;
-    if (visualProfileSearch.isPaused.value) {
-        visualProfileSearch.resumeIndexing();
-    }
-    visualProfileSearch.enqueueProfilesForVisualIndexing(channels.value, activeChannelOrUser.value);
-};
-
 const fetchChannels = async (forceFetch: boolean = false) => {
     const cacheKey = 'telegram' + activeChannelOrUser.value;
     if (!forceFetch) {
         const cached = await loadMigratedJsonItem<any[]>(cacheKey);
         if (Array.isArray(cached) && cached.length > 0) {
             channels.value = cached;
-            visualProfileSearch.enqueueProfilesForVisualIndexing(cached, activeChannelOrUser.value);
             return;
         }
     }
@@ -10060,7 +10045,6 @@ const fetchChannels = async (forceFetch: boolean = false) => {
             const results = await Promise.all(channelPromises);
             channels.value = results;
             void saveMigratedJsonItem(cacheKey, results);
-            visualProfileSearch.enqueueProfilesForVisualIndexing(results, activeChannelOrUser.value);
         }
     } catch (e) {
         console.error(e);
@@ -10107,7 +10091,6 @@ const handleLangFetch = async () => {
             });
             const langResults = await Promise.all(channelPromises);
             channels.value = langResults;
-            visualProfileSearch.enqueueProfilesForVisualIndexing(langResults, "channel");
         } else {
             channels.value = [];
         }
@@ -17850,7 +17833,6 @@ const handleChannelSearch = async () => {
   try {
     const results = await channelFulltextSearch(channelSearchQuery.value.trim(), 50);
     channels.value = results;
-    visualProfileSearch.enqueueProfilesForVisualIndexing(results, "channel");
   } catch (e) {
     console.error("Failed to perform channel search", e);
   } finally {
@@ -22046,13 +22028,11 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- Visual Profile Similarity Search Widget (SigLIP Local Embeddings) -->
+        <!-- Channel Profile Visual Search Widget (Server SigLIP ANN API) -->
         <VisualSimilaritySearchWidget
           ref="visualSimilarityWidgetRef"
-          :loaded-profiles-count="channels.length"
           @open-explorer="({ handle, channel }) => jumpToExplorerFromChannel(handle, channel)"
           @inspect-profile="handleVisualInspectProfile"
-          @index-loaded-batch="handleVisualIndexLoadedBatch"
         />
 
         <!-- Control Bar Card -->

@@ -293,7 +293,6 @@ const tabFilterOptions = computed<
   Array<{ id: "all" | ComputeWorkerTab; label: string; activeCount: number }>
 >(() => [
   { id: "all", label: t("computeManager.tabAll"), activeCount: activeWorkerCount.value },
-  { id: "channel", label: t("nav.channel"), activeCount: countActiveForTab("channel") },
   { id: "explorer", label: t("nav.explorer"), activeCount: countActiveForTab("explorer") },
   { id: "listen", label: t("nav.listen"), activeCount: countActiveForTab("listen") },
   { id: "types", label: t("nav.types"), activeCount: countActiveForTab("types") },
