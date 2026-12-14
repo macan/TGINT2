@@ -112,6 +112,7 @@ export default {
     profilePhoto: "Фото профиля",
     closeDossier: "Закрыть досье",
     biographyDesk: "Панель Биографии",
+    subscriberCount: "Подписчики",
     uniqueNodeId: "Уникальный ID Узла",
     localeProfile: "Языковой Профиль",
     globalDefault: "Глобальный (По умолчанию)",

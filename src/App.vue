@@ -10049,10 +10049,23 @@ const computedFlag = computed(() => {
 });
 
 const visualSimilarityWidgetRef = ref<InstanceType<typeof VisualSimilaritySearchWidget> | null>(null);
+const stickyNavHeaderRef = ref<HTMLElement | null>(null);
 const identityLookupSectionRef = ref<HTMLElement | null>(null);
 const identityLookupResultRef = ref<HTMLElement | null>(null);
 const identityResultHighlighted = ref(false);
 let identityHighlightTimer: ReturnType<typeof setTimeout> | null = null;
+
+const getStickyNavClearance = (): number => {
+    const headerHeight = stickyNavHeaderRef.value?.getBoundingClientRect().height ?? 76;
+    return Math.ceil(headerHeight) + 20;
+};
+
+const scrollElementBelowStickyHeader = (el: HTMLElement | null) => {
+    if (!el) return;
+    const clearance = getStickyNavClearance();
+    const targetTop = Math.max(0, window.scrollY + el.getBoundingClientRect().top - clearance);
+    window.scrollTo({ top: targetTop, behavior: "smooth" });
+};
 
 const triggerIdentityResultHighlight = () => {
     identityResultHighlighted.value = true;
@@ -10078,17 +10091,18 @@ const handleVisualInspectProfile = async (handle: string) => {
     const lookupPromise = fetchTelegramUser();
 
     await nextTick();
-    identityLookupSectionRef.value?.scrollIntoView({ behavior: "smooth", block: "start" });
+    scrollElementBelowStickyHeader(identityLookupSectionRef.value);
 
     await lookupPromise;
     await nextTick();
 
     const resultEl = identityLookupResultRef.value;
     if (resultEl && telegramUser.value) {
+        const clearance = getStickyNavClearance();
         const rect = resultEl.getBoundingClientRect();
-        const isOutsideViewport = rect.top < 16 || rect.bottom > window.innerHeight - 16;
-        if (isOutsideViewport) {
-            resultEl.scrollIntoView({ behavior: "smooth", block: "start" });
+        const isObscuredOrOutside = rect.top < clearance - 4 || rect.bottom > window.innerHeight - 16;
+        if (isObscuredOrOutside) {
+            scrollElementBelowStickyHeader(resultEl);
         }
         triggerIdentityResultHighlight();
     }
@@ -21046,6 +21060,7 @@ onUnmounted(() => {
 
       <!-- Sticky Navigation Header -->
       <header
+        ref="stickyNavHeaderRef"
         class="sticky top-0 z-50 bg-gray-50/80 dark:bg-gray-900/80 backdrop-blur-md mb-4 sm:mb-6 relative flex items-center justify-center border-b border-gray-200 dark:border-gray-800 py-2 sm:py-2.5 px-3"
       >
 
@@ -21850,7 +21865,7 @@ onUnmounted(() => {
       <div v-show="activeTab === 'channel'" class="w-full max-w-full mx-auto px-0 pt-1 pb-16 space-y-8">
 
         <!-- User Identity Node & Result (when present) -->
-        <div ref="identityLookupSectionRef" class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch scroll-mt-6">
+        <div ref="identityLookupSectionRef" class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch scroll-mt-24">
           <div :class="telegramUser ? 'lg:col-span-12 xl:col-span-5 flex flex-col xl:h-full' : 'lg:col-span-12'">
             <!-- User Identity Node Widget Div -->
             <div :class="[
@@ -21952,7 +21967,7 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <div v-if="telegramUser" ref="identityLookupResultRef" class="lg:col-span-12 xl:col-span-7 flex flex-col xl:h-full scroll-mt-6">
+          <div v-if="telegramUser" ref="identityLookupResultRef" class="lg:col-span-12 xl:col-span-7 flex flex-col xl:h-full scroll-mt-24">
             <!-- Searched User Dossier Sheet Card -->
             <transition enter-active-class="transition duration-300 ease-out" enter-from-class="transform scale-98 opacity-0" enter-to-class="transform scale-100 opacity-100">
               <div

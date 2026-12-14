@@ -112,6 +112,7 @@ export default {
     profilePhoto: "Profile photo",
     closeDossier: "Close dossier",
     biographyDesk: "Biography Desk",
+    subscriberCount: "Subscribers",
     uniqueNodeId: "Unique Node ID",
     localeProfile: "Locale Profile",
     globalDefault: "Global (Default)",

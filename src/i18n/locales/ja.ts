@@ -112,6 +112,7 @@ export default {
     profilePhoto: "プロフィール写真",
     closeDossier: "調書を閉じる",
     biographyDesk: "経歴・概要",
+    subscriberCount: "登録者数",
     uniqueNodeId: "ユニークノードID",
     localeProfile: "ロケール設定",
     globalDefault: "グローバル (デフォルト)",

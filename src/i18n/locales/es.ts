@@ -112,6 +112,7 @@ export default {
     profilePhoto: "Foto de perfil",
     closeDossier: "Cerrar expediente",
     biographyDesk: "Mesa de Biografía",
+    subscriberCount: "Suscriptores",
     uniqueNodeId: "ID de Nodo Único",
     localeProfile: "Perfil de Idioma",
     globalDefault: "Global (Predeterminado)",

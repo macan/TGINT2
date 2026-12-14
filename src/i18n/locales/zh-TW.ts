@@ -112,6 +112,7 @@ export default {
     profilePhoto: "大頭貼",
     closeDossier: "關閉檔案",
     biographyDesk: "個人簡介",
+    subscriberCount: "訂閱數",
     uniqueNodeId: "唯一節點 ID",
     localeProfile: "語言偏好",
     globalDefault: "全域 (預設)",

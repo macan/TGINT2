@@ -112,6 +112,7 @@ export default {
     profilePhoto: "头像",
     closeDossier: "关闭档案",
     biographyDesk: "个人简介",
+    subscriberCount: "订阅数",
     uniqueNodeId: "唯一节点 ID",
     localeProfile: "语言偏好",
     globalDefault: "全局 (默认)",
