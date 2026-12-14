@@ -2219,6 +2219,73 @@ const fetchTelegramUser = async () => {
     }
 };
 
+const identityAvatarCandidates = computed<string[]>(() => {
+    const user = telegramUser.value;
+    if (!user) return [];
+
+    const candidates: string[] = [];
+    const addCandidate = (url: string) => {
+        if (url && !candidates.includes(url)) {
+            candidates.push(url);
+        }
+    };
+
+    if (typeof user.photo === 'string' && user.photo.trim().startsWith('data:')) {
+        addCandidate(user.photo.trim());
+    }
+
+    const base = 'https://i.gogingko.net/api/v1/v/telegram-profile/';
+    const cleanUsername = user.username != null ? String(user.username).trim().replace(/^@/, '') : '';
+    if (cleanUsername) {
+        addCandidate(`${base}${encodeURIComponent(cleanUsername)}`);
+    }
+
+    const rawId = user.id != null ? String(user.id).trim() : '';
+    if (rawId) {
+        addCandidate(`${base}${encodeURIComponent(rawId)}`);
+        if (rawId.startsWith('-100')) {
+            const strippedId = rawId.slice(4);
+            if (strippedId) {
+                addCandidate(`${base}${encodeURIComponent(strippedId)}`);
+            }
+        } else {
+            const normalizedId = rawId.startsWith('-') ? rawId.slice(1) : rawId;
+            if (normalizedId) {
+                addCandidate(`${base}${encodeURIComponent(`-100${normalizedId}`)}`);
+            }
+        }
+    }
+
+    return candidates;
+});
+
+const identityAvatarCandidateIndex = ref(0);
+
+watch(telegramUser, () => {
+    identityAvatarCandidateIndex.value = 0;
+});
+
+const identityAvatarSrc = computed<string>(() => {
+    const candidates = identityAvatarCandidates.value;
+    const idx = identityAvatarCandidateIndex.value;
+    if (idx >= 0 && idx < candidates.length) {
+        return candidates[idx];
+    }
+    return telegramLogoUrl;
+});
+
+const handleIdentityAvatarError = (e: Event) => {
+    const candidates = identityAvatarCandidates.value;
+    if (identityAvatarCandidateIndex.value < candidates.length) {
+        identityAvatarCandidateIndex.value += 1;
+        return;
+    }
+    const target = e.target as HTMLImageElement | null;
+    if (target && target.src !== telegramLogoUrl) {
+        target.src = telegramLogoUrl;
+    }
+};
+
 const formatNumber = (num: any): string => {
   if (num == null) return "0";
   if (typeof num === "number") return num.toLocaleString();
@@ -9982,15 +10049,49 @@ const computedFlag = computed(() => {
 });
 
 const visualSimilarityWidgetRef = ref<InstanceType<typeof VisualSimilaritySearchWidget> | null>(null);
+const identityLookupSectionRef = ref<HTMLElement | null>(null);
+const identityLookupResultRef = ref<HTMLElement | null>(null);
+const identityResultHighlighted = ref(false);
+let identityHighlightTimer: ReturnType<typeof setTimeout> | null = null;
+
+const triggerIdentityResultHighlight = () => {
+    identityResultHighlighted.value = true;
+    if (identityHighlightTimer) {
+        clearTimeout(identityHighlightTimer);
+    }
+    identityHighlightTimer = setTimeout(() => {
+        identityResultHighlighted.value = false;
+        identityHighlightTimer = null;
+    }, 1400);
+};
 
 const handleVisualFindSimilar = (profile: any, entityType: "channel" | "user") => {
     void visualSimilarityWidgetRef.value?.triggerFindSimilarForProfile(profile, entityType);
 };
 
-const handleVisualInspectProfile = (handle: string) => {
+const handleVisualInspectProfile = async (handle: string) => {
     if (!handle) return;
+    if (activeTab.value !== "channel") {
+        activeTab.value = "channel";
+    }
     telegramUsername.value = handle.replace(/^@/, "");
-    void fetchTelegramUser();
+    const lookupPromise = fetchTelegramUser();
+
+    await nextTick();
+    identityLookupSectionRef.value?.scrollIntoView({ behavior: "smooth", block: "start" });
+
+    await lookupPromise;
+    await nextTick();
+
+    const resultEl = identityLookupResultRef.value;
+    if (resultEl && telegramUser.value) {
+        const rect = resultEl.getBoundingClientRect();
+        const isOutsideViewport = rect.top < 16 || rect.bottom > window.innerHeight - 16;
+        if (isOutsideViewport) {
+            resultEl.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+        triggerIdentityResultHighlight();
+    }
 };
 
 const fetchChannels = async (forceFetch: boolean = false) => {
@@ -21749,7 +21850,7 @@ onUnmounted(() => {
       <div v-show="activeTab === 'channel'" class="w-full max-w-full mx-auto px-0 pt-1 pb-16 space-y-8">
 
         <!-- User Identity Node & Result (when present) -->
-        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+        <div ref="identityLookupSectionRef" class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch scroll-mt-6">
           <div :class="telegramUser ? 'lg:col-span-12 xl:col-span-5 flex flex-col xl:h-full' : 'lg:col-span-12'">
             <!-- User Identity Node Widget Div -->
             <div :class="[
@@ -21851,18 +21952,26 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <div v-if="telegramUser" class="lg:col-span-12 xl:col-span-7 flex flex-col xl:h-full">
+          <div v-if="telegramUser" ref="identityLookupResultRef" class="lg:col-span-12 xl:col-span-7 flex flex-col xl:h-full scroll-mt-6">
             <!-- Searched User Dossier Sheet Card -->
             <transition enter-active-class="transition duration-300 ease-out" enter-from-class="transform scale-98 opacity-0" enter-to-class="transform scale-100 opacity-100">
-              <div class="bg-white dark:bg-gray-800 rounded-3xl border border-gray-200/80 dark:border-gray-700 p-6 md:p-8 shadow-sm relative overflow-hidden space-y-6 flex-grow xl:h-full flex flex-col justify-between">
+              <div
+                :class="[
+                  'bg-white dark:bg-gray-800 rounded-3xl border p-6 md:p-8 shadow-sm relative overflow-hidden space-y-6 flex-grow xl:h-full flex flex-col justify-between transition-all duration-500',
+                  identityResultHighlighted
+                    ? 'border-teal-500/70 dark:border-teal-400/70 ring-4 ring-teal-500/15 dark:ring-teal-400/15'
+                    : 'border-gray-200/80 dark:border-gray-700'
+                ]"
+              >
                 
                 <div class="space-y-6">
                   <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-5 pb-5 border-b border-gray-100 dark:border-gray-800/80">
                     <div class="flex flex-col sm:flex-row items-start sm:items-center gap-5">
                       <div class="relative shrink-0">
                         <img 
-                          :src="(telegramUser.photo && telegramUser.photo.startsWith('data:')) ? telegramUser.photo : `https://i.gogingko.net/api/v1/v/telegram-profile/${telegramUser.username}`" 
-                          @error="handleImageError" 
+                          :key="identityAvatarSrc"
+                          :src="identityAvatarSrc" 
+                          @error="handleIdentityAvatarError" 
                           :class="[
                             'w-16 h-16 rounded-2xl object-cover border-2 shadow-sm',
                             telegramUser.isChannel ? 'border-indigo-500/20' : 'border-teal-500/10'

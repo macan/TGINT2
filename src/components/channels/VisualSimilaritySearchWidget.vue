@@ -16,6 +16,7 @@ import {
   Search,
   Type,
   Upload,
+  User,
   X,
 } from "lucide-vue-next";
 import MemoryQuickToggle from "../memory/MemoryQuickToggle.vue";
@@ -30,8 +31,11 @@ import {
   searchVisualProfilesByText,
   searchVisualProfilesByUpload,
   validateUploadImageFile,
+  type ProfileEntityType,
   type ProfileIndexStats,
+  type ProfileNameSearchScope,
   type ProfilePublicStatusResponse,
+  type ProfileSearchScope,
   type ProfileSimilarityHit,
   type ProfileVisualSearchMode,
 } from "../../utils/remoteProfileVisualSearch";
@@ -53,6 +57,12 @@ const textPromptInput = ref("");
 const uploadedFile = ref<File | null>(null);
 const uploadedPreviewUrl = ref<string | null>(null);
 const isDraggingFile = ref(false);
+
+// Separated scopes per OpenAPI contract:
+// - Name-based search supports auto | channel | user | all (default: auto)
+// - Text & Upload search support channel | user | all (default: channel)
+const nameScope = ref<ProfileNameSearchScope>("auto");
+const mediaScope = ref<ProfileSearchScope>("channel");
 
 // Filters & view state
 const selectedTopic = ref("");
@@ -81,6 +91,9 @@ interface ActiveQuerySummary {
   label: string;
   sublabel?: string;
   previewUrl?: string;
+  entityType?: ProfileEntityType;
+  resolvedScope?: ProfileSearchScope;
+  requestedScope?: ProfileNameSearchScope;
   onTheFly?: boolean;
   totalMs?: number;
   encodeMs?: number;
@@ -103,21 +116,79 @@ let searchAbortController: AbortController | null = null;
 let searchRequestSeq = 0;
 let filterRerunTimer: ReturnType<typeof setTimeout> | null = null;
 
+const activeScope = computed<ProfileNameSearchScope>({
+  get() {
+    return searchMode.value === "channel" ? nameScope.value : mediaScope.value;
+  },
+  set(val: ProfileNameSearchScope) {
+    if (searchMode.value === "channel") {
+      nameScope.value = val;
+    } else if (val === "channel" || val === "user" || val === "all") {
+      mediaScope.value = val;
+    } else {
+      mediaScope.value = "channel";
+    }
+  },
+});
+
+const scopeOptions = computed<Array<{ value: ProfileNameSearchScope; label: string }>>(() => {
+  const base: Array<{ value: ProfileNameSearchScope; label: string }> = [
+    { value: "channel", label: t("channels.channels") },
+    { value: "user", label: t("channels.users") },
+    { value: "all", label: t("channels.visualScopeAll") },
+  ];
+  if (searchMode.value === "channel") {
+    return [{ value: "auto", label: t("channels.visualScopeAuto") }, ...base];
+  }
+  return base;
+});
+
+const isUserOnlyScope = computed(() => activeScope.value === "user");
+
 const sliderMaxPercent = computed(() => (searchMode.value === "text" ? 40 : 95));
 
-const indexedCountDisplay = computed(() => {
-  const fromQuery = activeQuery.value?.indexedCount;
-  if (typeof fromQuery === "number" && fromQuery > 0) return fromQuery;
+const indexedChannelsCount = computed(() => {
   return indexStatus.value?.index?.indexed_count ?? indexStatus.value?.counts?.embedded ?? 0;
 });
 
-const catalogTotalDisplay = computed(() => {
+const catalogChannelsTotal = computed(() => {
   return typeof indexStatus.value?.counts?.total === "number" ? indexStatus.value.counts.total : 0;
 });
 
-const hasActiveFilters = computed(
-  () => Boolean(selectedTopic.value || selectedRegion.value || minSimilarityPercent.value > 0)
-);
+const indexedUsersCount = computed(() => {
+  return (
+    indexStatus.value?.users?.index?.indexed_count ??
+    indexStatus.value?.users?.counts?.embedded ??
+    0
+  );
+});
+
+const catalogUsersTotal = computed(() => {
+  return typeof indexStatus.value?.users?.counts?.total === "number"
+    ? indexStatus.value.users.counts.total
+    : 0;
+});
+
+const statusTooltip = computed(() => {
+  const parts: string[] = [];
+  if (catalogChannelsTotal.value > 0) {
+    parts.push(
+      `${t("channels.channels")}: ${indexedChannelsCount.value.toLocaleString()} / ${catalogChannelsTotal.value.toLocaleString()}`
+    );
+  }
+  if (catalogUsersTotal.value > 0) {
+    parts.push(
+      `${t("channels.users")}: ${indexedUsersCount.value.toLocaleString()} / ${catalogUsersTotal.value.toLocaleString()}`
+    );
+  }
+  return parts.join(" · ");
+});
+
+const hasActiveFilters = computed(() => {
+  const hasChannelFilters =
+    !isUserOnlyScope.value && Boolean(selectedTopic.value || selectedRegion.value);
+  return hasChannelFilters || minSimilarityPercent.value > 0;
+});
 
 function setUploadedPreview(file: File | null) {
   if (uploadedPreviewUrl.value) {
@@ -134,21 +205,41 @@ function switchMode(mode: ProfileVisualSearchMode) {
   if (searchMode.value === mode) return;
   searchMode.value = mode;
   queryError.value = null;
-  // Reset threshold if switching into text mode where scores are naturally lower
   if (mode === "text" && minSimilarityPercent.value > 40) {
     minSimilarityPercent.value = 0;
   }
 }
 
-function updateStatsFromIndex(index?: ProfileIndexStats) {
+function selectScope(val: ProfileNameSearchScope) {
+  activeScope.value = val;
+}
+
+function updateStatsFromSearchIndex(
+  scope: ProfileSearchScope | undefined,
+  index?: ProfileIndexStats
+) {
   if (!index) return;
-  if (indexStatus.value) {
-    indexStatus.value = {
-      ...indexStatus.value,
-      index,
-    };
-  } else {
-    indexStatus.value = { index };
+  if (scope === "user") {
+    if (indexStatus.value) {
+      indexStatus.value = {
+        ...indexStatus.value,
+        users: {
+          ...(indexStatus.value.users || {}),
+          index,
+        },
+      };
+    }
+    return;
+  }
+  if (scope === "channel") {
+    if (indexStatus.value) {
+      indexStatus.value = {
+        ...indexStatus.value,
+        index,
+      };
+    } else {
+      indexStatus.value = { index };
+    }
   }
 }
 
@@ -166,7 +257,6 @@ async function loadIndexStatus() {
     }
   } catch (err: any) {
     if (err?.name !== "AbortError") {
-      // Quietly ignore transient status errors; searches still work directly
       console.warn("[VisualSearch] Status check skipped:", err?.message || err);
     }
   } finally {
@@ -177,13 +267,15 @@ async function loadIndexStatus() {
   }
 }
 
-function buildSearchOptions(signal: AbortSignal) {
+function buildSearchOptions(signal: AbortSignal, scopeOverride?: ProfileNameSearchScope) {
+  const scope = scopeOverride ?? activeScope.value;
   const minScore = minSimilarityPercent.value > 0 ? minSimilarityPercent.value / 100 : -1;
   return {
+    scope,
     topK: topK.value,
     minScore,
-    topic: selectedTopic.value || undefined,
-    region: selectedRegion.value || undefined,
+    topic: scope !== "user" && selectedTopic.value ? selectedTopic.value : undefined,
+    region: scope !== "user" && selectedRegion.value ? selectedRegion.value : undefined,
     signal,
   };
 }
@@ -202,13 +294,28 @@ function beginSearch(): { seq: number; controller: AbortController } {
   return { seq: searchRequestSeq, controller };
 }
 
-async function runChannelSearch(rawInput?: string) {
+function formatScopeLabel(scope?: ProfileSearchScope): string {
+  if (scope === "user") return t("channels.users");
+  if (scope === "all") return t("channels.visualScopeAllProfiles");
+  return t("channels.channels");
+}
+
+function formatEntityTypeLabel(entityType?: ProfileEntityType): string {
+  return entityType === "user" ? t("channels.user") : t("channels.visualTypeChannel");
+}
+
+async function runChannelSearch(rawInput?: string, scopeOverride?: ProfileNameSearchScope) {
   const source = typeof rawInput === "string" ? rawInput : channelInput.value;
   const normalized = normalizeChannelQueryKey(source);
   if (!normalized) return;
 
-  channelInput.value = normalized;
   searchMode.value = "channel";
+  if (scopeOverride) {
+    nameScope.value = scopeOverride;
+  }
+  const requestedScope = nameScope.value;
+
+  channelInput.value = normalized;
   lastChannelKey.value = normalized;
   lastExecutedMode.value = "channel";
 
@@ -217,38 +324,48 @@ async function runChannelSearch(rawInput?: string) {
     mode: "channel",
     label: `@${normalized}`,
     sublabel: t("channels.visualModeChannel"),
+    requestedScope,
     previewUrl: `https://i.gogingko.net/api/v1/v/telegram-profile/${encodeURIComponent(normalized)}`,
   };
 
   try {
     const res = await searchVisualProfilesByChannel(normalized, {
-      ...buildSearchOptions(controller.signal),
+      ...buildSearchOptions(controller.signal, requestedScope),
       fetchIfMissing: true,
     });
     if (seq !== searchRequestSeq || controller.signal.aborted) return;
 
-    updateStatsFromIndex(res.index);
+    const resolvedScope: ProfileSearchScope = res.scope || "channel";
+    updateStatsFromSearchIndex(resolvedScope, res.index);
     results.value = Array.isArray(res.results) ? res.results : [];
     hasSearched.value = true;
+
     const q = res.query;
+    const detectedType: ProfileEntityType =
+      q?.entity_type === "user" ? "user" : "channel";
     const refTitle = q?.display_name?.trim() || `@${q?.channel_key || normalized}`;
     const subParts: string[] = [];
     if (q?.display_name && q?.channel_key) {
       subParts.push(`@${q.channel_key}`);
     }
+    subParts.push(formatEntityTypeLabel(detectedType));
     if (q?.topic) {
       subParts.push(formatVisualTopicLabel(q.topic));
     }
     if (q?.target_country) {
       subParts.push(formatVisualRegionLabel(q.target_country));
     }
+
     activeQuery.value = {
       mode: "channel",
       label: refTitle,
-      sublabel: subParts.join(" · ") || `@${normalized}`,
+      sublabel: subParts.join(" · "),
       previewUrl:
         q?.image_url ||
         `https://i.gogingko.net/api/v1/v/telegram-profile/${encodeURIComponent(q?.channel_key || normalized)}`,
+      entityType: detectedType,
+      resolvedScope,
+      requestedScope: res.scope_requested || requestedScope,
       onTheFly: Boolean(res.on_the_fly),
       totalMs: res.total_ms,
       searchMs: res.search_ms,
@@ -271,8 +388,9 @@ async function runTextSearch(rawPrompt?: string) {
   const prompt = (typeof rawPrompt === "string" ? rawPrompt : textPromptInput.value).trim();
   if (!prompt) return;
 
-  textPromptInput.value = prompt;
   searchMode.value = "text";
+  const requestedScope = mediaScope.value;
+  textPromptInput.value = prompt;
   lastTextQuery.value = prompt;
   lastExecutedMode.value = "text";
 
@@ -281,19 +399,25 @@ async function runTextSearch(rawPrompt?: string) {
     mode: "text",
     label: `“${prompt}”`,
     sublabel: t("channels.visualModeText"),
+    resolvedScope: requestedScope,
   };
 
   try {
-    const res = await searchVisualProfilesByText(prompt, buildSearchOptions(controller.signal));
+    const res = await searchVisualProfilesByText(
+      prompt,
+      buildSearchOptions(controller.signal, requestedScope)
+    );
     if (seq !== searchRequestSeq || controller.signal.aborted) return;
 
-    updateStatsFromIndex(res.index);
+    const resolvedScope: ProfileSearchScope = res.scope || requestedScope;
+    updateStatsFromSearchIndex(resolvedScope, res.index);
     results.value = Array.isArray(res.results) ? res.results : [];
     hasSearched.value = true;
     activeQuery.value = {
       mode: "text",
       label: `“${res.query?.text || prompt}”`,
       sublabel: t("channels.visualModeText"),
+      resolvedScope,
       totalMs: res.total_ms,
       encodeMs: res.encode_ms,
       searchMs: res.search_ms,
@@ -328,6 +452,7 @@ async function runUploadSearch(fileOverride?: File | null) {
   }
 
   searchMode.value = "upload";
+  const requestedScope = mediaScope.value;
   lastExecutedMode.value = "upload";
 
   const { seq, controller } = beginSearch();
@@ -336,13 +461,18 @@ async function runUploadSearch(fileOverride?: File | null) {
     label: file.name || t("channels.visualUploadedImage"),
     sublabel: formatFileSize(file.size),
     previewUrl: uploadedPreviewUrl.value || undefined,
+    resolvedScope: requestedScope,
   };
 
   try {
-    const res = await searchVisualProfilesByUpload(file, buildSearchOptions(controller.signal));
+    const res = await searchVisualProfilesByUpload(
+      file,
+      buildSearchOptions(controller.signal, requestedScope)
+    );
     if (seq !== searchRequestSeq || controller.signal.aborted) return;
 
-    updateStatsFromIndex(res.index);
+    const resolvedScope: ProfileSearchScope = res.scope || requestedScope;
+    updateStatsFromSearchIndex(resolvedScope, res.index);
     results.value = Array.isArray(res.results) ? res.results : [];
     hasSearched.value = true;
     const dims =
@@ -353,6 +483,7 @@ async function runUploadSearch(fileOverride?: File | null) {
       label: res.query?.filename || file.name || t("channels.visualUploadedImage"),
       sublabel: subParts.join(" · "),
       previewUrl: uploadedPreviewUrl.value || undefined,
+      resolvedScope,
       totalMs: res.total_ms,
       encodeMs: res.encode_ms,
       searchMs: res.search_ms,
@@ -382,13 +513,14 @@ function rerunActiveSearch() {
   }
 }
 
-watch([selectedTopic, selectedRegion, topK, minSimilarityPercent], () => {
+watch([nameScope, mediaScope, selectedTopic, selectedRegion, topK, minSimilarityPercent], () => {
   if (!hasSearched.value || !lastExecutedMode.value) return;
+  // Avoid rerunning a previous text/upload query when only nameScope changed, and vice versa
   if (filterRerunTimer) clearTimeout(filterRerunTimer);
   filterRerunTimer = setTimeout(() => {
     filterRerunTimer = null;
     rerunActiveSearch();
-  }, 240);
+  }, 220);
 });
 
 function clearSearch() {
@@ -447,7 +579,7 @@ function handlePaste(ev: ClipboardEvent) {
   }
 }
 
-async function triggerFindSimilarForProfile(rawProfile: any, _entityType?: "channel" | "user") {
+async function triggerFindSimilarForProfile(rawProfile: any, entityType?: "channel" | "user") {
   const handle =
     rawProfile?.username ||
     rawProfile?.channel_key ||
@@ -459,8 +591,18 @@ async function triggerFindSimilarForProfile(rawProfile: any, _entityType?: "chan
   if (!normalized) return;
   searchMode.value = "channel";
   channelInput.value = normalized;
+  const targetScope: ProfileNameSearchScope =
+    entityType === "user" ? "user" : entityType === "channel" ? "channel" : "auto";
   rootRef.value?.scrollIntoView({ behavior: "smooth", block: "start" });
-  await runChannelSearch(normalized);
+  await runChannelSearch(normalized, targetScope);
+}
+
+function isUserHit(hit: ProfileSimilarityHit): boolean {
+  return hit.entity_type === "user";
+}
+
+function getHitKey(hit: ProfileSimilarityHit): string {
+  return `${hit.entity_type || "channel"}:${hit.channel_key_lower || hit.channel_key}`;
 }
 
 function handleOpenExplorer(hit: ProfileSimilarityHit) {
@@ -473,7 +615,9 @@ function handleOpenExplorer(hit: ProfileSimilarityHit) {
       key: hit.channel_key,
       name: hit.channel_key,
       title: hit.display_name || hit.channel_key,
-      photo: hit.image_url || `https://i.gogingko.net/api/v1/v/telegram-profile/${encodeURIComponent(hit.channel_key)}`,
+      photo:
+        hit.image_url ||
+        `https://i.gogingko.net/api/v1/v/telegram-profile/${encodeURIComponent(hit.channel_key)}`,
     },
   });
 }
@@ -485,7 +629,14 @@ function handleInspectProfile(hit: ProfileSimilarityHit) {
 
 function handleFindSimilarFromHit(hit: ProfileSimilarityHit) {
   if (!hit.channel_key) return;
-  void runChannelSearch(hit.channel_key);
+  // Preserve "all" if user was searching across both indexes; otherwise follow hit type or auto
+  const nextScope: ProfileNameSearchScope =
+    activeQuery.value?.resolvedScope === "all"
+      ? "all"
+      : hit.entity_type === "user"
+        ? "user"
+        : "auto";
+  void runChannelSearch(hit.channel_key, nextScope);
 }
 
 function buildMemoryChannelPayload(hit: ProfileSimilarityHit) {
@@ -536,7 +687,6 @@ function formatScorePercent(score?: number | null): string {
 function scoreBarWidth(score?: number | null): string {
   if (score == null || !Number.isFinite(score)) return "0%";
   const clamped = Math.max(0, Math.min(1, score));
-  // SigLIP text-to-image cosine scores naturally cluster in 0.05..0.28; scale bar proportionally so differences read clearly
   const visualRatio =
     activeQuery.value?.mode === "text" ? Math.min(1, clamped / 0.25) : clamped;
   return `${Math.max(4, Math.min(100, Math.round(visualRatio * 100)))}%`;
@@ -568,6 +718,9 @@ function scoreBarClass(score?: number | null): string {
 
 function buildHitMetadataSegments(hit: ProfileSimilarityHit): string[] {
   const segs: string[] = [];
+  if (hit.channel_id) {
+    segs.push(`ID ${hit.channel_id}`);
+  }
   if (hit.topic) {
     segs.push(formatVisualTopicLabel(hit.topic));
   }
@@ -614,6 +767,23 @@ function handleMatchImageError(ev: Event, key: string) {
   failedImageKeys.value = { ...failedImageKeys.value, [key]: true };
 }
 
+const activeScopeSummaryLabel = computed(() => {
+  const q = activeQuery.value;
+  if (!q?.resolvedScope) return "";
+  const resolvedLabel = formatScopeLabel(q.resolvedScope);
+  if (q.mode === "channel" && q.requestedScope === "auto") {
+    return `${t("channels.visualScopeAuto")} → ${resolvedLabel}`;
+  }
+  return resolvedLabel;
+});
+
+const activeScannedFallback = computed(() => {
+  const scope = activeQuery.value?.resolvedScope;
+  if (scope === "user") return indexedUsersCount.value;
+  if (scope === "all") return indexedChannelsCount.value + indexedUsersCount.value;
+  return indexedChannelsCount.value;
+});
+
 onMounted(() => {
   void loadIndexStatus();
 });
@@ -657,18 +827,22 @@ defineExpose({
         </p>
       </div>
 
-      <!-- Quiet Unboxed Live Server Index Metadata -->
-      <div class="flex flex-wrap items-center gap-2 text-xs text-gray-500 dark:text-gray-400 tabular-nums shrink-0">
-        <template v-if="indexedCountDisplay > 0">
+      <!-- Quiet Unboxed Live Separated Channel & User Index Metadata -->
+      <div
+        class="flex flex-wrap items-center gap-2 text-xs text-gray-500 dark:text-gray-400 tabular-nums shrink-0"
+        :title="statusTooltip"
+      >
+        <template v-if="indexedChannelsCount > 0 || indexedUsersCount > 0">
           <span class="font-semibold font-mono text-gray-900 dark:text-gray-100">
-            {{ indexedCountDisplay.toLocaleString() }}
+            {{ indexedChannelsCount.toLocaleString() }}
           </span>
-          <span>{{ t("channels.visualIndexedLabel") }}</span>
-          <template v-if="catalogTotalDisplay > 0">
-            <span aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
-            <span class="font-mono">{{ catalogTotalDisplay.toLocaleString() }}</span>
-            <span>{{ t("channels.visualCatalogLabel") }}</span>
-          </template>
+          <span>{{ t("channels.channels") }}</span>
+          <span aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
+          <span class="font-semibold font-mono text-gray-900 dark:text-gray-100">
+            {{ indexedUsersCount.toLocaleString() }}
+          </span>
+          <span>{{ t("channels.users") }}</span>
+          <span class="text-gray-400 dark:text-gray-500">{{ t("channels.visualIndexedLabel") }}</span>
         </template>
         <span v-else-if="isLoadingStatus" class="inline-flex items-center gap-1.5">
           <Loader2 class="w-3.5 h-3.5 animate-spin text-teal-600 dark:text-teal-400" />
@@ -687,61 +861,93 @@ defineExpose({
       </div>
     </div>
 
-    <!-- 3-Method Search Mode Switcher -->
+    <!-- 3-Method Search Mode Switcher & Scope Selector Row -->
     <div class="flex flex-col gap-3">
-      <div
-        role="tablist"
-        :aria-label="t('channels.visualSearchTitle')"
-        class="inline-flex flex-wrap items-center gap-1 self-start bg-gray-100/90 dark:bg-gray-900 p-1 rounded-xl border border-gray-200/70 dark:border-gray-700"
-      >
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="searchMode === 'channel'"
-          @click="switchMode('channel')"
-          :class="[
-            'inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0',
-            searchMode === 'channel'
-              ? 'bg-white dark:bg-gray-800 text-teal-700 dark:text-teal-400 shadow-xs'
-              : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200',
-          ]"
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <!-- Search Method Switcher -->
+        <div
+          role="tablist"
+          :aria-label="t('channels.visualSearchTitle')"
+          class="inline-flex flex-wrap items-center gap-1 bg-gray-100/90 dark:bg-gray-900 p-1 rounded-xl border border-gray-200/70 dark:border-gray-700"
         >
-          <AtSign class="w-3.5 h-3.5 shrink-0" />
-          <span>{{ t("channels.visualModeChannel") }}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="searchMode === 'text'"
-          @click="switchMode('text')"
-          :class="[
-            'inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0',
-            searchMode === 'text'
-              ? 'bg-white dark:bg-gray-800 text-teal-700 dark:text-teal-400 shadow-xs'
-              : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200',
-          ]"
-        >
-          <Type class="w-3.5 h-3.5 shrink-0" />
-          <span>{{ t("channels.visualModeText") }}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="searchMode === 'upload'"
-          @click="switchMode('upload')"
-          :class="[
-            'inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0',
-            searchMode === 'upload'
-              ? 'bg-white dark:bg-gray-800 text-teal-700 dark:text-teal-400 shadow-xs'
-              : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200',
-          ]"
-        >
-          <Upload class="w-3.5 h-3.5 shrink-0" />
-          <span>{{ t("channels.visualModeUpload") }}</span>
-        </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="searchMode === 'channel'"
+            @click="switchMode('channel')"
+            :class="[
+              'inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0',
+              searchMode === 'channel'
+                ? 'bg-white dark:bg-gray-800 text-teal-700 dark:text-teal-400 shadow-xs'
+                : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200',
+            ]"
+          >
+            <AtSign class="w-3.5 h-3.5 shrink-0" />
+            <span>{{ t("channels.visualModeChannel") }}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="searchMode === 'text'"
+            @click="switchMode('text')"
+            :class="[
+              'inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0',
+              searchMode === 'text'
+                ? 'bg-white dark:bg-gray-800 text-teal-700 dark:text-teal-400 shadow-xs'
+                : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200',
+            ]"
+          >
+            <Type class="w-3.5 h-3.5 shrink-0" />
+            <span>{{ t("channels.visualModeText") }}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="searchMode === 'upload'"
+            @click="switchMode('upload')"
+            :class="[
+              'inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0',
+              searchMode === 'upload'
+                ? 'bg-white dark:bg-gray-800 text-teal-700 dark:text-teal-400 shadow-xs'
+                : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200',
+            ]"
+          >
+            <Upload class="w-3.5 h-3.5 shrink-0" />
+            <span>{{ t("channels.visualModeUpload") }}</span>
+          </button>
+        </div>
+
+        <!-- Scoped Index Selector (Auto | Channels | Users | All for name search; Channels | Users | All for text/upload) -->
+        <div class="flex items-center gap-2 shrink-0">
+          <span class="text-xs text-gray-500 dark:text-gray-400 whitespace-nowrap shrink-0">
+            {{ t("channels.visualScopeLabel") }}
+          </span>
+          <div
+            role="radiogroup"
+            :aria-label="t('channels.visualScopeLabel')"
+            class="inline-flex items-center gap-1 bg-gray-100/90 dark:bg-gray-900 p-1 rounded-xl border border-gray-200/70 dark:border-gray-700"
+          >
+            <button
+              v-for="opt in scopeOptions"
+              :key="opt.value"
+              type="button"
+              role="radio"
+              :aria-checked="activeScope === opt.value"
+              @click="selectScope(opt.value)"
+              :class="[
+                'px-2.5 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0',
+                activeScope === opt.value
+                  ? 'bg-white dark:bg-gray-800 text-gray-900 dark:text-white shadow-xs'
+                  : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200',
+              ]"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
+        </div>
       </div>
 
-      <!-- Mode 1: Search by Channel Username -->
+      <!-- Mode 1: Search by Channel or User Username -->
       <div
         v-if="searchMode === 'channel'"
         class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5"
@@ -895,7 +1101,7 @@ defineExpose({
         </div>
       </div>
 
-      <!-- Hidden File Input (always available for upload mode & quick picker) -->
+      <!-- Hidden File Input -->
       <input
         ref="fileInputRef"
         type="file"
@@ -908,8 +1114,11 @@ defineExpose({
     <!-- Filter & View Controls Bar -->
     <div class="flex flex-wrap items-center justify-between gap-4 border-t border-gray-100 dark:border-gray-700/70 pt-4">
       <div class="flex flex-wrap items-center gap-x-4 gap-y-2.5">
-        <!-- Topic Filter -->
-        <label class="flex items-center gap-2 text-xs text-gray-600 dark:text-gray-300">
+        <!-- Channel-only SystemOne Topic Filter (hidden when explicitly searching Users only) -->
+        <label
+          v-if="!isUserOnlyScope"
+          class="flex items-center gap-2 text-xs text-gray-600 dark:text-gray-300"
+        >
           <span class="whitespace-nowrap shrink-0">{{ t("channels.visualTopicFilter") }}</span>
           <select
             v-model="selectedTopic"
@@ -922,8 +1131,11 @@ defineExpose({
           </select>
         </label>
 
-        <!-- Region Filter -->
-        <label class="flex items-center gap-2 text-xs text-gray-600 dark:text-gray-300">
+        <!-- Channel-only SystemOne Region Filter -->
+        <label
+          v-if="!isUserOnlyScope"
+          class="flex items-center gap-2 text-xs text-gray-600 dark:text-gray-300"
+        >
           <span class="whitespace-nowrap shrink-0">{{ t("channels.visualRegionFilter") }}</span>
           <select
             v-model="selectedRegion"
@@ -1041,6 +1253,12 @@ defineExpose({
             <span v-if="activeQuery.sublabel" class="truncate">
               {{ activeQuery.sublabel }}
             </span>
+            <template v-if="activeScopeSummaryLabel">
+              <span aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
+              <span class="font-medium text-gray-700 dark:text-gray-300">
+                {{ activeScopeSummaryLabel }}
+              </span>
+            </template>
             <template v-if="activeQuery.onTheFly">
               <span aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
               <span class="text-teal-700 dark:text-teal-400 font-medium">
@@ -1053,7 +1271,7 @@ defineExpose({
                 {{
                   t("channels.visualMatchesSummary", {
                     matches: results.length.toLocaleString(),
-                    scanned: (activeQuery.indexedCount ?? indexedCountDisplay).toLocaleString(),
+                    scanned: (activeQuery.indexedCount ?? activeScannedFallback).toLocaleString(),
                   })
                 }}
               </span>
@@ -1158,10 +1376,11 @@ defineExpose({
     >
       <article
         v-for="hit in results"
-        :key="hit.channel_key_lower || hit.channel_key"
+        :key="getHitKey(hit)"
         class="group relative flex flex-col justify-between p-4 rounded-2xl border border-gray-200/80 dark:border-gray-700/80 bg-gray-50/40 dark:bg-gray-900/35 hover:border-teal-500/40 transition-colors"
       >
         <MemoryQuickToggle
+          v-if="!isUserHit(hit)"
           item-type="channel"
           :channel="buildMemoryChannelPayload(hit)"
           source-tab="explorer"
@@ -1170,14 +1389,14 @@ defineExpose({
 
         <div class="space-y-3">
           <!-- Identity Header -->
-          <div class="flex items-start gap-3 pr-7">
+          <div :class="['flex items-start gap-3', !isUserHit(hit) ? 'pr-7' : '']">
             <div class="relative shrink-0 w-12 h-12 rounded-2xl overflow-hidden border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-900 flex items-center justify-center">
               <img
-                v-if="!failedImageKeys[hit.channel_key]"
+                v-if="!failedImageKeys[getHitKey(hit)]"
                 :src="getHitAvatarUrl(hit)"
                 :alt="getHitTitle(hit)"
                 referrerPolicy="no-referrer"
-                @error="handleMatchImageError($event, hit.channel_key)"
+                @error="handleMatchImageError($event, getHitKey(hit))"
                 class="w-full h-full object-cover"
               />
               <span
@@ -1196,7 +1415,20 @@ defineExpose({
                 {{ getHitTitle(hit) }}
               </h4>
               <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-gray-500 dark:text-gray-400 mt-0.5">
-                <span class="truncate max-w-[150px]">@{{ hit.channel_key }}</span>
+                <span class="truncate max-w-[130px]">@{{ hit.channel_key }}</span>
+                <span aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
+                <span
+                  :class="[
+                    'inline-flex items-center gap-0.5 whitespace-nowrap',
+                    isUserHit(hit)
+                      ? 'text-indigo-700 dark:text-indigo-400 font-medium'
+                      : 'text-gray-500 dark:text-gray-400',
+                  ]"
+                >
+                  <User v-if="isUserHit(hit)" class="w-3 h-3 shrink-0" />
+                  <Hash v-else class="w-3 h-3 text-teal-600 dark:text-teal-400 shrink-0" />
+                  <span>{{ formatEntityTypeLabel(hit.entity_type) }}</span>
+                </span>
                 <template v-if="hit.exact_clone">
                   <span aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
                   <span class="inline-flex items-center gap-0.5 font-semibold text-amber-700 dark:text-amber-400 whitespace-nowrap">
@@ -1229,31 +1461,43 @@ defineExpose({
             v-if="buildHitMetadataSegments(hit).length > 0"
             class="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] text-gray-500 dark:text-gray-400 tabular-nums leading-relaxed"
           >
-            <template v-for="(seg, idx) in buildHitMetadataSegments(hit)" :key="`${hit.channel_key}-seg-${idx}`">
+            <template v-for="(seg, idx) in buildHitMetadataSegments(hit)" :key="`${getHitKey(hit)}-seg-${idx}`">
               <span v-if="idx > 0" aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
               <span class="truncate max-w-full">{{ seg }}</span>
             </template>
           </div>
         </div>
 
-        <!-- Card Actions -->
+        <!-- Card Actions (Adapts cleanly for Channel vs User entities) -->
         <div class="flex items-center gap-1.5 mt-4 pt-3 border-t border-gray-200/70 dark:border-gray-700/60">
-          <button
-            type="button"
-            @click="handleOpenExplorer(hit)"
-            class="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-gray-800 hover:bg-teal-600 text-teal-700 dark:text-teal-400 hover:text-white border border-gray-200 dark:border-gray-700 hover:border-transparent transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <span>{{ t("channels.archive") }}</span>
-            <ExternalLink class="w-3 h-3 shrink-0" />
-          </button>
+          <template v-if="!isUserHit(hit)">
+            <button
+              type="button"
+              @click="handleOpenExplorer(hit)"
+              class="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-gray-800 hover:bg-teal-600 text-teal-700 dark:text-teal-400 hover:text-white border border-gray-200 dark:border-gray-700 hover:border-transparent transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <span>{{ t("channels.archive") }}</span>
+              <ExternalLink class="w-3 h-3 shrink-0" />
+            </button>
 
-          <button
-            type="button"
-            @click="handleInspectProfile(hit)"
-            class="inline-flex items-center justify-center px-2.5 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-          >
-            {{ t("channels.visualInspect") }}
-          </button>
+            <button
+              type="button"
+              @click="handleInspectProfile(hit)"
+              class="inline-flex items-center justify-center px-2.5 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              {{ t("channels.visualInspect") }}
+            </button>
+          </template>
+          <template v-else>
+            <button
+              type="button"
+              @click="handleInspectProfile(hit)"
+              class="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-gray-800 hover:bg-teal-600 text-teal-700 dark:text-teal-400 hover:text-white border border-gray-200 dark:border-gray-700 hover:border-transparent transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <User class="w-3 h-3 shrink-0" />
+              <span>{{ t("channels.visualInspect") }}</span>
+            </button>
+          </template>
 
           <button
             type="button"
@@ -1275,18 +1519,18 @@ defineExpose({
     >
       <div
         v-for="hit in results"
-        :key="hit.channel_key_lower || hit.channel_key"
+        :key="getHitKey(hit)"
         class="group relative flex flex-col md:flex-row md:items-center justify-between gap-3 px-4 py-3 bg-white dark:bg-gray-800 hover:bg-gray-50/80 dark:hover:bg-gray-750/60 transition-colors"
       >
         <!-- Left: Avatar + Identity -->
         <div class="flex items-center gap-3 min-w-[210px] md:w-64 shrink-0">
           <div class="w-10 h-10 rounded-xl overflow-hidden border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-900 shrink-0 flex items-center justify-center">
             <img
-              v-if="!failedImageKeys[hit.channel_key]"
+              v-if="!failedImageKeys[getHitKey(hit)]"
               :src="getHitAvatarUrl(hit)"
               :alt="getHitTitle(hit)"
               referrerPolicy="no-referrer"
-              @error="handleMatchImageError($event, hit.channel_key)"
+              @error="handleMatchImageError($event, getHitKey(hit))"
               class="w-full h-full object-cover"
             />
             <span v-else class="text-xs font-semibold text-gray-500 dark:text-gray-400">
@@ -1298,7 +1542,8 @@ defineExpose({
               {{ getHitTitle(hit) }}
             </div>
             <div class="flex items-center gap-1.5 text-[11px] text-gray-500 dark:text-gray-400 truncate mt-0.5">
-              <Hash class="w-3 h-3 text-teal-600 dark:text-teal-400 shrink-0" />
+              <User v-if="isUserHit(hit)" class="w-3 h-3 text-indigo-600 dark:text-indigo-400 shrink-0" />
+              <Hash v-else class="w-3 h-3 text-teal-600 dark:text-teal-400 shrink-0" />
               <span class="truncate">@{{ hit.channel_key }}</span>
             </div>
           </div>
@@ -1308,19 +1553,21 @@ defineExpose({
         <div class="flex-1 min-w-0">
           <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-gray-500 dark:text-gray-400 tabular-nums">
             <span
-              v-if="hit.exact_clone"
-              class="inline-flex items-center gap-1 font-semibold text-amber-700 dark:text-amber-400 whitespace-nowrap"
+              :class="isUserHit(hit) ? 'text-indigo-700 dark:text-indigo-400 font-medium' : ''"
             >
-              <CopyCheck class="w-3 h-3 shrink-0" />
-              <span>{{ t("channels.visualExactClone") }}</span>
+              {{ formatEntityTypeLabel(hit.entity_type) }}
             </span>
-            <template v-for="(seg, idx) in buildHitMetadataSegments(hit)" :key="`${hit.channel_key}-list-seg-${idx}`">
-              <span v-if="idx > 0 || hit.exact_clone" aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
+            <template v-if="hit.exact_clone">
+              <span aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
+              <span class="inline-flex items-center gap-1 font-semibold text-amber-700 dark:text-amber-400 whitespace-nowrap">
+                <CopyCheck class="w-3 h-3 shrink-0" />
+                <span>{{ t("channels.visualExactClone") }}</span>
+              </span>
+            </template>
+            <template v-for="(seg, idx) in buildHitMetadataSegments(hit)" :key="`${getHitKey(hit)}-list-seg-${idx}`">
+              <span aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
               <span class="truncate max-w-full">{{ seg }}</span>
             </template>
-            <span v-if="!hit.exact_clone && buildHitMetadataSegments(hit).length === 0" class="text-gray-400 dark:text-gray-500">
-              {{ hit.channel_url || `https://t.me/s/${hit.channel_key}` }}
-            </span>
           </div>
         </div>
 
@@ -1340,6 +1587,7 @@ defineExpose({
 
           <div class="flex items-center gap-1.5 shrink-0">
             <button
+              v-if="!isUserHit(hit)"
               type="button"
               @click="handleOpenExplorer(hit)"
               class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-gray-50 dark:bg-gray-900 hover:bg-teal-600 text-teal-700 dark:text-teal-400 hover:text-white border border-gray-200 dark:border-gray-700 hover:border-transparent transition-colors cursor-pointer whitespace-nowrap"
@@ -1350,9 +1598,15 @@ defineExpose({
             <button
               type="button"
               @click="handleInspectProfile(hit)"
-              class="inline-flex items-center px-2.5 py-1.5 rounded-xl text-xs font-medium bg-gray-50 dark:bg-gray-900 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-700 transition-colors cursor-pointer whitespace-nowrap"
+              :class="[
+                'inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap',
+                isUserHit(hit)
+                  ? 'bg-gray-50 dark:bg-gray-900 hover:bg-teal-600 text-teal-700 dark:text-teal-400 hover:text-white border-gray-200 dark:border-gray-700 hover:border-transparent'
+                  : 'bg-gray-50 dark:bg-gray-900 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 border-gray-200 dark:border-gray-700',
+              ]"
             >
-              {{ t("channels.visualInspect") }}
+              <User v-if="isUserHit(hit)" class="w-3 h-3 shrink-0" />
+              <span>{{ t("channels.visualInspect") }}</span>
             </button>
             <button
               type="button"

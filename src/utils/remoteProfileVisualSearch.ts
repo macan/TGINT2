@@ -1,11 +1,12 @@
 /**
- * Server-Backed SigLIP Channel Profile Visual Search Client
+ * Server-Backed Scoped SigLIP Profile Visual Search Client
  *
  * Integrates with the TG-Hots Public API (`https://tg-hots-mc.gogingko.net/api/v1/profiles/*`):
- *  1. By channel username: `GET /api/v1/profiles/similar/channel/{channel_key}`
- *  2. By text prompt:      `GET /api/v1/profiles/similar/text?q=...`
- *  3. By uploaded image:   `POST /api/v1/profiles/similar/upload` (multipart/form-data)
- *  4. Index status:        `GET /api/v1/profiles/status`
+ *  1. By username:         `GET /api/v1/profiles/similar/channel/{channel_key}?scope=auto|channel|user|all`
+ *  2. By text prompt:      `GET /api/v1/profiles/similar/text?q=...&scope=channel|user|all`
+ *  3. By image URI/base64: `POST /api/v1/profiles/similar/image` (`scope=channel|user|all`)
+ *  4. By uploaded image:   `POST /api/v1/profiles/similar/upload` (`multipart/form-data`, `scope=channel|user|all`)
+ *  5. Index status:        `GET /api/v1/profiles/status` (separated channel & user index stats)
  */
 
 import { parseExplorerChannelInput } from "./telegramChannelInput";
@@ -21,6 +22,9 @@ export const PROFILE_VISUAL_ALLOWED_MIME_TYPES = new Set([
 ]);
 
 export type ProfileVisualSearchMode = "channel" | "text" | "upload";
+export type ProfileEntityType = "channel" | "user";
+export type ProfileSearchScope = "channel" | "user" | "all";
+export type ProfileNameSearchScope = "auto" | ProfileSearchScope;
 
 export const PROFILE_VISUAL_TOPICS = [
   "political",
@@ -73,10 +77,21 @@ export interface ProfileStatusCounts {
   embedded?: number;
   pending?: number;
   missing?: number;
+  missing_due?: number;
+  missing_scheduled?: number;
+  missing_exhausted?: number;
   errors?: number;
   clone_groups?: number;
   clone_channels?: number;
   [key: string]: unknown;
+}
+
+export interface ProfileUsersStatusBlock {
+  counts?: ProfileStatusCounts;
+  index?: ProfileIndexStats;
+  embedder?: Record<string, unknown>;
+  job?: Record<string, unknown>;
+  worker?: Record<string, unknown> | null;
 }
 
 export interface ProfilePublicStatusResponse {
@@ -84,13 +99,17 @@ export interface ProfilePublicStatusResponse {
   index: ProfileIndexStats;
   embedder?: Record<string, unknown>;
   worker?: Record<string, unknown> | null;
+  users?: ProfileUsersStatusBlock | null;
 }
 
 export interface ProfileSimilarityHit {
+  entity_type?: ProfileEntityType;
   channel_key: string;
   channel_key_lower: string;
+  channel_id?: string;
   display_name?: string;
   channel_url?: string;
+  explore_url?: string;
   image_url?: string;
   status?: string;
   priority?: number;
@@ -117,10 +136,13 @@ export interface ProfileSimilarityHit {
 }
 
 export interface ProfileChannelQueryRef {
+  entity_type?: ProfileEntityType;
+  type_source?: string;
   channel_key: string;
   channel_key_lower?: string;
   display_name?: string;
   channel_url?: string;
+  explore_url?: string;
   image_url?: string;
   image_sha256?: string;
   topic?: string;
@@ -143,6 +165,8 @@ export interface ProfileImageQueryRef {
 
 export interface ProfileChannelSearchResponse {
   mode: "channel";
+  scope?: ProfileSearchScope;
+  scope_requested?: ProfileNameSearchScope;
   query: ProfileChannelQueryRef;
   on_the_fly?: boolean;
   search_ms: number;
@@ -154,6 +178,7 @@ export interface ProfileChannelSearchResponse {
 
 export interface ProfileTextSearchResponse {
   mode: "text";
+  scope?: ProfileSearchScope;
   query: ProfileTextQueryRef;
   encode_ms: number;
   search_ms: number;
@@ -165,6 +190,7 @@ export interface ProfileTextSearchResponse {
 
 export interface ProfileImageSearchResponse {
   mode: "image";
+  scope?: ProfileSearchScope;
   query: ProfileImageQueryRef;
   encode_ms: number;
   search_ms: number;
@@ -175,6 +201,7 @@ export interface ProfileImageSearchResponse {
 }
 
 export interface ProfileVisualSearchOptions {
+  scope?: ProfileNameSearchScope;
   topK?: number;
   minScore?: number | null;
   topic?: string;
@@ -187,6 +214,13 @@ export interface ProfileVisualSearchOptions {
 export function normalizeChannelQueryKey(rawInput: string): string {
   const parsed = parseExplorerChannelInput(rawInput);
   return parsed.name.replace(/^@+/, "").trim();
+}
+
+export function resolveNonAutoScope(scope?: ProfileNameSearchScope): ProfileSearchScope {
+  if (scope === "user" || scope === "all" || scope === "channel") {
+    return scope;
+  }
+  return "channel";
 }
 
 export function validateUploadImageFile(file: File): string | null {
@@ -314,21 +348,25 @@ export async function searchVisualProfilesByChannel(
 ): Promise<ProfileChannelSearchResponse> {
   const channelKey = normalizeChannelQueryKey(rawChannelKey);
   if (!channelKey) {
-    throw new Error("Please enter a valid Telegram channel username.");
+    throw new Error("Please enter a valid Telegram channel or user username.");
   }
 
+  const scope: ProfileNameSearchScope = options.scope || "auto";
   const params = new URLSearchParams();
+  params.set("scope", scope);
   if (typeof options.topK === "number" && options.topK >= 1 && options.topK <= 200) {
     params.set("top_k", String(Math.round(options.topK)));
   }
   if (typeof options.minScore === "number" && Number.isFinite(options.minScore)) {
     params.set("min_score", String(options.minScore));
   }
-  if (options.topic && options.topic.trim()) {
-    params.set("topic", options.topic.trim());
-  }
-  if (options.region && options.region.trim()) {
-    params.set("region", options.region.trim());
+  if (scope !== "user") {
+    if (options.topic && options.topic.trim()) {
+      params.set("topic", options.topic.trim());
+    }
+    if (options.region && options.region.trim()) {
+      params.set("region", options.region.trim());
+    }
   }
   params.set("fetch_if_missing", options.fetchIfMissing === false ? "false" : "true");
 
@@ -355,19 +393,23 @@ export async function searchVisualProfilesByText(
     throw new Error("Please enter a text prompt describing the avatar style or object.");
   }
 
+  const scope = resolveNonAutoScope(options.scope);
   const params = new URLSearchParams();
   params.set("q", query);
+  params.set("scope", scope);
   if (typeof options.topK === "number" && options.topK >= 1 && options.topK <= 200) {
     params.set("top_k", String(Math.round(options.topK)));
   }
   if (typeof options.minScore === "number" && Number.isFinite(options.minScore)) {
     params.set("min_score", String(options.minScore));
   }
-  if (options.topic && options.topic.trim()) {
-    params.set("topic", options.topic.trim());
-  }
-  if (options.region && options.region.trim()) {
-    params.set("region", options.region.trim());
+  if (scope !== "user") {
+    if (options.topic && options.topic.trim()) {
+      params.set("topic", options.topic.trim());
+    }
+    if (options.region && options.region.trim()) {
+      params.set("region", options.region.trim());
+    }
   }
 
   const url = `${PROFILE_VISUAL_API_ORIGIN}/api/v1/profiles/similar/text?${params.toString()}`;
@@ -383,6 +425,42 @@ export async function searchVisualProfilesByText(
   );
 }
 
+export async function searchVisualProfilesByImageUri(
+  imageUriOrBase64: { imageUri?: string; imageBase64?: string },
+  options: ProfileVisualSearchOptions = {}
+): Promise<ProfileImageSearchResponse> {
+  const scope = resolveNonAutoScope(options.scope);
+  const payload: Record<string, unknown> = {
+    scope,
+  };
+  if (imageUriOrBase64.imageUri) payload.image_uri = imageUriOrBase64.imageUri;
+  if (imageUriOrBase64.imageBase64) payload.image_base64 = imageUriOrBase64.imageBase64;
+  if (typeof options.topK === "number" && options.topK >= 1 && options.topK <= 200) {
+    payload.top_k = Math.round(options.topK);
+  }
+  if (typeof options.minScore === "number" && Number.isFinite(options.minScore)) {
+    payload.min_score = options.minScore;
+  }
+  if (scope !== "user") {
+    if (options.topic && options.topic.trim()) payload.topic = options.topic.trim();
+    if (options.region && options.region.trim()) payload.region = options.region.trim();
+  }
+
+  return requestJson<ProfileImageSearchResponse>(
+    `${PROFILE_VISUAL_API_ORIGIN}/api/v1/profiles/similar/image`,
+    {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    },
+    options.signal,
+    options.timeoutMs ?? 60000
+  );
+}
+
 export async function searchVisualProfilesByUpload(
   file: File,
   options: ProfileVisualSearchOptions = {}
@@ -392,19 +470,23 @@ export async function searchVisualProfilesByUpload(
     throw new Error(validationError);
   }
 
+  const scope = resolveNonAutoScope(options.scope);
   const formData = new FormData();
   formData.append("file", file, file.name || "query-image.png");
+  formData.append("scope", scope);
   if (typeof options.topK === "number" && options.topK >= 1 && options.topK <= 200) {
     formData.append("top_k", String(Math.round(options.topK)));
   }
   if (typeof options.minScore === "number" && Number.isFinite(options.minScore)) {
     formData.append("min_score", String(options.minScore));
   }
-  if (options.topic && options.topic.trim()) {
-    formData.append("topic", options.topic.trim());
-  }
-  if (options.region && options.region.trim()) {
-    formData.append("region", options.region.trim());
+  if (scope !== "user") {
+    if (options.topic && options.topic.trim()) {
+      formData.append("topic", options.topic.trim());
+    }
+    if (options.region && options.region.trim()) {
+      formData.append("region", options.region.trim());
+    }
   }
 
   const url = `${PROFILE_VISUAL_API_ORIGIN}/api/v1/profiles/similar/upload`;
