@@ -18,6 +18,7 @@ import {
   Upload,
   User,
   X,
+  ZoomIn,
 } from "lucide-vue-next";
 import MemoryQuickToggle from "../memory/MemoryQuickToggle.vue";
 import {
@@ -784,11 +785,30 @@ const activeScannedFallback = computed(() => {
   return indexedChannelsCount.value;
 });
 
+const previewHit = ref<ProfileSimilarityHit | null>(null);
+
+function openAvatarPreview(hit: ProfileSimilarityHit) {
+  if (failedImageKeys.value[getHitKey(hit)]) return;
+  previewHit.value = hit;
+}
+
+function closeAvatarPreview() {
+  previewHit.value = null;
+}
+
+function handleLightboxKeydown(event: KeyboardEvent) {
+  if (event.key === "Escape" && previewHit.value) {
+    closeAvatarPreview();
+  }
+}
+
 onMounted(() => {
   void loadIndexStatus();
+  window.addEventListener("keydown", handleLightboxKeydown);
 });
 
 onUnmounted(() => {
+  window.removeEventListener("keydown", handleLightboxKeydown);
   if (searchAbortController) searchAbortController.abort();
   if (statusAbortController) statusAbortController.abort();
   if (filterRerunTimer) clearTimeout(filterRerunTimer);
@@ -1300,21 +1320,18 @@ defineExpose({
         <Loader2 class="w-4 h-4 animate-spin shrink-0" />
         <span>{{ t("channels.visualComputingQuery") }}</span>
       </div>
-      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 xl:grid-cols-8 gap-2.5 sm:gap-3">
         <div
-          v-for="n in 4"
+          v-for="n in 8"
           :key="n"
-          class="p-4 rounded-2xl border border-gray-200/70 dark:border-gray-700/70 space-y-3 animate-pulse"
+          class="rounded-xl border border-gray-200/70 dark:border-gray-700/70 overflow-hidden animate-pulse"
         >
-          <div class="flex items-center gap-3">
-            <div class="w-12 h-12 rounded-2xl bg-gray-200 dark:bg-gray-700 shrink-0"></div>
-            <div class="flex-1 space-y-1.5">
-              <div class="h-3 bg-gray-200 dark:bg-gray-700 rounded w-3/4"></div>
-              <div class="h-2.5 bg-gray-100 dark:bg-gray-700/60 rounded w-1/2"></div>
-            </div>
+          <div class="w-full aspect-square bg-gray-200 dark:bg-gray-700"></div>
+          <div class="p-2.5 space-y-2">
+            <div class="h-3 bg-gray-200 dark:bg-gray-700 rounded w-3/4"></div>
+            <div class="h-2 bg-gray-100 dark:bg-gray-700/60 rounded w-1/2"></div>
+            <div class="h-1.5 bg-gray-100 dark:bg-gray-700/60 rounded w-full"></div>
           </div>
-          <div class="h-2 bg-gray-100 dark:bg-gray-700/60 rounded w-full"></div>
-          <div class="h-2.5 bg-gray-100 dark:bg-gray-700/60 rounded w-2/3"></div>
         </div>
       </div>
     </div>
@@ -1372,142 +1389,154 @@ defineExpose({
     <!-- Populated Results: Card View -->
     <div
       v-else-if="results.length > 0 && viewMode === 'card'"
-      class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 pt-1"
+      class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 xl:grid-cols-8 gap-2.5 sm:gap-3 pt-1"
     >
       <article
         v-for="hit in results"
         :key="getHitKey(hit)"
-        class="group relative flex flex-col justify-between p-4 rounded-2xl border border-gray-200/80 dark:border-gray-700/80 bg-gray-50/40 dark:bg-gray-900/35 hover:border-teal-500/40 transition-colors"
+        class="group relative flex flex-col justify-between overflow-hidden rounded-xl border border-gray-200/80 dark:border-gray-700/80 bg-gray-50/40 dark:bg-gray-900/35 hover:border-teal-500/40 transition-colors"
       >
         <MemoryQuickToggle
           v-if="!isUserHit(hit)"
           item-type="channel"
           :channel="buildMemoryChannelPayload(hit)"
           source-tab="explorer"
-          offset-class="top-3 right-3"
+          offset-class="top-1.5 right-1.5 z-10"
         />
 
-        <div class="space-y-3">
-          <!-- Identity Header -->
-          <div :class="['flex items-start gap-3', !isUserHit(hit) ? 'pr-7' : '']">
-            <div class="relative shrink-0 w-12 h-12 rounded-2xl overflow-hidden border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-900 flex items-center justify-center">
-              <img
-                v-if="!failedImageKeys[getHitKey(hit)]"
-                :src="getHitAvatarUrl(hit)"
-                :alt="getHitTitle(hit)"
-                referrerPolicy="no-referrer"
-                @error="handleMatchImageError($event, getHitKey(hit))"
-                class="w-full h-full object-cover"
-              />
-              <span
-                v-else
-                class="text-sm font-semibold text-gray-500 dark:text-gray-400 select-none"
-              >
-                {{ getDisplayInitial(getHitTitle(hit)) }}
-              </span>
-            </div>
+        <!-- Compact Square Avatar Showcase -->
+        <div
+          @click="openAvatarPreview(hit)"
+          :class="[
+            'relative w-full aspect-square overflow-hidden bg-gray-100 dark:bg-gray-900 border-b border-gray-200/70 dark:border-gray-700/70 flex items-center justify-center',
+            !failedImageKeys[getHitKey(hit)] ? 'cursor-zoom-in' : '',
+          ]"
+        >
+          <img
+            v-if="!failedImageKeys[getHitKey(hit)]"
+            :src="getHitAvatarUrl(hit)"
+            :alt="getHitTitle(hit)"
+            referrerPolicy="no-referrer"
+            @error="handleMatchImageError($event, getHitKey(hit))"
+            class="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
+          />
+          <span
+            v-else
+            class="text-2xl font-bold text-gray-400 dark:text-gray-500 select-none"
+          >
+            {{ getDisplayInitial(getHitTitle(hit)) }}
+          </span>
 
-            <div class="min-w-0 flex-1">
+          <span
+            v-if="!failedImageKeys[getHitKey(hit)]"
+            class="pointer-events-none absolute bottom-1.5 right-1.5 inline-flex items-center justify-center w-6 h-6 rounded-md bg-black/50 text-white backdrop-blur-sm opacity-0 group-hover:opacity-100 transition-opacity duration-200"
+            aria-hidden="true"
+          >
+            <ZoomIn class="w-3 h-3" />
+          </span>
+        </div>
+
+        <div class="p-2.5 flex-1 flex flex-col justify-between">
+          <div class="space-y-2">
+            <!-- Identity Header -->
+            <div class="min-w-0">
               <h4
-                class="text-xs font-semibold text-gray-900 dark:text-white truncate"
+                class="text-[11px] font-semibold text-gray-900 dark:text-white truncate leading-tight"
                 :title="getHitTitle(hit)"
               >
                 {{ getHitTitle(hit) }}
               </h4>
-              <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-gray-500 dark:text-gray-400 mt-0.5">
-                <span class="truncate max-w-[130px]">@{{ hit.channel_key }}</span>
-                <span aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
+              <div class="flex items-center gap-1 text-[10px] text-gray-500 dark:text-gray-400 mt-0.5 min-w-0">
+                <User v-if="isUserHit(hit)" class="w-2.5 h-2.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                <Hash v-else class="w-2.5 h-2.5 text-teal-600 dark:text-teal-400 shrink-0" />
+                <span class="truncate" :title="`@${hit.channel_key}`">@{{ hit.channel_key }}</span>
+                <CopyCheck
+                  v-if="hit.exact_clone"
+                  class="w-2.5 h-2.5 text-amber-600 dark:text-amber-400 shrink-0 ml-auto"
+                  :title="t('channels.visualExactClone')"
+                />
+              </div>
+            </div>
+
+            <!-- Cosine Similarity Score Row (Tabular Numerals + Bar) -->
+            <div class="space-y-1">
+              <div class="flex items-center justify-between gap-1 text-[10px] tabular-nums">
                 <span
                   :class="[
-                    'inline-flex items-center gap-0.5 whitespace-nowrap',
+                    'truncate',
                     isUserHit(hit)
                       ? 'text-indigo-700 dark:text-indigo-400 font-medium'
                       : 'text-gray-500 dark:text-gray-400',
                   ]"
                 >
-                  <User v-if="isUserHit(hit)" class="w-3 h-3 shrink-0" />
-                  <Hash v-else class="w-3 h-3 text-teal-600 dark:text-teal-400 shrink-0" />
-                  <span>{{ formatEntityTypeLabel(hit.entity_type) }}</span>
+                  {{ formatEntityTypeLabel(hit.entity_type) }}
                 </span>
-                <template v-if="hit.exact_clone">
-                  <span aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
-                  <span class="inline-flex items-center gap-0.5 font-semibold text-amber-700 dark:text-amber-400 whitespace-nowrap">
-                    <CopyCheck class="w-3 h-3 shrink-0" />
-                    <span>{{ t("channels.visualExactClone") }}</span>
-                  </span>
-                </template>
+                <span :class="['font-mono font-semibold shrink-0', scoreTextClass(hit.similarity)]">
+                  {{ formatScorePercent(hit.similarity) }}
+                </span>
+              </div>
+              <div class="w-full h-1 bg-gray-200/80 dark:bg-gray-700/80 rounded-full overflow-hidden">
+                <div
+                  :class="['h-full rounded-full', scoreBarClass(hit.similarity)]"
+                  :style="{ width: scoreBarWidth(hit.similarity) }"
+                ></div>
               </div>
             </div>
-          </div>
 
-          <!-- Cosine Similarity Score Row (Tabular Numerals + Bar) -->
-          <div class="space-y-1">
-            <div class="flex items-center justify-between text-[11px] tabular-nums">
-              <span class="text-gray-500 dark:text-gray-400">{{ t("channels.visualSimilarityScore") }}</span>
-              <span :class="['font-mono font-semibold', scoreTextClass(hit.similarity)]">
-                {{ formatScorePercent(hit.similarity) }}
-              </span>
-            </div>
-            <div class="w-full h-1 bg-gray-200/80 dark:bg-gray-700/80 rounded-full overflow-hidden">
-              <div
-                :class="['h-full rounded-full', scoreBarClass(hit.similarity)]"
-                :style="{ width: scoreBarWidth(hit.similarity) }"
-              ></div>
+            <!-- Clean Unboxed Metadata Line -->
+            <div
+              v-if="buildHitMetadataSegments(hit).length > 0"
+              class="text-[10px] text-gray-500 dark:text-gray-400 tabular-nums leading-snug line-clamp-2"
+              :title="buildHitMetadataSegments(hit).join(' · ')"
+            >
+              {{ buildHitMetadataSegments(hit).join(" · ") }}
             </div>
           </div>
 
-          <!-- Clean Unboxed Metadata Line -->
-          <div
-            v-if="buildHitMetadataSegments(hit).length > 0"
-            class="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] text-gray-500 dark:text-gray-400 tabular-nums leading-relaxed"
-          >
-            <template v-for="(seg, idx) in buildHitMetadataSegments(hit)" :key="`${getHitKey(hit)}-seg-${idx}`">
-              <span v-if="idx > 0" aria-hidden="true" class="text-gray-300 dark:text-gray-600">·</span>
-              <span class="truncate max-w-full">{{ seg }}</span>
+          <!-- Compact Card Actions (Fits cleanly in 8-col grid) -->
+          <div class="flex items-center gap-1 mt-2.5 pt-2 border-t border-gray-200/70 dark:border-gray-700/60">
+            <template v-if="!isUserHit(hit)">
+              <button
+                type="button"
+                @click="handleOpenExplorer(hit)"
+                class="flex-1 min-w-0 inline-flex items-center justify-center gap-0.5 px-1.5 py-1 rounded-lg text-[10px] font-medium bg-white dark:bg-gray-800 hover:bg-teal-600 text-teal-700 dark:text-teal-400 hover:text-white border border-gray-200 dark:border-gray-700 hover:border-transparent transition-colors cursor-pointer"
+                :title="t('channels.archive')"
+              >
+                <span class="truncate">{{ t("channels.archive") }}</span>
+                <ExternalLink class="w-2.5 h-2.5 shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                @click="handleInspectProfile(hit)"
+                class="flex-1 min-w-0 inline-flex items-center justify-center px-1.5 py-1 rounded-lg text-[10px] font-medium bg-white dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-700 transition-colors cursor-pointer"
+                :title="t('channels.visualInspect')"
+              >
+                <span class="truncate">{{ t("channels.visualInspect") }}</span>
+              </button>
             </template>
+            <template v-else>
+              <button
+                type="button"
+                @click="handleInspectProfile(hit)"
+                class="flex-1 min-w-0 inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg text-[10px] font-medium bg-white dark:bg-gray-800 hover:bg-teal-600 text-teal-700 dark:text-teal-400 hover:text-white border border-gray-200 dark:border-gray-700 hover:border-transparent transition-colors cursor-pointer"
+                :title="t('channels.visualInspect')"
+              >
+                <User class="w-2.5 h-2.5 shrink-0" />
+                <span class="truncate">{{ t("channels.visualInspect") }}</span>
+              </button>
+            </template>
+
+            <button
+              type="button"
+              @click="handleFindSimilarFromHit(hit)"
+              class="inline-flex items-center justify-center p-1 rounded-lg text-[10px] font-medium bg-white dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-700 transition-colors cursor-pointer shrink-0"
+              :title="t('channels.visualFindSimilarAction')"
+              :aria-label="t('channels.visualFindSimilarAction')"
+            >
+              <ScanSearch class="w-3 h-3 text-teal-600 dark:text-teal-400 shrink-0" />
+            </button>
           </div>
-        </div>
-
-        <!-- Card Actions (Adapts cleanly for Channel vs User entities) -->
-        <div class="flex items-center gap-1.5 mt-4 pt-3 border-t border-gray-200/70 dark:border-gray-700/60">
-          <template v-if="!isUserHit(hit)">
-            <button
-              type="button"
-              @click="handleOpenExplorer(hit)"
-              class="flex-1 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-gray-800 hover:bg-teal-600 text-teal-700 dark:text-teal-400 hover:text-white border border-gray-200 dark:border-gray-700 hover:border-transparent transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <span>{{ t("channels.archive") }}</span>
-              <ExternalLink class="w-3 h-3 shrink-0" />
-            </button>
-
-            <button
-              type="button"
-              @click="handleInspectProfile(hit)"
-              class="inline-flex items-center justify-center px-2.5 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              {{ t("channels.visualInspect") }}
-            </button>
-          </template>
-          <template v-else>
-            <button
-              type="button"
-              @click="handleInspectProfile(hit)"
-              class="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-gray-800 hover:bg-teal-600 text-teal-700 dark:text-teal-400 hover:text-white border border-gray-200 dark:border-gray-700 hover:border-transparent transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <User class="w-3 h-3 shrink-0" />
-              <span>{{ t("channels.visualInspect") }}</span>
-            </button>
-          </template>
-
-          <button
-            type="button"
-            @click="handleFindSimilarFromHit(hit)"
-            class="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            :title="t('channels.visualFindSimilarAction')"
-          >
-            <ScanSearch class="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
-            <span>{{ t("channels.visualSimilarShort") }}</span>
-          </button>
         </div>
       </article>
     </div>
@@ -1520,30 +1549,43 @@ defineExpose({
       <div
         v-for="hit in results"
         :key="getHitKey(hit)"
-        class="group relative flex flex-col md:flex-row md:items-center justify-between gap-3 px-4 py-3 bg-white dark:bg-gray-800 hover:bg-gray-50/80 dark:hover:bg-gray-750/60 transition-colors"
+        class="group relative flex flex-col md:flex-row md:items-center justify-between gap-4 px-4 py-3.5 bg-white dark:bg-gray-800 hover:bg-gray-50/80 dark:hover:bg-gray-750/60 transition-colors"
       >
-        <!-- Left: Avatar + Identity -->
-        <div class="flex items-center gap-3 min-w-[210px] md:w-64 shrink-0">
-          <div class="w-10 h-10 rounded-xl overflow-hidden border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-900 shrink-0 flex items-center justify-center">
+        <!-- Left: Large Avatar + Identity -->
+        <div class="flex items-center gap-4 min-w-[260px] md:w-80 shrink-0">
+          <div
+            @click="openAvatarPreview(hit)"
+            :class="[
+              'relative w-20 h-20 sm:w-24 sm:h-24 rounded-2xl overflow-hidden border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-900 shrink-0 flex items-center justify-center shadow-xs',
+              !failedImageKeys[getHitKey(hit)] ? 'cursor-zoom-in' : '',
+            ]"
+          >
             <img
               v-if="!failedImageKeys[getHitKey(hit)]"
               :src="getHitAvatarUrl(hit)"
               :alt="getHitTitle(hit)"
               referrerPolicy="no-referrer"
               @error="handleMatchImageError($event, getHitKey(hit))"
-              class="w-full h-full object-cover"
+              class="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
             />
-            <span v-else class="text-xs font-semibold text-gray-500 dark:text-gray-400">
+            <span v-else class="text-lg font-semibold text-gray-500 dark:text-gray-400 select-none">
               {{ getDisplayInitial(getHitTitle(hit)) }}
+            </span>
+            <span
+              v-if="!failedImageKeys[getHitKey(hit)]"
+              class="pointer-events-none absolute bottom-1.5 right-1.5 inline-flex items-center justify-center w-6 h-6 rounded-md bg-black/50 text-white backdrop-blur-sm opacity-0 group-hover:opacity-100 transition-opacity duration-200"
+              aria-hidden="true"
+            >
+              <ZoomIn class="w-3 h-3" />
             </span>
           </div>
           <div class="min-w-0 flex-1">
-            <div class="text-xs font-semibold text-gray-900 dark:text-white truncate">
+            <div class="text-sm font-semibold text-gray-900 dark:text-white truncate" :title="getHitTitle(hit)">
               {{ getHitTitle(hit) }}
             </div>
-            <div class="flex items-center gap-1.5 text-[11px] text-gray-500 dark:text-gray-400 truncate mt-0.5">
-              <User v-if="isUserHit(hit)" class="w-3 h-3 text-indigo-600 dark:text-indigo-400 shrink-0" />
-              <Hash v-else class="w-3 h-3 text-teal-600 dark:text-teal-400 shrink-0" />
+            <div class="flex items-center gap-1.5 text-xs text-gray-500 dark:text-gray-400 truncate mt-0.5">
+              <User v-if="isUserHit(hit)" class="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+              <Hash v-else class="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
               <span class="truncate">@{{ hit.channel_key }}</span>
             </div>
           </div>
@@ -1601,7 +1643,7 @@ defineExpose({
               :class="[
                 'inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap',
                 isUserHit(hit)
-                  ? 'bg-gray-50 dark:bg-gray-900 hover:bg-teal-600 text-teal-700 dark:text-teal-400 hover:text-white border-gray-200 dark:border-gray-700 hover:border-transparent'
+                  ? 'bg-gray-50 dark:bg-gray-900 hover:bg-teal-600 text-teal-700 dark:text-teal-400 hover:text-white border border-gray-200 dark:border-gray-700 hover:border-transparent'
                   : 'bg-gray-50 dark:bg-gray-900 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 border-gray-200 dark:border-gray-700',
               ]"
             >
@@ -1621,5 +1663,46 @@ defineExpose({
         </div>
       </div>
     </div>
+
+    <!-- Full-Resolution Avatar Preview Lightbox -->
+    <Teleport to="body">
+      <div
+        v-if="previewHit"
+        @click.self="closeAvatarPreview"
+        class="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+      >
+        <div class="relative w-full max-w-lg rounded-3xl overflow-hidden bg-white dark:bg-gray-900 border border-gray-200/80 dark:border-gray-700/80 shadow-2xl">
+          <div class="relative w-full aspect-square bg-gray-100 dark:bg-gray-950 flex items-center justify-center">
+            <img
+              :src="getHitAvatarUrl(previewHit)"
+              :alt="getHitTitle(previewHit)"
+              referrerPolicy="no-referrer"
+              class="w-full h-full object-contain"
+            />
+            <button
+              type="button"
+              @click="closeAvatarPreview"
+              class="absolute top-3 right-3 p-2 rounded-xl bg-black/60 hover:bg-black/80 text-white backdrop-blur-md transition-colors cursor-pointer"
+              :aria-label="t('common.close') || 'Close'"
+            >
+              <X class="w-4 h-4" />
+            </button>
+          </div>
+          <div class="flex items-center justify-between gap-3 px-5 py-3.5 bg-white dark:bg-gray-900 border-t border-gray-200/70 dark:border-gray-800">
+            <div class="min-w-0">
+              <div class="text-sm font-semibold text-gray-900 dark:text-white truncate">
+                {{ getHitTitle(previewHit) }}
+              </div>
+              <div class="text-xs text-gray-500 dark:text-gray-400 truncate">
+                @{{ previewHit.channel_key }} · {{ formatEntityTypeLabel(previewHit.entity_type) }}
+              </div>
+            </div>
+            <span :class="['text-xs font-mono font-semibold tabular-nums shrink-0', scoreTextClass(previewHit.similarity)]">
+              {{ formatScorePercent(previewHit.similarity) }}
+            </span>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </section>
 </template>

@@ -17377,58 +17377,125 @@ const searchChannel = async () => {
   isScrapingDisabled.value = isPrivateChannelTarget(name);
 
   try {
-    let metaRes = await fetch(
-      `https://i.gogingko.net/api/v1/v/telegram-channel/${name}`,
+    const initialName = name;
+    const buildPostsUrl = (targetName: string, includeBinit: boolean) =>
+      includeBinit && binit
+        ? `https://i.gogingko.net/api/v1/last/${targetName}?n=25&b=${binit}`
+        : `https://i.gogingko.net/api/v1/last/${targetName}?n=25`;
+
+    const fetchPostsSafe = (targetName: string, includeBinit: boolean) =>
+      fetch(buildPostsUrl(targetName, includeBinit), {
+        headers: {
+          'x-gos-rawcontent': '1',
+        },
+        signal: abortSignal,
+      })
+        .then((res) => ({ res, err: null as any }))
+        .catch((err) => ({ res: null as Response | null, err }));
+
+    const fetchProfileSafe = (targetName: string) =>
+      fetch(`https://i.gogingko.net/api/v1/v/profiles/CG-${targetName}`, { signal: abortSignal })
+        .catch((e: any) => {
+          if (e?.name !== 'AbortError') {
+            console.error("Failed to fetch forwards", e);
+          }
+          return null;
+        });
+
+    const fetchResolveSafe = (targetName: string) =>
+      fetch(`https://i.gogingko.net/api/v1/z/test2/dict_tg_resolve/${targetName}`, { signal: abortSignal })
+        .catch(() => null);
+
+    // Wave 1: Fire primary metadata, resolve cache, forwards profile, and initial posts in parallel.
+    // For numeric/private IDs, also speculate the alternate -100 prefix form in parallel to avoid a 2nd RTT on 404.
+    const metaPromise = fetch(
+      `https://i.gogingko.net/api/v1/v/telegram-channel/${initialName}`,
       { signal: abortSignal }
     );
+    const altMetaTarget =
+      initialName.startsWith('-100')
+        ? initialName.slice(4)
+        : (isNumName.value && !initialName.startsWith('-'))
+          ? `-100${initialName}`
+          : null;
+    const altMetaPromise = altMetaTarget
+      ? fetch(`https://i.gogingko.net/api/v1/v/telegram-channel/${altMetaTarget}`, { signal: abortSignal }).catch(() => null)
+      : null;
+
+    const initialResolvePromise = fetchResolveSafe(initialName);
+    const initialProfilePromise = fetchProfileSafe(initialName);
+    const initialPostsPromise = fetchPostsSafe(initialName, true);
+
+    let metaRes = await metaPromise;
     if (currentReqId !== explorerRequestId) return;
 
-    // need to check if it is private channel id if 404
-    if (metaRes.status === 404 && name.startsWith('-100')) {
-      metaRes = await fetch(
-        `https://i.gogingko.net/api/v1/v/telegram-channel/${name.slice(4)}`,
-        { signal: abortSignal }
-      );
+    // Handle private/numeric channel ID alternate lookup if primary metadata returned 404
+    if (metaRes.status === 404 && initialName.startsWith('-100') && altMetaPromise) {
+      const strippedRes = await altMetaPromise;
       if (currentReqId !== explorerRequestId) return;
-    } else if (metaRes.status === 404 && isNumName.value && !name.startsWith('-100') && !name.startsWith('-')) {
-      const prefixedName = `-100${name}`;
-      const prefixedRes = await fetch(
-        `https://i.gogingko.net/api/v1/v/telegram-channel/${prefixedName}`,
-        { signal: abortSignal }
-      );
+      if (strippedRes) {
+        metaRes = strippedRes;
+      }
+    } else if (metaRes.status === 404 && isNumName.value && !initialName.startsWith('-100') && !initialName.startsWith('-') && altMetaPromise) {
+      const prefixedRes = await altMetaPromise;
       if (currentReqId !== explorerRequestId) return;
-      if (prefixedRes.ok) {
-        name = prefixedName;
+      if (prefixedRes && prefixedRes.ok) {
+        name = `-100${initialName}`;
         currentChannelName.value = name;
         isScrapingDisabled.value = true;
         metaRes = prefixedRes;
       }
     }
-    // try to lookup the resolve cache, even metaRes.stats is ok
-    const resolveRes = await fetch(`https://i.gogingko.net/api/v1/z/test2/dict_tg_resolve/${name}`, { signal: abortSignal });
+
+    // Track which name we already checked in dict_tg_resolve to avoid duplicate lookups later
+    const resolveCheckedName = name;
+    const resolveRes =
+      name === initialName
+        ? await initialResolvePromise
+        : await fetchResolveSafe(name);
     if (currentReqId !== explorerRequestId) return;
-    if (resolveRes.ok) {
+
+    let activeProfilePromise: Promise<Response | null> =
+      name === initialName ? initialProfilePromise : fetchProfileSafe(name);
+    let activePostsPromise: Promise<{ res: Response | null; err: any }> =
+      name === initialName ? initialPostsPromise : fetchPostsSafe(name, true);
+
+    if (resolveRes && resolveRes.ok) {
       const data = await resolveRes.json();
       if (currentReqId !== explorerRequestId) return;
       if (data.state == 0 && data.gso?.result) {
-        name = data.gso.result;
+        const resolvedName = data.gso.result;
+        name = resolvedName;
         currentChannelName.value = name;
         isScrapingDisabled.value = isPrivateChannelTarget(name);
-        metaRes = await fetch(
+
+        // Fetch resolved metadata, profile, and posts in parallel
+        const resolvedMetaPromise = fetch(
           `https://i.gogingko.net/api/v1/v/telegram-channel/${name}`,
           { signal: abortSignal }
         );
+        if (name !== initialName) {
+          activeProfilePromise = fetchProfileSafe(name);
+          activePostsPromise = fetchPostsSafe(name, true);
+        }
+        metaRes = await resolvedMetaPromise;
         if (currentReqId !== explorerRequestId) return;
       }
     }
-    // try to lookup the mjobs counter
+
+    // If metadata is still 404, query mjobs, telegram-user, and prefix suggestions in parallel (1 RTT instead of 3)
     if (metaRes.status === 404) {
-      const mjobsRes = await fetch(
-        `https://i.gogingko.net/api/v1/z/JOB_TG/mjobs/${name}`,
-        { signal: abortSignal }
-      );
+      const [mjobsRes, userRes, fallbackRes] = await Promise.all([
+        fetch(`https://i.gogingko.net/api/v1/z/JOB_TG/mjobs/${name}`, { signal: abortSignal }).catch(() => null),
+        fetch(`https://i.gogingko.net/api/v1/v/telegram-user/${name}`, { signal: abortSignal }).catch(() => null),
+        fetch(
+          `https://i.gogingko.net/api/v1/zr/telegram-channel?prefix=${encodeURIComponent(name)}&k=24`,
+          { signal: abortSignal }
+        ).catch(() => null),
+      ]);
       if (currentReqId !== explorerRequestId) return;
-      if (mjobsRes.ok) {
+
+      if (mjobsRes && mjobsRes.ok) {
         const data = await mjobsRes.json();
         if (currentReqId !== explorerRequestId) return;
         if (data.state == 0 && data.gso?.result) {
@@ -17446,51 +17513,37 @@ const searchChannel = async () => {
               'Content-Type': 'application/json'
             }
           });
-        } else {
-          // this means channel/group not found in mjobs, try to fetch from telegram-user?
-          const userRes = await fetch(
-            `https://i.gogingko.net/api/v1/v/telegram-user/${name}`,
-            { signal: abortSignal }
-          );
-          if (currentReqId !== explorerRequestId) return;
-          if (userRes.ok) {
-            loading.value = false;
-            // this means we found the name in USER, just notify user
-            toastMessage.value = `The name you input ${name} is a Telegram User!`;
-            toastType.value = "info";
-            setTimeout(() => {
-              toastMessage.value = "";
-              jumpToChannelsLookup(name);
-              window.scrollTo({ top: 0, behavior: "smooth" });
-            }, 4000);
-            return;
-          }
+        } else if (userRes && userRes.ok) {
+          loading.value = false;
+          // this means we found the name in USER, just notify user
+          toastMessage.value = `The name you input ${name} is a Telegram User!`;
+          toastType.value = "info";
+          setTimeout(() => {
+            toastMessage.value = "";
+            jumpToChannelsLookup(name);
+            window.scrollTo({ top: 0, behavior: "smooth" });
+          }, 4000);
+          return;
         }
       }
-    }
-    if (metaRes.status === 404) {
-      const fallbackRes = await fetch(
-        `https://i.gogingko.net/api/v1/zr/telegram-channel?prefix=${encodeURIComponent(
-          name
-        )}&k=24`,
-        { signal: abortSignal }
-      );
-      if (currentReqId !== explorerRequestId) return;
-      if (fallbackRes.ok) {
-        const data = await fallbackRes.json();
-        if (currentReqId !== explorerRequestId) return;
-        suggestedChannels.value = data.keys || [];
-        toastMessage.value = `Channel ${name} not found but fetched ${suggestedChannels.value.length} suggestions`;
-        toastType.value = "info";
-      } else {
-        toastMessage.value = `Channel ${name} not found and could not fetch suggestions`;
-        toastType.value = "error";
+
+      if (metaRes.status === 404) {
+        if (fallbackRes && fallbackRes.ok) {
+          const data = await fallbackRes.json();
+          if (currentReqId !== explorerRequestId) return;
+          suggestedChannels.value = data.keys || [];
+          toastMessage.value = `Channel ${name} not found but fetched ${suggestedChannels.value.length} suggestions`;
+          toastType.value = "info";
+        } else {
+          toastMessage.value = `Channel ${name} not found and could not fetch suggestions`;
+          toastType.value = "error";
+        }
+        setTimeout(() => {
+          toastMessage.value = "";
+        }, 4000);
+        loading.value = false;
+        return;
       }
-      setTimeout(() => {
-        toastMessage.value = "";
-      }, 4000);
-      loading.value = false;
-      return;
     }
 
     if (!metaRes.ok) {
@@ -17516,32 +17569,30 @@ const searchChannel = async () => {
     }
     metadata.value = metaData;
 
-    try {
-      const profileRes = await fetch(`https://i.gogingko.net/api/v1/v/profiles/CG-${name}`, { signal: abortSignal });
-      if (currentReqId === explorerRequestId && profileRes.ok) {
+    // Bind forwards/fto asynchronously as soon as profile response settles (without blocking posts rendering)
+    void activeProfilePromise
+      .then(async (profileRes) => {
+        if (currentReqId !== explorerRequestId || !profileRes || !profileRes.ok) return;
         const profileData = await profileRes.json();
         if (currentReqId === explorerRequestId) {
           forwardsChannels.value = profileData.forwards || [];
           ftoChannels.value = profileData.fto || [];
         }
-      }
-    } catch (e: any) {
-      if (e?.name !== 'AbortError') {
-        console.error("Failed to fetch forwards", e);
-      }
-    }
+      })
+      .catch((e: any) => {
+        if (e?.name !== 'AbortError') {
+          console.error("Failed to fetch forwards", e);
+        }
+      });
 
-    let postsRes = await fetch(
-      binit ? `https://i.gogingko.net/api/v1/last/${name}?n=25&b=${binit}` : `https://i.gogingko.net/api/v1/last/${name}?n=25`, {
-        headers: {
-          'x-gos-rawcontent': '1',
-        },
-        signal: abortSignal
-      }
-    );
+    const initialPostsOutcome = await activePostsPromise;
     if (currentReqId !== explorerRequestId) return;
+    if (initialPostsOutcome.err) {
+      throw initialPostsOutcome.err;
+    }
+    let postsRes = initialPostsOutcome.res;
 
-    if (postsRes.ok) {
+    if (postsRes && postsRes.ok) {
       let postsData = await postsRes.json();
       if (currentReqId !== explorerRequestId) return;
 
@@ -17563,12 +17614,12 @@ const searchChannel = async () => {
            postsData = await postsRes.json();
            if (currentReqId !== explorerRequestId) return;
           }
-        } else {
-          // check resolve cache
-          const resolveRes = await fetch(`https://i.gogingko.net/api/v1/z/test2/dict_tg_resolve/${name}`, { signal: abortSignal });
+        } else if (resolveCheckedName !== name) {
+          // Only re-check resolve cache if name changed since our initial resolve check
+          const secondResolveRes = await fetch(`https://i.gogingko.net/api/v1/z/test2/dict_tg_resolve/${name}`, { signal: abortSignal });
           if (currentReqId !== explorerRequestId) return;
-          if (resolveRes.ok) {
-            const data = await resolveRes.json();
+          if (secondResolveRes.ok) {
+            const data = await secondResolveRes.json();
             if (currentReqId !== explorerRequestId) return;
             if (data.state == 0 && data.gso?.result) {
               name = data.gso.result;
@@ -17634,7 +17685,8 @@ const searchChannel = async () => {
         setTimeout(() => {
           toastMessage.value = "";
         }, 4000);
-        await scheduleScrape();
+        // Dispatch background scrape scheduling without keeping loading spinner blocked
+        void scheduleScrape();
       }
     }
   } catch (err: any) {
