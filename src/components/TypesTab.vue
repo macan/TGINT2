@@ -23,7 +23,6 @@ import {
   Layers,
   Cpu,
   Clock,
-  Compass,
   Check,
   Radio,
   FileText,
@@ -40,7 +39,12 @@ import {
   Info,
   Languages,
   Database,
-  LayoutGrid
+  LayoutGrid,
+  Cloud,
+  CloudOff,
+  Download,
+  MessageSquare,
+  ChevronDown
 } from "lucide-vue-next";
 import { useI18n } from "../i18n";
 import {
@@ -86,16 +90,26 @@ import {
   compareCompactRecords
 } from "../utils/typesCompactIndex";
 import TypesTileTreemapFilter from "./types/TypesTileTreemapFilter.vue";
+import TypesChannelSimilarityLookup from "./types/TypesChannelSimilarityLookup.vue";
 import ChannelSuggestionsPanel from "./ChannelSuggestionsPanel.vue";
 import {
-  buildPrecomputedSimilarityIndex,
-  getSimilarityIndexStatus,
-  invalidateChannelSimilarityCache,
-  subscribeSimilarityIndexProgress,
-  type IndexingProgressEvent,
-  type SimilarityIndexStatus,
-} from "../utils/channelSimilarityClient";
-import { isWorkerAutoStartAllowed } from "../utils/computeWorkerRegistry";
+  searchSimilarChannelsByChannel,
+  type ChannelClassificationProfile,
+  type ChannelSimilarityHit,
+} from "../utils/remoteChannelSimilarity";
+import {
+  fetchDirectorySummary,
+  queryDirectoryChannels,
+  lookupDirectoryChannel,
+  buildDirectoryExportUrl,
+  clearDirectoryChannelsCache,
+  mapDirectoryChannelToClassified,
+  mapUiSortToDirectorySort,
+  TypesDirectoryApiError,
+  type DirectorySummaryResponse,
+  type DirectoryFilterParams,
+  type EnrichedClassifiedChannel,
+} from "../utils/remoteTypesDirectory";
 
 import type { ListenItem } from "../types";
 
@@ -171,51 +185,6 @@ const isCacheLoaded = ref<boolean>(false);
 const isCheckingCache = ref<boolean>(false);
 const isClearingCache = ref<boolean>(false);
 const cacheLoadingProgress = ref<string>("");
-
-// Pre-computed Channel Similarity Index Status (GingkoChannelSimilarityDB)
-const simIndexStatus = ref<SimilarityIndexStatus>({
-  ready: false,
-  total: 0,
-  builtAt: null,
-  versionTag: null,
-  isBuilding: false,
-  progress: { phase: "idle", processed: 0, total: 0, percent: 0 },
-});
-const simIndexProgress = ref<IndexingProgressEvent>({
-  phase: "idle",
-  processed: 0,
-  total: 0,
-  percent: 0,
-});
-const isBuildingSimIndex = ref<boolean>(false);
-let unsubscribeSimProgress: (() => void) | null = null;
-
-const refreshSimIndexStatus = async () => {
-  const st = await getSimilarityIndexStatus();
-  simIndexStatus.value = st;
-  if (st.progress && st.progress.phase !== "idle") {
-    simIndexProgress.value = st.progress;
-  }
-  isBuildingSimIndex.value = Boolean(st.isBuilding);
-};
-
-const handleBuildOrRebuildSimIndex = async (forceRebuild: boolean) => {
-  if (isBuildingSimIndex.value && !forceRebuild) return;
-  isBuildingSimIndex.value = true;
-  try {
-    const res = await buildPrecomputedSimilarityIndex(forceRebuild);
-    simIndexStatus.value = {
-      ...simIndexStatus.value,
-      ready: res.ready,
-      total: res.total,
-      builtAt: res.builtAt,
-      isBuilding: false,
-    };
-  } finally {
-    isBuildingSimIndex.value = false;
-    await refreshSimIndexStatus();
-  }
-};
 
 // Active Page Lazy Hydration Map
 const hydratedPageMap = reactive(new Map<string, ClassifiedChannel>());
@@ -381,10 +350,71 @@ const displayProgressPercent = computed(() => {
   return Math.min(100, Math.round((displayProgressLoadedBytes.value / total) * 100));
 });
 
-// Filtering and Search State
+// Hybrid Data Source State (HTTP Directory API primary + Intelligent IndexedDB Cache failover)
+const dataSourceMode = ref<"api" | "local">("api");
+const apiHealth = ref<"checking" | "healthy" | "offline">("checking");
+const apiFailureReason = ref<string>("");
+const remoteSummary = ref<DirectorySummaryResponse | null>(null);
+const remoteChannels = ref<EnrichedClassifiedChannel[]>([]);
+const remoteTotal = ref<number>(0);
+const isLoadingRemote = ref<boolean>(false);
+const isProbingApi = ref<boolean>(false);
+const lastApiQueryMs = ref<number | null>(null);
+const showCachePanel = ref<boolean>(false);
+const showExportMenu = ref<boolean>(false);
+
+let directoryAbortController: AbortController | null = null;
+let directoryDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let bgCacheStartupTimer: ReturnType<typeof setTimeout> | null = null;
+let activeRemoteRequestSeq = 0;
+
+// Quiet non-reactive compact accumulator used when background LZ4 sync runs during Live API mode
+// so 339k records never churn Vue reactivity or JS heap while browsing HTTP API results.
+let bgQuietCompactRecords: CompactChannelRecord[] = [];
+let bgQuietIndexMap = new Map<string, number>();
+
+// Filtering and Search State (Multi-Select Topics & Regions + Multi-Domain Directory Filters)
 const searchQuery = ref("");
-const selectedTopic = ref<string>("all");
-const selectedCountry = ref<string>("all");
+const selectedTopics = ref<string[]>([]);
+const selectedCountries = ref<string[]>([]);
+const includeSecondaryTopic = ref(false);
+const includeSecondaryCountry = ref(false);
+const inListenFilter = ref<boolean | null>(null); // null = all, true = monitored in Listen, false = undiscovered
+const hasLinkedGroupFilter = ref(false);
+
+const toggleTopic = (topicKey: string) => {
+  if (topicKey === "all") {
+    selectedTopics.value = [];
+    return;
+  }
+  const idx = selectedTopics.value.indexOf(topicKey);
+  if (idx >= 0) {
+    selectedTopics.value = selectedTopics.value.filter((k) => k !== topicKey);
+  } else {
+    selectedTopics.value = [...selectedTopics.value, topicKey];
+  }
+};
+
+const toggleCountry = (countryKey: string) => {
+  if (countryKey === "all") {
+    selectedCountries.value = [];
+    return;
+  }
+  const idx = selectedCountries.value.indexOf(countryKey);
+  if (idx >= 0) {
+    selectedCountries.value = selectedCountries.value.filter((k) => k !== countryKey);
+  } else {
+    selectedCountries.value = [...selectedCountries.value, countryKey];
+  }
+};
+
+const clearTopics = () => {
+  selectedTopics.value = [];
+};
+
+const clearCountries = () => {
+  selectedCountries.value = [];
+};
 
 // View mode for category filters (classic chip buttons vs tile treemap matrix)
 const filterViewMode = ref<"classic" | "tile">(
@@ -528,7 +558,7 @@ const readValuePreset = ref<"all" | "critical" | "substantive" | "background" | 
 const readValueMinScore = ref<number>(0);
 
 const sortBy = ref<
-  "aiRelevance" | "readValDesc" | "readValAsc" | "topicConf" | "countryConf" | "domesticDesc" | "domesticAsc" | "channelAsc" | "latencyAsc"
+  "aiRelevance" | "readValDesc" | "readValAsc" | "topicConf" | "countryConf" | "domesticDesc" | "domesticAsc" | "channelAsc" | "updatedDesc" | "latencyAsc"
 >("readValDesc");
 
 // Pagination State
@@ -537,22 +567,39 @@ const pageSize = ref(24);
 const PAGE_SIZE_OPTIONS = [24, 48, 96];
 
 // Slide-over Drawer for Deep Inspection
-const selectedInspectionItem = ref<ClassifiedChannel | null>(null);
+const selectedInspectionItem = ref<EnrichedClassifiedChannel | null>(null);
 const isDrawerOpen = ref(false);
-const drawerHistory = ref<ClassifiedChannel[]>([]);
+const drawerHistory = ref<EnrichedClassifiedChannel[]>([]);
 const drawerSuggestionsRef = ref<HTMLElement | null>(null);
 
 const openDrawer = async (
-  item: ClassifiedChannel,
+  item: EnrichedClassifiedChannel,
   options?: { focusSimilar?: boolean; pushHistory?: boolean }
 ) => {
   const mapKey = normalizeChannelKey(item.channel);
-  let fullItem = hydratedPageMap.get(mapKey) || item;
-  if (!fullItem.readValueLegend || Object.keys(fullItem.topicProbs || {}).length <= 1) {
-    const fromDb = await getChannelByHandle(item.channel);
-    if (fromDb) {
-      fullItem = fromDb;
-      hydratedPageMap.set(mapKey, fromDb);
+  let fullItem: EnrichedClassifiedChannel = hydratedPageMap.get(mapKey) || item;
+  const needsHydration =
+    Object.keys(fullItem.topicProbs || {}).length <= 1 ||
+    Object.keys(fullItem.countryProbs || {}).length <= 1;
+
+  if (needsHydration) {
+    if (dataSourceMode.value === "api") {
+      try {
+        const remoteRecord = await lookupDirectoryChannel(item.channel);
+        if (remoteRecord) {
+          fullItem = mapDirectoryChannelToClassified(remoteRecord);
+          hydratedPageMap.set(mapKey, fullItem);
+        }
+      } catch {
+        // Fall through to local IndexedDB lookup
+      }
+    }
+    if (Object.keys(fullItem.topicProbs || {}).length <= 1) {
+      const fromDb = await getChannelByHandle(item.channel);
+      if (fromDb) {
+        fullItem = { ...fullItem, ...fromDb };
+        hydratedPageMap.set(mapKey, fullItem);
+      }
     }
   }
   if (options?.pushHistory && selectedInspectionItem.value) {
@@ -572,15 +619,90 @@ const openDrawer = async (
   }
 };
 
+const similarityLookupRef = ref<InstanceType<typeof TypesChannelSimilarityLookup> | null>(null);
+
+const profileToClassifiedChannel = (profile: ChannelClassificationProfile): EnrichedClassifiedChannel => {
+  const topicProbs =
+    profile.topic_probs && Object.keys(profile.topic_probs).length > 0
+      ? profile.topic_probs
+      : profile.topic
+        ? { [profile.topic]: profile.topic_confidence ?? 1 }
+        : {};
+  const countryProbs =
+    profile.country_probs && Object.keys(profile.country_probs).length > 0
+      ? profile.country_probs
+      : profile.target_country
+        ? { [profile.target_country]: profile.target_country_confidence ?? 1 }
+        : {};
+  const readValueProbs = profile.read_value_probs || {};
+  return {
+    channel: profile.channel_key,
+    channelLower: profile.channel_key_lower || profile.channel_key.toLowerCase(),
+    topic: profile.topic || "unknown",
+    topicConf: profile.topic_confidence ?? topicProbs[profile.topic || ""] ?? 0,
+    topicProbs,
+    country: profile.target_country || "unknown",
+    countryConf: profile.target_country_confidence ?? countryProbs[profile.target_country || ""] ?? 0,
+    countryProbs,
+    domestic: profile.is_domestic_affairs ?? 0,
+    hasReadValue: profile.read_value_score != null,
+    readValueScore: profile.read_value_score ?? null,
+    readValueProbs,
+    tokensIn: 0,
+    tokensOut: 0,
+    latencyMs: 0,
+    model: profile.model || "tg-hots-mc",
+  };
+};
+
+const handleInspectSimilarityHit = async (hit: ChannelSimilarityHit) => {
+  if (dataSourceMode.value === "api") {
+    try {
+      const remoteRecord = await lookupDirectoryChannel(hit.channel_key);
+      if (remoteRecord) {
+        await openDrawer(mapDirectoryChannelToClassified(remoteRecord));
+        return;
+      }
+    } catch {
+      // Fall back to local IndexedDB or hit profile
+    }
+  }
+  const fromDb = await getChannelByHandle(hit.channel_key);
+  if (fromDb) {
+    await openDrawer(fromDb);
+    return;
+  }
+  await openDrawer(profileToClassifiedChannel(hit));
+};
+
 const handlePivotDrawerChannel = async (channelHandle: string) => {
   const clean = channelHandle.replace(/^@/, "").trim();
   if (!clean) return;
+  if (dataSourceMode.value === "api") {
+    try {
+      const remoteRecord = await lookupDirectoryChannel(clean);
+      if (remoteRecord) {
+        await openDrawer(mapDirectoryChannelToClassified(remoteRecord), { pushHistory: true });
+        return;
+      }
+    } catch {
+      // Fall through to IndexedDB / similarity fallback
+    }
+  }
   const fromDb = await getChannelByHandle(clean);
   if (fromDb) {
     await openDrawer(fromDb, { pushHistory: true });
     return;
   }
-  // Fallback minimal shell if record not hydrated yet
+  try {
+    const remote = await searchSimilarChannelsByChannel(clean, { top_k: 1 });
+    if (remote?.query) {
+      await openDrawer(profileToClassifiedChannel(remote.query), { pushHistory: true });
+      return;
+    }
+  } catch {
+    // Fall back to minimal shell if channel is not indexed on remote API
+  }
   await openDrawer(
     {
       channel: clean,
@@ -1187,9 +1309,6 @@ const startStreaming = async (resume = false, ignoreSavedCheckpoint = false) => 
       });
       cachedChannelsCount.value = await getCachedChannelsCount();
       void saveCompactRecordsSnapshot(compactItems.value);
-      setTimeout(() => {
-        void handleBuildOrRebuildSimIndex(true);
-      }, 500);
     } catch (metaErr) {
       console.warn("Failed to save cache metadata:", metaErr);
     }
@@ -1800,20 +1919,38 @@ const flushBgSyncBatch = async () => {
     const toSave = [...bgSyncBatch];
     bgSyncBatch.length = 0;
     await batchSaveClassifiedChannels(toSave);
+
+    // When browsing via Live API with local compactItems unloaded, avoid mutating reactive compactItems
+    // on every chunk so UI rendering stays zero-jank while IndexedDB warms up quietly in the background.
+    const updateReactiveStore = dataSourceMode.value === "local" || compactItems.value.length > 0;
     for (const item of toSave) {
       const compact = toCompactRecord(item);
       const channelKey = normalizeChannelKey(compact.channel);
       if (!channelKey) continue;
-      const idx = channelIndexMap.get(channelKey);
-      if (idx !== undefined) {
-        compactItems.value[idx] = compact;
+      if (updateReactiveStore) {
+        const idx = channelIndexMap.get(channelKey);
+        if (idx !== undefined) {
+          compactItems.value[idx] = compact;
+        } else {
+          channelIndexMap.set(channelKey, compactItems.value.length);
+          compactItems.value.push(compact);
+        }
+        if (hydratedPageMap.has(channelKey)) {
+          hydratedPageMap.set(channelKey, item);
+        }
       } else {
-        channelIndexMap.set(channelKey, compactItems.value.length);
-        compactItems.value.push(compact);
+        const qIdx = bgQuietIndexMap.get(channelKey);
+        if (qIdx !== undefined) {
+          bgQuietCompactRecords[qIdx] = compact;
+        } else {
+          bgQuietIndexMap.set(channelKey, bgQuietCompactRecords.length);
+          bgQuietCompactRecords.push(compact);
+        }
       }
-      hydratedPageMap.set(channelKey, item);
     }
-    cachedChannelsCount.value = compactItems.value.length;
+    cachedChannelsCount.value = updateReactiveStore
+      ? compactItems.value.length
+      : Math.max(cachedChannelsCount.value, bgQuietCompactRecords.length);
   }
 };
 
@@ -1958,12 +2095,16 @@ const startBackgroundSync = async (isResume = false) => {
       bgLz4Decoder = null;
     }
 
+    const snapshotSource =
+      compactItems.value.length > 0 ? compactItems.value : bgQuietCompactRecords;
+    const totalSynced = snapshotSource.length || (await getCachedChannelsCount());
+
     await saveTypesCacheMeta({
       id: "classify_meta",
       etag,
       lastModified,
       contentLength: finalBytes,
-      totalChannels: compactItems.value.length,
+      totalChannels: totalSynced,
       cachedAt: Date.now(),
       lastCheckedAt: Date.now(),
       isUsingLz4: isLz4,
@@ -1972,12 +2113,16 @@ const startBackgroundSync = async (isResume = false) => {
 
     cachedTotalBytes.value = finalBytes;
     isUsingLz4.value = isLz4;
-    cachedChannelsCount.value = compactItems.value.length;
+    cachedChannelsCount.value = totalSynced;
     bgSyncRetryAttempt = 0;
-    void saveCompactRecordsSnapshot(compactItems.value);
-    setTimeout(() => {
-      void handleBuildOrRebuildSimIndex(true);
-    }, 500);
+    if (snapshotSource.length > 0) {
+      await saveCompactRecordsSnapshot(snapshotSource);
+    }
+    // Release quiet RAM buffer once persisted to IndexedDB snapshot if we are still in Live API mode
+    if (dataSourceMode.value === "api") {
+      bgQuietCompactRecords = [];
+      bgQuietIndexMap.clear();
+    }
     backgroundSyncStatus.value = "fresh";
     backgroundSyncMessage.value = t("types.syncComplete");
   };
@@ -2356,19 +2501,10 @@ const handleClearCache = async () => {
     resetFgStreamState(true);
     resetBgStreamState(true);
     await clearTypesCache();
-    invalidateChannelSimilarityCache();
-    simIndexStatus.value = {
-      ready: false,
-      total: 0,
-      builtAt: null,
-      versionTag: null,
-      isBuilding: false,
-      progress: { phase: "idle", processed: 0, total: 0, percent: 0 },
-    };
-    simIndexProgress.value = { phase: "idle", processed: 0, total: 0, percent: 0 };
-    isBuildingSimIndex.value = false;
     compactItems.value = [];
     channelIndexMap.clear();
+    bgQuietCompactRecords = [];
+    bgQuietIndexMap.clear();
     hydratedPageMap.clear();
     cachedChannelsCount.value = 0;
     cachedTotalBytes.value = null;
@@ -2376,10 +2512,17 @@ const handleClearCache = async () => {
     bgSyncTotalBytes.value = null;
     bgSyncDecompressedBytes.value = 0;
     isCacheLoaded.value = false;
+    isCompleted.value = false;
     backgroundSyncStatus.value = "";
     backgroundSyncMessage.value = "";
     memoryLimit.value = Infinity;
-    void startStreaming(false, true);
+    if (dataSourceMode.value === "local") {
+      void startStreaming(false, true);
+    } else {
+      // In Live API mode, quietly re-warm the offline IndexedDB cache in the background
+      isBackgroundSyncPaused.value = false;
+      void startBackgroundSync(false);
+    }
   } catch (err) {
     console.warn("Failed to clear cache:", err);
   } finally {
@@ -2484,9 +2627,6 @@ const rebuildChannelsFromCachedLz4Blob = async (
       channelCasePreserved: true
     });
     void saveCompactRecordsSnapshot(rebuiltCompact);
-    setTimeout(() => {
-      void handleBuildOrRebuildSimIndex(true);
-    }, 500);
 
     console.log(
       `[Types Cache] Rebuilt ${rebuiltCompact.length.toLocaleString()} original-case channels locally from cached LZ4 blob.`
@@ -2530,11 +2670,6 @@ const checkAndInitializeFromCache = async () => {
       console.log(
         `[Types Cache] Restored ${records.length.toLocaleString()} channels from IndexedDB in ${elapsed}ms (snapshot=${Boolean(fromSnapshot)}).`
       );
-
-      // Ensure pre-computed similarity index exists in GingkoChannelSimilarityDB (~2ms no-op if already fresh)
-      setTimeout(() => {
-        void handleBuildOrRebuildSimIndex(false);
-      }, 400);
 
       // Asynchronously revalidate remote dataset in background
       scheduleBackgroundRevalidation(stats.etag, stats.lastSyncTime);
@@ -2584,42 +2719,329 @@ const checkAndInitializeFromCache = async () => {
   }
 };
 
-// Start streaming automatically on mount
+// Build server DirectoryFilterParams from active UI + Natural Language filters
+const activeDirectoryFilterParams = computed<DirectoryFilterParams>(() => {
+  const nl = activeNlFilter.value;
+  const mergedTopics = new Set<string>(selectedTopics.value);
+  if (nl?.targetTopics && nl.targetTopics.length > 0) {
+    nl.targetTopics.forEach((tKey) => mergedTopics.add(tKey));
+  } else if (nl?.topic) {
+    mergedTopics.add(nl.topic);
+  }
+
+  const mergedCountries = new Set<string>(selectedCountries.value);
+  if (nl?.targetRegions && nl.targetRegions.length > 0) {
+    nl.targetRegions.forEach((rKey) => mergedCountries.add(rKey));
+  }
+
+  const params: DirectoryFilterParams = {};
+  if (mergedTopics.size > 0) {
+    params.topics = Array.from(mergedTopics);
+    if (includeSecondaryTopic.value) {
+      params.include_secondary_topic = true;
+    }
+  }
+  if (mergedCountries.size > 0) {
+    params.target_countries = Array.from(mergedCountries);
+    if (includeSecondaryCountry.value) {
+      params.include_secondary_country = true;
+    }
+  }
+
+  // Read Value preset & slider
+  if (readValuePreset.value === "critical") {
+    params.read_value_tiers = ["critical"];
+  } else if (readValuePreset.value === "substantive") {
+    params.read_value_tiers = ["substantive"];
+  } else if (readValuePreset.value === "background") {
+    params.read_value_tiers = ["background"];
+  } else if (readValuePreset.value === "low") {
+    params.read_value_tiers = ["low_value"];
+  } else if (readValuePreset.value === "legacyOnly") {
+    params.read_value_tiers = ["unknown"];
+  } else if (readValuePreset.value === "hasReadValue") {
+    params.min_read_value = 0;
+  } else if (readValuePreset.value === "custom" && readValueMinScore.value > 0) {
+    params.min_read_value = readValueMinScore.value;
+  }
+
+  if (
+    readValuePreset.value !== "legacyOnly" &&
+    nl?.minReadValue !== null &&
+    nl?.minReadValue !== undefined
+  ) {
+    params.min_read_value =
+      params.min_read_value != null
+        ? Math.max(params.min_read_value, nl.minReadValue)
+        : nl.minReadValue;
+  }
+
+  // Domestic orientation preset / NL orientation
+  if (domesticPreset.value === "high") {
+    params.domestic_orientations = ["domestic"];
+  } else if (domesticPreset.value === "mid") {
+    params.domestic_orientations = ["balanced"];
+  } else if (domesticPreset.value === "low") {
+    params.domestic_orientations = ["external"];
+  } else if (nl?.domesticOrientation) {
+    params.domestic_orientations = [nl.domesticOrientation];
+  }
+
+  if (inListenFilter.value !== null) {
+    params.in_listen = inListenFilter.value;
+  }
+  if (hasLinkedGroupFilter.value) {
+    params.has_linked_group = true;
+  }
+  const q = searchQuery.value.trim();
+  if (q) {
+    params.q = q;
+  }
+  return params;
+});
+
+// Quiet background IndexedDB cache check/warming after API-first paint succeeds
+const initializeBackgroundCacheQuietly = async () => {
+  try {
+    const [stats, meta] = await Promise.all([getTypesDbStats(), getTypesCacheMeta()]);
+    cachedChannelsCount.value = stats.channelCount;
+    cachedTotalBytes.value = stats.contentLength;
+    isUsingLz4.value = stats.isUsingLz4;
+
+    if (stats.channelCount > 0 && stats.channelCasePreserved) {
+      // Cache is already valid in IndexedDB; keep JS heap lean in API mode and only revalidate ETag quietly
+      void scheduleBackgroundRevalidation(stats.etag, stats.lastSyncTime);
+      return;
+    }
+
+    if (stats.channelCount > 0 && !stats.channelCasePreserved) {
+      await clearChannelsStoreOnly();
+      cachedChannelsCount.value = 0;
+    }
+
+    if (stats.hasLz4Blob) {
+      const cachedBlob = await getLz4Blob();
+      if (cachedBlob && cachedBlob.size > 0) {
+        const rebuilt = await rebuildChannelsFromCachedLz4Blob(cachedBlob, meta);
+        if (rebuilt) {
+          if (dataSourceMode.value === "api") {
+            // Persisted cleanly to IndexedDB snapshot; keep RAM lean while browsing Live API
+            compactItems.value = [];
+            channelIndexMap.clear();
+            isCacheLoaded.value = false;
+          }
+          void scheduleBackgroundRevalidation(meta?.etag ?? null, meta?.cachedAt ?? null);
+          return;
+        }
+      }
+      await clearTypesCache();
+    } else if (meta) {
+      await clearTypesCache();
+    }
+
+    // No valid offline cache yet: quietly stream classify.json.lz4 into IndexedDB in the background
+    if (!isBackgroundSyncPaused.value && !isStreaming.value && !isBackgroundSyncing.value) {
+      void startBackgroundSync(false);
+    }
+  } catch (err) {
+    console.warn("[Types Background Cache] Quiet initialization skipped:", err);
+  }
+};
+
+// Hydrate local IndexedDB records into compactItems on demand when entering Local Cache mode
+const ensureLocalCacheHydrated = async () => {
+  if (compactItems.value.length > 0) {
+    isCacheLoaded.value = true;
+    return;
+  }
+  if (bgQuietCompactRecords.length > 0) {
+    // Promote live background sync buffer directly into reactive compactItems
+    compactItems.value = [...bgQuietCompactRecords];
+    channelIndexMap.clear();
+    bgQuietIndexMap.forEach((idx, key) => channelIndexMap.set(key, idx));
+    bgQuietCompactRecords = [];
+    bgQuietIndexMap.clear();
+    totalParsedLines.value = compactItems.value.length;
+    cachedChannelsCount.value = compactItems.value.length;
+    isCacheLoaded.value = true;
+    return;
+  }
+  // If background sync is actively running with no compact records yet, wait briefly or inspect IndexedDB
+  await checkAndInitializeFromCache();
+};
+
+const switchToLocalCacheMode = async (reason?: string, markOffline = true) => {
+  if (directoryAbortController) {
+    directoryAbortController.abort();
+    directoryAbortController = null;
+  }
+  if (directoryDebounceTimer) {
+    clearTimeout(directoryDebounceTimer);
+    directoryDebounceTimer = null;
+  }
+  isLoadingRemote.value = false;
+  dataSourceMode.value = "local";
+  if (markOffline) {
+    apiHealth.value = "offline";
+    apiFailureReason.value = reason || t("types.directory.apiUnreachableReason");
+  }
+  await ensureLocalCacheHydrated();
+};
+
+const fetchRemoteChannelsPage = async (options?: { bypassCache?: boolean; probeOnly?: boolean }): Promise<boolean> => {
+  if (dataSourceMode.value !== "api" && !options?.probeOnly) return false;
+
+  if (directoryAbortController) {
+    directoryAbortController.abort();
+  }
+  const controller = new AbortController();
+  directoryAbortController = controller;
+  const reqSeq = ++activeRemoteRequestSeq;
+
+  isLoadingRemote.value = true;
+  try {
+    const sortParam = mapUiSortToDirectorySort(sortBy.value);
+    const res = await queryDirectoryChannels(
+      {
+        ...activeDirectoryFilterParams.value,
+        sort: sortParam,
+        include_probs: true,
+        include_facets: false,
+        limit: pageSize.value,
+        offset: (currentPage.value - 1) * pageSize.value,
+      },
+      {
+        signal: controller.signal,
+        bypassCache: options?.bypassCache,
+      }
+    );
+
+    if (reqSeq !== activeRemoteRequestSeq) return true;
+
+    remoteChannels.value = res.channels.map(mapDirectoryChannelToClassified);
+    remoteTotal.value = res.total;
+    lastApiQueryMs.value = res.query_ms ?? null;
+    apiHealth.value = "healthy";
+    apiFailureReason.value = "";
+    dataSourceMode.value = "api";
+    return true;
+  } catch (err: any) {
+    if (err?.name === "AbortError" || controller.signal.aborted) {
+      return false;
+    }
+    if (reqSeq !== activeRemoteRequestSeq) return false;
+
+    const msg =
+      err instanceof TypesDirectoryApiError
+        ? err.message
+        : err?.message || "HTTP Types directory endpoint unavailable";
+    console.warn("[Types Directory API] Query failed, failing over to local IndexedDB cache:", msg);
+    await switchToLocalCacheMode(msg, true);
+    return false;
+  } finally {
+    if (reqSeq === activeRemoteRequestSeq) {
+      isLoadingRemote.value = false;
+    }
+  }
+};
+
+const scheduleRemoteFetch = (debounceMs = 0) => {
+  if (dataSourceMode.value !== "api") return;
+  if (directoryDebounceTimer) {
+    clearTimeout(directoryDebounceTimer);
+    directoryDebounceTimer = null;
+  }
+  if (debounceMs <= 0) {
+    void fetchRemoteChannelsPage();
+  } else {
+    directoryDebounceTimer = setTimeout(() => {
+      directoryDebounceTimer = null;
+      void fetchRemoteChannelsPage();
+    }, debounceMs);
+  }
+};
+
+const switchToApiMode = async (forceRefresh = false) => {
+  if (isProbingApi.value) return;
+  isProbingApi.value = true;
+  apiHealth.value = "checking";
+  if (forceRefresh) {
+    clearDirectoryChannelsCache();
+  }
+  if (sortBy.value === "latencyAsc") {
+    sortBy.value = "readValDesc";
+  }
+  try {
+    const [summaryResult, pageOk] = await Promise.all([
+      fetchDirectorySummary(undefined, { force: forceRefresh }).catch(() => null),
+      fetchRemoteChannelsPage({ bypassCache: forceRefresh, probeOnly: true }),
+    ]);
+    if (summaryResult) {
+      remoteSummary.value = summaryResult;
+    }
+    if (!pageOk) {
+      // fetchRemoteChannelsPage already triggered clean local cache failover
+      return;
+    }
+  } finally {
+    isProbingApi.value = false;
+  }
+};
+
+const initializeApiFirst = async () => {
+  apiHealth.value = "checking";
+  dataSourceMode.value = "api";
+
+  // Fire global summary and page 1 channel list in parallel (<1s first meaningful paint)
+  const [summaryResult, pageOk] = await Promise.all([
+    fetchDirectorySummary().catch((err) => {
+      console.warn("[Types Directory API] Summary fetch failed:", err?.message || err);
+      return null;
+    }),
+    fetchRemoteChannelsPage({ probeOnly: true }),
+  ]);
+
+  if (summaryResult) {
+    remoteSummary.value = summaryResult;
+  }
+
+  if (pageOk) {
+    // Schedule quiet background IndexedDB cache check/warming after initial paint settles
+    bgCacheStartupTimer = setTimeout(() => {
+      void initializeBackgroundCacheQuietly();
+    }, 1500);
+  }
+};
+
+const getExportUrl = (format: "csv" | "ndjson" | "keys"): string => {
+  return buildDirectoryExportUrl(
+    {
+      ...activeDirectoryFilterParams.value,
+      sort: mapUiSortToDirectorySort(sortBy.value),
+    },
+    format,
+    5000
+  );
+};
+
+// Start API-first on mount with quiet background IndexedDB cache management
 onMounted(async () => {
   window.addEventListener("mouseup", handleWindowMouseUp);
   window.addEventListener("mousedown", handleGlobalMouseDown);
   window.addEventListener("keydown", handleGlobalKeyDown);
 
-  unsubscribeSimProgress = subscribeSimilarityIndexProgress((evt) => {
-    simIndexProgress.value = evt;
-    const active =
-      evt.phase === "reading" ||
-      evt.phase === "packing" ||
-      evt.phase === "saving_cache" ||
-      evt.phase === "loading_cache";
-    isBuildingSimIndex.value = active;
-    if (evt.phase === "ready" || evt.phase === "idle") {
-      void refreshSimIndexStatus();
-    }
-  });
-  if (isWorkerAutoStartAllowed("channel-similarity")) {
-    void refreshSimIndexStatus();
-  }
-
-  // Initialize from cache or stream
-  await checkAndInitializeFromCache();
+  await initializeApiFirst();
 });
 
 onUnmounted(() => {
-  if (unsubscribeSimProgress) {
-    unsubscribeSimProgress();
-    unsubscribeSimProgress = null;
-  }
   stopStallWatchdog();
   stopBgSyncStallWatchdog();
   clearRetryTimers();
   clearBgSyncRetryTimer();
   clearTimeout(backgroundSyncTimer);
+  if (bgCacheStartupTimer) clearTimeout(bgCacheStartupTimer);
+  if (directoryDebounceTimer) clearTimeout(directoryDebounceTimer);
+  if (directoryAbortController) directoryAbortController.abort();
   void persistFgCheckpointNow();
   void persistBgCheckpointNow();
   if (backgroundSyncAbortController) {
@@ -2634,9 +3056,25 @@ onUnmounted(() => {
   }
 });
 
-// Topic & Country count aggregations for quick filter badges
+// Total dataset channel count (server summary in API mode, local compactItems in Cache mode)
+const totalDatasetCount = computed(() => {
+  if (dataSourceMode.value === "api" && remoteSummary.value) {
+    return remoteSummary.value.total_channels;
+  }
+  return items.value.length;
+});
+
+// Topic & Country count aggregations for quick filter badges & Tile Treemap
 const topicCounts = computed(() => {
   const map: Record<string, number> = {};
+  if (dataSourceMode.value === "api" && remoteSummary.value) {
+    for (const bucket of remoteSummary.value.topics || []) {
+      if (bucket.key && bucket.key !== "none") {
+        map[bucket.key] = bucket.count;
+      }
+    }
+    return map;
+  }
   for (const item of items.value) {
     map[item.topic] = (map[item.topic] || 0) + 1;
   }
@@ -2645,6 +3083,14 @@ const topicCounts = computed(() => {
 
 const countryCounts = computed(() => {
   const map: Record<string, number> = {};
+  if (dataSourceMode.value === "api" && remoteSummary.value) {
+    for (const bucket of remoteSummary.value.target_countries || []) {
+      if (bucket.key && bucket.key !== "none") {
+        map[bucket.key] = bucket.count;
+      }
+    }
+    return map;
+  }
   for (const item of items.value) {
     map[item.country] = (map[item.country] || 0) + 1;
   }
@@ -2653,6 +3099,20 @@ const countryCounts = computed(() => {
 
 // Count of items with Read Value
 const readValueStats = computed(() => {
+  if (dataSourceMode.value === "api" && remoteSummary.value) {
+    const tiers = remoteSummary.value.read_value_tiers || [];
+    const tierMap = new Map(tiers.map((b) => [b.key, b.count]));
+    const hasCount = remoteSummary.value.with_read_value_count || 0;
+    const total = remoteSummary.value.total_channels || 0;
+    return {
+      hasCount,
+      criticalCount: tierMap.get("critical") || 0,
+      substantiveCount: tierMap.get("substantive") || 0,
+      backgroundCount: tierMap.get("background") || 0,
+      lowCount: tierMap.get("low_value") || 0,
+      legacyCount: tierMap.get("unknown") ?? Math.max(0, total - hasCount),
+    };
+  }
   let hasCount = 0;
   let criticalCount = 0;
   let substantiveCount = 0;
@@ -2661,13 +3121,20 @@ const readValueStats = computed(() => {
   for (const item of items.value) {
     if (item.hasReadValue && item.readValueScore !== null) {
       hasCount++;
-      if (item.readValueScore >= 2.2) criticalCount++;
+      if (item.readValueScore >= 2.25) criticalCount++;
       else if (item.readValueScore >= 1.5) substantiveCount++;
-      else if (item.readValueScore >= 0.8) backgroundCount++;
+      else if (item.readValueScore >= 0.75) backgroundCount++;
       else lowCount++;
     }
   }
-  return { hasCount, criticalCount, substantiveCount, backgroundCount, lowCount, legacyCount: items.value.length - hasCount };
+  return {
+    hasCount,
+    criticalCount,
+    substantiveCount,
+    backgroundCount,
+    lowCount,
+    legacyCount: items.value.length - hasCount,
+  };
 });
 
 // Preset domestic handler
@@ -2683,19 +3150,51 @@ const applyDomesticPreset = (preset: "all" | "high" | "mid" | "low") => {
 const applyReadValuePreset = (preset: "all" | "critical" | "substantive" | "background" | "low" | "hasReadValue" | "legacyOnly") => {
   readValuePreset.value = preset;
   if (preset === "all") readValueMinScore.value = 0;
-  else if (preset === "critical") readValueMinScore.value = 2.2;
+  else if (preset === "critical") readValueMinScore.value = 2.25;
   else if (preset === "substantive") readValueMinScore.value = 1.5;
-  else if (preset === "background") readValueMinScore.value = 0.8;
+  else if (preset === "background") readValueMinScore.value = 0.75;
   else if (preset === "low") readValueMinScore.value = 0;
   else if (preset === "hasReadValue") readValueMinScore.value = 0;
   else if (preset === "legacyOnly") readValueMinScore.value = 0;
 };
 
-// Filtered and Sorted Channel List (Evaluated over compact in-memory index in <2ms)
+const resetAllFilters = () => {
+  searchQuery.value = "";
+  selectedTopics.value = [];
+  selectedCountries.value = [];
+  includeSecondaryTopic.value = false;
+  includeSecondaryCountry.value = false;
+  inListenFilter.value = null;
+  hasLinkedGroupFilter.value = false;
+  applyDomesticPreset("all");
+  applyReadValuePreset("all");
+  clearNlFilter();
+};
+
+const hasAnyActiveFilter = computed(() => {
+  return (
+    searchQuery.value.trim().length > 0 ||
+    selectedTopics.value.length > 0 ||
+    selectedCountries.value.length > 0 ||
+    domesticPreset.value !== "all" ||
+    readValuePreset.value !== "all" ||
+    readValueMinScore.value > 0 ||
+    inListenFilter.value !== null ||
+    hasLinkedGroupFilter.value ||
+    hasActiveNlRules.value
+  );
+});
+
+const listenChannelKeySet = computed(() => new Set(listenChannelMap.value.keys()));
+
+// Filtered and Sorted Channel List (Used in Local Cache Mode over compact in-memory index)
 const filteredItems = computed<CompactChannelRecord[]>(() => {
+  if (dataSourceMode.value === "api") {
+    return [];
+  }
   const query = searchQuery.value.trim().toLowerCase();
-  const topicFilter = selectedTopic.value;
-  const countryFilter = selectedCountry.value;
+  const topicsFilter = selectedTopics.value;
+  const countriesFilter = selectedCountries.value;
 
   const domPreset = domesticPreset.value;
   const minDom = domesticMinScore.value;
@@ -2704,6 +3203,8 @@ const filteredItems = computed<CompactChannelRecord[]>(() => {
   const minRv = readValueMinScore.value;
   const sort = sortBy.value;
   const nlFilter = activeNlFilter.value;
+  const listenFilter = inListenFilter.value;
+  const listenSet = listenChannelKeySet.value;
 
   const seenChannels = new Set<string>();
 
@@ -2717,49 +3218,79 @@ const filteredItems = computed<CompactChannelRecord[]>(() => {
 
       return matchesCompactFilter(item, {
         searchQuery: query,
-        selectedTopic: topicFilter,
-        selectedCountry: countryFilter,
+        selectedTopics: topicsFilter,
+        selectedCountries: countriesFilter,
         domesticPreset: domPreset,
         domesticMinScore: minDom,
         readValuePreset: rvPreset,
         readValueMinScore: minRv,
-        activeNlFilter: nlFilter
+        activeNlFilter: nlFilter,
+        inListenFilter: listenFilter,
+        listenChannelSet: listenSet,
       });
     })
     .sort((a, b) => compareCompactRecords(a, b, sort));
 });
 
-// Reset page on filter changes
+// Reset page on discrete filter changes & trigger immediate API query when in Live API mode
 watch(
   [
-    searchQuery,
-    selectedTopic,
-    selectedCountry,
+    selectedTopics,
+    selectedCountries,
+    includeSecondaryTopic,
+    includeSecondaryCountry,
     domesticPreset,
-    domesticMinScore,
     readValuePreset,
-    readValueMinScore,
+    inListenFilter,
+    hasLinkedGroupFilter,
     sortBy,
     pageSize,
-    activeNlFilter
+    activeNlFilter,
   ],
   () => {
+    const pageWasOne = currentPage.value === 1;
     currentPage.value = 1;
+    if (dataSourceMode.value === "api" && pageWasOne) {
+      scheduleRemoteFetch(0);
+    }
   }
 );
 
-// Paginated View Items with Lazy Row Hydration
-const totalFilteredPages = computed(() => Math.max(1, Math.ceil(filteredItems.value.length / pageSize.value)));
+// Debounce text search & slider changes in Live API mode
+watch([searchQuery, readValueMinScore, domesticMinScore], () => {
+  const pageWasOne = currentPage.value === 1;
+  currentPage.value = 1;
+  if (dataSourceMode.value === "api" && pageWasOne) {
+    scheduleRemoteFetch(260);
+  }
+});
+
+// Fetch new page when currentPage changes in Live API mode
+watch(currentPage, () => {
+  if (dataSourceMode.value === "api") {
+    scheduleRemoteFetch(0);
+  }
+});
+
+// Unified Total & Paginated View Items (API Mode vs Local Cache Mode)
+const displayedTotalCount = computed(() =>
+  dataSourceMode.value === "api" ? remoteTotal.value : filteredItems.value.length
+);
+
+const totalFilteredPages = computed(() =>
+  Math.max(1, Math.ceil(displayedTotalCount.value / pageSize.value))
+);
 
 const paginatedCompactItems = computed<CompactChannelRecord[]>(() => {
+  if (dataSourceMode.value === "api") return [];
   const start = (currentPage.value - 1) * pageSize.value;
   return filteredItems.value.slice(start, start + pageSize.value);
 });
 
-const paginatedItems = computed<ClassifiedChannel[]>(() => {
+const paginatedItems = computed<EnrichedClassifiedChannel[]>(() => {
   return paginatedCompactItems.value.map((compact) => {
     const full = hydratedPageMap.get(normalizeChannelKey(compact.channel));
-    if (full) return full;
+    if (full) return { ...full, source: "local" as const };
     return {
       channel: compact.channel,
       topic: compact.topic,
@@ -2776,12 +3307,18 @@ const paginatedItems = computed<ClassifiedChannel[]>(() => {
       tokensIn: 0,
       tokensOut: 0,
       latencyMs: compact.latencyMs,
-      model: "kev-latest"
+      model: "kev-latest",
+      source: "local" as const,
     };
   });
 });
 
+const displayedPageItems = computed<EnrichedClassifiedChannel[]>(() =>
+  dataSourceMode.value === "api" ? remoteChannels.value : paginatedItems.value
+);
+
 const hydrateCurrentPage = async () => {
+  if (dataSourceMode.value === "api") return;
   const channels = paginatedCompactItems.value.map((c) => c.channel);
   const missing = channels.filter((ch) => !hydratedPageMap.has(normalizeChannelKey(ch)));
   if (missing.length === 0) return;
@@ -3057,7 +3594,7 @@ const fetchChannelJobMeta = async (rawChannel: string): Promise<ChannelJobMeta |
 };
 
 const fetchJobMetasForVisibleItems = () => {
-  const channels = paginatedItems.value.map((item) => item.channel.replace(/^@/, "").trim());
+  const channels = displayedPageItems.value.map((item) => item.channel.replace(/^@/, "").trim());
   const missing = channels.filter((ch) => ch && !channelJobMetaCache.has(ch));
   if (missing.length === 0) return;
 
@@ -3067,7 +3604,7 @@ const fetchJobMetasForVisibleItems = () => {
 };
 
 watch(
-  () => paginatedItems.value.map((it) => it.channel),
+  () => displayedPageItems.value.map((it) => it.channel),
   () => {
     fetchJobMetasForVisibleItems();
   },
@@ -3294,197 +3831,408 @@ const copyProfileChannelName = async (channel: string) => {
 
 <template>
   <div class="w-full max-w-full mx-auto px-0 pt-1 pb-20 space-y-6">
-    <!-- Header & Intelligence Summary -->
-    <div class="bg-white dark:bg-gray-800/90 rounded-2xl border border-gray-200/80 dark:border-gray-700/80 p-5 shadow-sm space-y-4">
-      <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div>
-          <div class="flex items-center gap-2.5">
-            <div class="p-2 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 border border-indigo-200/60 dark:border-indigo-800/50">
-              <Tag class="w-5 h-5" />
-            </div>
-            <div>
-              <h2 class="text-lg font-extrabold text-gray-900 dark:text-white tracking-tight flex items-center gap-2 flex-wrap">
+    <!-- Header & Hybrid Directory Control Bar -->
+    <div class="bg-white dark:bg-gray-800/90 rounded-2xl border border-gray-200/80 dark:border-gray-700/80 p-5 space-y-4">
+      <div class="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+        <!-- Left: Title & Unboxed Tabular Summary -->
+        <div class="flex items-start gap-3 min-w-0">
+          <div class="p-2.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 border border-indigo-200/60 dark:border-indigo-800/50 shrink-0 mt-0.5">
+            <Tag class="w-5 h-5" />
+          </div>
+          <div class="min-w-0 space-y-1">
+            <div class="flex items-center gap-2.5 flex-wrap">
+              <h2 class="text-lg font-extrabold text-gray-900 dark:text-white tracking-tight">
                 {{ t('types.headerTitle') }}
-                <span
-                  class="text-xs font-mono px-2 py-0.5 rounded-full border inline-flex items-center gap-1"
-                  :class="isUsingLz4 ? 'bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-900/40 dark:text-purple-300 dark:border-purple-800' : 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-900/40 dark:text-indigo-300 dark:border-indigo-800'"
-                >
-                  <Zap v-if="isUsingLz4" class="w-3 h-3 text-purple-600 dark:text-purple-400 fill-purple-500/20" />
-                  {{ isUsingLz4 ? t('types.streamLz4Badge') : t('types.streamNdjsonBadge') }}
-                </span>
               </h2>
-              <p class="text-xs text-gray-500 dark:text-gray-400">
-                {{ t('types.headerSubtitle') }}
-              </p>
+              <span
+                class="inline-flex items-center gap-1.5 text-[11px] font-mono font-semibold"
+                :class="dataSourceMode === 'api'
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-amber-600 dark:text-amber-400'"
+              >
+                <Cloud v-if="dataSourceMode === 'api'" class="w-3.5 h-3.5 shrink-0" />
+                <Database v-else class="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {{ dataSourceMode === 'api' ? t('types.directory.liveApiBadge') : t('types.directory.localCacheBadge') }}
+                </span>
+                <span
+                  v-if="dataSourceMode === 'api' && lastApiQueryMs !== null"
+                  class="text-gray-400 dark:text-gray-500 font-normal tabular-nums"
+                >
+                  · {{ Math.round(lastApiQueryMs) }}ms
+                </span>
+              </span>
+            </div>
+            <p class="text-xs text-gray-500 dark:text-gray-400">
+              {{ t('types.headerSubtitle') }}
+            </p>
+            <!-- Unboxed Tabular KPI Strip -->
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-[11px] font-mono tabular-nums text-gray-600 dark:text-gray-300">
+              <span>
+                <strong class="text-gray-900 dark:text-white">{{ totalDatasetCount.toLocaleString() }}</strong>
+                {{ t('types.directory.metricChannels') }}
+              </span>
+              <span class="text-gray-300 dark:text-gray-700">·</span>
+              <span class="text-emerald-700 dark:text-emerald-400">
+                <strong>{{ readValueStats.hasCount.toLocaleString() }}</strong>
+                {{ t('types.directory.metricScored') }}
+              </span>
+              <template v-if="dataSourceMode === 'api' && remoteSummary?.in_listen_count != null">
+                <span class="text-gray-300 dark:text-gray-700">·</span>
+                <span class="text-teal-700 dark:text-teal-400">
+                  <strong>{{ remoteSummary.in_listen_count.toLocaleString() }}</strong>
+                  {{ t('types.directory.metricInListen') }}
+                </span>
+              </template>
+              <template v-if="dataSourceMode === 'api' && remoteSummary?.has_linked_group_count != null">
+                <span class="text-gray-300 dark:text-gray-700">·</span>
+                <span class="text-indigo-700 dark:text-indigo-400">
+                  <strong>{{ remoteSummary.has_linked_group_count.toLocaleString() }}</strong>
+                  {{ t('types.directory.metricLinkedGroups') }}
+                </span>
+              </template>
             </div>
           </div>
         </div>
 
-        <!-- Ingestion Controls & Safety Cap -->
-        <div class="flex flex-wrap items-center gap-3">
-          <!-- Memory Cap Selector -->
-          <div class="flex items-center gap-1.5 text-xs bg-gray-50 dark:bg-gray-900/60 px-3 py-1.5 rounded-xl border border-gray-200 dark:border-gray-700">
-            <span class="text-gray-500 dark:text-gray-400 font-medium">{{ t('types.memoryCap') }}</span>
-            <select
-              v-model="memoryLimit"
-              @change="reloadStream"
-              class="bg-transparent font-bold text-gray-800 dark:text-gray-200 outline-none cursor-pointer"
+        <!-- Right: Source Switcher, Refresh, Export & Offline Cache Drawer Toggle -->
+        <div class="flex flex-wrap items-center gap-2 shrink-0">
+          <!-- Data Source Segmented Switcher -->
+          <div class="inline-flex items-center p-0.5 bg-gray-100 dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-700 text-xs">
+            <button
+              type="button"
+              @click="switchToApiMode(false)"
+              :disabled="isProbingApi"
+              :class="[
+                'flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-bold transition cursor-pointer',
+                dataSourceMode === 'api'
+                  ? 'bg-white dark:bg-gray-800 text-emerald-700 dark:text-emerald-400 shadow-xs'
+                  : 'text-gray-500 hover:text-gray-900 dark:hover:text-white font-medium'
+              ]"
+              :title="t('types.directory.switchToApiTooltip')"
             >
-              <option
-                v-for="opt in MAX_LIMIT_OPTIONS"
-                :key="opt.label"
-                :value="opt.value"
-                class="dark:bg-gray-800 text-gray-900 dark:text-white"
-              >
-                {{ opt.label }}
-              </option>
-            </select>
+              <Loader2 v-if="isProbingApi" class="w-3.5 h-3.5 animate-spin" />
+              <Cloud v-else class="w-3.5 h-3.5" />
+              <span>{{ t('types.directory.liveApi') }}</span>
+            </button>
+            <button
+              type="button"
+              @click="switchToLocalCacheMode(undefined, false)"
+              :class="[
+                'flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-bold transition cursor-pointer',
+                dataSourceMode === 'local'
+                  ? 'bg-white dark:bg-gray-800 text-indigo-600 dark:text-indigo-400 shadow-xs'
+                  : 'text-gray-500 hover:text-gray-900 dark:hover:text-white font-medium'
+              ]"
+              :title="t('types.directory.switchToLocalTooltip')"
+            >
+              <Database class="w-3.5 h-3.5" />
+              <span>{{ t('types.directory.localCache') }}</span>
+            </button>
           </div>
 
-          <!-- Action Buttons -->
-          <div class="flex items-center gap-1.5">
+          <!-- Refresh Active Source -->
+          <button
+            type="button"
+            @click="dataSourceMode === 'api' ? switchToApiMode(true) : reloadStream()"
+            class="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-bold rounded-xl bg-gray-100 hover:bg-gray-200 dark:bg-gray-700/80 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 border border-gray-200/80 dark:border-gray-600/60 transition cursor-pointer"
+            :title="t('types.reload')"
+          >
+            <RefreshCw :class="['w-3.5 h-3.5', (isLoadingRemote || isProbingApi || isStreaming) ? 'animate-spin text-indigo-500' : '']" />
+            <span class="hidden sm:inline">{{ t('types.reload') }}</span>
+          </button>
+
+          <!-- Server Export Menu (Live API Mode) -->
+          <div v-if="dataSourceMode === 'api'" class="relative">
             <button
-              v-if="isStreaming && !isPaused"
-              @click="pauseStream"
-              class="flex items-center gap-1 px-3 py-1.5 text-xs font-bold rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:hover:bg-amber-900/60 dark:text-amber-300 border border-amber-200 dark:border-amber-800 transition cursor-pointer"
-              :title="t('types.pause')"
+              type="button"
+              @click="showExportMenu = !showExportMenu"
+              class="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-bold rounded-xl bg-white hover:bg-gray-50 dark:bg-gray-900/70 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-700 transition cursor-pointer"
+              :title="t('types.directory.exportTooltip')"
             >
-              <Pause class="w-3.5 h-3.5" />
-              <span>{{ t('types.pause') }}</span>
+              <Download class="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+              <span>{{ t('types.directory.export') }}</span>
+              <ChevronDown class="w-3 h-3 text-gray-400" />
             </button>
-            <button
-              v-else-if="!isCompleted"
-              @click="startStreaming(true)"
-              class="flex items-center gap-1 px-3 py-1.5 text-xs font-bold rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:hover:bg-emerald-900/60 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 transition cursor-pointer"
-              :title="t('types.resume')"
+            <div
+              v-if="showExportMenu"
+              @mouseleave="showExportMenu = false"
+              class="absolute right-0 mt-1.5 w-48 rounded-xl bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 shadow-lg py-1 z-30 text-xs"
             >
-              <Play class="w-3.5 h-3.5" />
-              <span>{{ t('types.resume') }}</span>
-            </button>
-            <button
-              @click="reloadStream"
-              class="flex items-center gap-1 px-3 py-1.5 text-xs font-bold rounded-xl bg-gray-100 hover:bg-gray-200 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-700 dark:text-gray-300 transition cursor-pointer"
-              :title="t('types.reload')"
-            >
-              <RefreshCw :class="['w-3.5 h-3.5', isStreaming ? 'animate-spin text-indigo-500' : '']" />
-              <span>{{ t('types.reload') }}</span>
-            </button>
+              <a
+                :href="getExportUrl('csv')"
+                target="_blank"
+                rel="noopener noreferrer"
+                @click="showExportMenu = false"
+                class="flex items-center justify-between px-3 py-2 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 font-medium"
+              >
+                <span>{{ t('types.directory.exportCsv') }}</span>
+                <span class="text-[10px] font-mono text-gray-400">.csv</span>
+              </a>
+              <a
+                :href="getExportUrl('ndjson')"
+                target="_blank"
+                rel="noopener noreferrer"
+                @click="showExportMenu = false"
+                class="flex items-center justify-between px-3 py-2 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 font-medium"
+              >
+                <span>{{ t('types.directory.exportNdjson') }}</span>
+                <span class="text-[10px] font-mono text-gray-400">.ndjson</span>
+              </a>
+              <a
+                :href="getExportUrl('keys')"
+                target="_blank"
+                rel="noopener noreferrer"
+                @click="showExportMenu = false"
+                class="flex items-center justify-between px-3 py-2 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800 font-medium"
+              >
+                <span>{{ t('types.directory.exportKeys') }}</span>
+                <span class="text-[10px] font-mono text-gray-400">.txt</span>
+              </a>
+            </div>
           </div>
+
+          <!-- Offline Cache Drawer Toggle -->
+          <button
+            type="button"
+            @click="showCachePanel = !showCachePanel"
+            :class="[
+              'flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-xl border transition cursor-pointer font-mono tabular-nums',
+              showCachePanel
+                ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
+                : 'bg-gray-50 hover:bg-gray-100 dark:bg-gray-900/60 dark:hover:bg-gray-800 text-gray-600 dark:text-gray-300 border-gray-200 dark:border-gray-700'
+            ]"
+            :title="t('types.directory.offlineCacheToggleTooltip')"
+          >
+            <RefreshCw v-if="isBackgroundSyncing" class="w-3 h-3 animate-spin text-sky-500 shrink-0" />
+            <Database v-else class="w-3.5 h-3.5 text-gray-400 shrink-0" />
+            <span class="font-sans font-bold">{{ t('types.directory.offlineCacheLabel') }}</span>
+            <span v-if="isBackgroundSyncing && displayProgressPercent > 0" class="text-[10px] text-sky-600 dark:text-sky-400 font-bold">
+              {{ displayProgressPercent }}%
+            </span>
+            <span v-else-if="cachedChannelsCount > 0" class="text-[10px] text-gray-500 dark:text-gray-400">
+              {{ cachedChannelsCount >= 1000 ? `${Math.round(cachedChannelsCount / 1000)}k` : cachedChannelsCount }}
+            </span>
+            <ChevronDown :class="['w-3 h-3 text-gray-400 transition-transform', showCachePanel ? 'rotate-180' : '']" />
+          </button>
         </div>
       </div>
 
-      <!-- Ingestion & Background Sync Unified Progress Bar -->
-      <div class="space-y-1.5 pt-1">
-        <div class="flex items-center justify-between text-[11px] font-mono text-gray-500 dark:text-gray-400">
-          <div class="flex items-center gap-2 flex-wrap">
-            <span v-if="isBackgroundSyncing && bgSyncIsProbing" class="flex items-center gap-1.5 text-sky-600 dark:text-sky-400 font-bold">
-              <RefreshCw class="w-3 h-3 animate-spin text-sky-500" />
-              {{ t('types.probingLz4') }}
+      <!-- Automatic Failover Banner (shown when HTTP API failed and fell back to IndexedDB cache) -->
+      <div
+        v-if="apiHealth === 'offline'"
+        class="p-3 rounded-xl bg-amber-50/80 dark:bg-amber-950/35 border border-amber-200/90 dark:border-amber-800/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
+      >
+        <div class="flex items-start sm:items-center gap-2 text-amber-900 dark:text-amber-200 min-w-0">
+          <CloudOff class="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
+          <div class="min-w-0">
+            <span class="font-bold">{{ t('types.directory.failoverTitle') }}</span>
+            <span class="text-amber-800 dark:text-amber-300 ml-1.5">
+              {{ t('types.directory.failoverDesc') }}
             </span>
-            <span v-else-if="isBackgroundSyncing" class="flex items-center gap-1.5 text-sky-600 dark:text-sky-400 font-bold">
-              <Zap v-if="bgSyncIsUsingLz4" class="w-3.5 h-3.5 text-sky-500 fill-sky-500/20 animate-pulse" />
-              <RefreshCw v-else class="w-3 h-3 animate-spin text-sky-500" />
-              {{ t('types.backgroundSyncActive') }}
+            <span v-if="apiFailureReason" class="text-[11px] font-mono text-amber-700/80 dark:text-amber-400/80 ml-1.5">
+              ({{ apiFailureReason }})
             </span>
-            <span v-else-if="backgroundSyncStatus === 'paused' && bgSyncLoadedBytes > 0" class="text-amber-600 dark:text-amber-400 font-bold">
-              {{ t('types.syncPaused') }}
-            </span>
-            <span v-else-if="isProbingLz4" class="flex items-center gap-1.5 text-purple-600 dark:text-purple-400 font-bold">
-              <RefreshCw class="w-3 h-3 animate-spin text-purple-500" />
-              {{ lz4ProbeMessage || t('types.probingLz4') }}
-            </span>
-            <span v-else-if="isAutoRetrying" class="flex items-center gap-1.5 text-amber-600 dark:text-amber-400 font-bold">
-              <RefreshCw class="w-3 h-3 animate-spin text-amber-500" />
-              {{ t('types.retrying', { seconds: retryCountdown, attempt: retryAttempt, max: maxRetries }) }}
-            </span>
-            <span v-else-if="isStreaming" class="flex items-center gap-1.5 font-bold" :class="isUsingLz4 ? 'text-purple-600 dark:text-purple-400' : 'text-indigo-600 dark:text-indigo-400'">
-              <Zap v-if="isUsingLz4" class="w-3.5 h-3.5 text-purple-500 fill-purple-500/20 animate-pulse" />
-              <span v-else class="w-2 h-2 rounded-full bg-indigo-500 animate-pulse"></span>
-              {{ isUsingLz4 ? t('types.streamingLz4') : t('types.streamingNdjson') }}
-            </span>
-            <span v-else-if="isCompleted" class="text-emerald-600 dark:text-emerald-400 font-bold">
-              {{ t('types.ingestionComplete') }}
-            </span>
-            <span v-else-if="isPaused" class="text-amber-600 dark:text-amber-400 font-bold">
-              {{ t('types.paused') }}
-            </span>
-            <span class="tabular-nums">
-              {{ t('types.channelsActive', { count: items.length.toLocaleString() }) }}
-              <span v-if="readValueStats.hasCount > 0" class="text-emerald-600 dark:text-emerald-400">
-                {{ t('types.withReadValue', { count: readValueStats.hasCount.toLocaleString() }) }}
-              </span>
-            </span>
-
-            <!-- Compression Mode Badge -->
-            <span
-              class="hidden sm:inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded font-mono border"
-              :class="displayProgressIsUsingLz4
-                ? (isBackgroundSyncing
-                    ? 'bg-sky-50 dark:bg-sky-950/80 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800'
-                    : 'bg-purple-50 dark:bg-purple-950/80 text-purple-700 dark:text-purple-300 border-purple-200 dark:border-purple-800')
-                : 'bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-400 border-gray-200 dark:border-gray-700'"
-              :title="displayProgressIsUsingLz4 ? t('types.lz4Stream') : t('types.rawNdjson')"
-            >
-              <Zap v-if="displayProgressIsUsingLz4" class="w-2.5 h-2.5" :class="isBackgroundSyncing ? 'text-sky-600 dark:text-sky-400' : 'text-purple-600 dark:text-purple-400'" />
-              <span>{{ displayProgressIsUsingLz4 ? t('types.lz4Stream') : t('types.rawNdjson') }}</span>
-              <span v-if="displayProgressIsUsingLz4 && displayProgressDecompressedBytes > 0" :class="isBackgroundSyncing ? 'text-sky-600 dark:text-sky-400 opacity-90' : 'text-purple-600 dark:text-purple-400 opacity-90'">
-                {{ t('types.decompressed', { size: (displayProgressDecompressedBytes / (1024 * 1024)).toFixed(1) }) }}
-              </span>
-              <button
-                v-if="!displayProgressIsUsingLz4 && !isStreaming && !isBackgroundSyncing"
-                @click="reprobeAndReload"
-                class="ml-1 text-[10px] text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer flex items-center gap-0.5 font-bold"
-                :title="t('types.probeLz4')"
-              >
-                <RefreshCw class="w-2.5 h-2.5" /> {{ t('types.probeLz4') }}
-              </button>
-            </span>
-          </div>
-          <div class="flex items-center gap-2 tabular-nums">
-            <span
-              v-if="!isBgSyncProgressActive && lastResumedByteOffset && lastResumedByteOffset > 0"
-              class="hidden sm:inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-800/60 font-mono"
-            >
-              <span>{{ t('types.rangeOffset', { size: (lastResumedByteOffset / (1024 * 1024)).toFixed(1) }) }}</span>
-            </span>
-            <div v-if="isBackgroundSyncing && bgSyncIsProbing && bgSyncLoadedBytes === 0" class="text-sky-600 dark:text-sky-400">
-              ...
-            </div>
-            <div v-else-if="displayProgressLoadedBytes > 0 || isStreaming || isBgSyncProgressActive">
-              {{ (displayProgressLoadedBytes / (1024 * 1024)).toFixed(1) }} MB
-              <span class="text-gray-400">
-                / {{ displayProgressExactTotalBytes ? '' : '~' }}{{ (displayProgressTotalBytes / (1024 * 1024)).toFixed(1) }} MB
-              </span>
-              <span class="font-bold" :class="isBackgroundSyncing ? 'text-sky-600 dark:text-sky-400' : ''">
-                ({{ displayProgressPercent }}%)
-              </span>
-            </div>
-            <div v-else-if="isCompleted" class="text-emerald-600 dark:text-emerald-400 font-bold">
-              100%
-            </div>
           </div>
         </div>
-        <div class="w-full h-1.5 bg-gray-100 dark:bg-gray-700/60 rounded-full overflow-hidden">
-          <div
-            v-if="isBackgroundSyncing && bgSyncIsProbing && bgSyncLoadedBytes === 0"
-            class="h-full w-1/3 bg-gradient-to-r from-sky-400 via-blue-500 to-indigo-500 rounded-full animate-pulse"
-          ></div>
-          <div
-            v-else
-            class="h-full transition-all duration-300 rounded-full"
-            :class="isBackgroundSyncing
-              ? 'bg-gradient-to-r from-sky-500 via-blue-500 to-indigo-500'
-              : (backgroundSyncStatus === 'paused' && bgSyncLoadedBytes > 0)
-                ? 'bg-gradient-to-r from-amber-400 to-amber-500'
-                : 'bg-gradient-to-r from-indigo-500 via-cyan-500 to-emerald-500'"
-            :style="{ width: `${displayProgressPercent}%` }"
-          ></div>
+        <button
+          type="button"
+          @click="switchToApiMode(true)"
+          :disabled="isProbingApi"
+          class="px-3 py-1.5 text-xs font-bold rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white cursor-pointer transition flex items-center gap-1.5 shrink-0"
+        >
+          <RefreshCw :class="['w-3.5 h-3.5', isProbingApi ? 'animate-spin' : '']" />
+          <span>{{ t('types.directory.reconnectApi') }}</span>
+        </button>
+      </div>
+
+      <!-- Collapsible Offline IndexedDB Cache & Background Stream Drawer -->
+      <div
+        v-if="showCachePanel || dataSourceMode === 'local' || isStreaming || isAutoRetrying || (streamError && !isPaused)"
+        class="pt-3 border-t border-gray-100 dark:border-gray-700/60 space-y-3"
+      >
+        <!-- Stream & Local Cache Controls Row -->
+        <div class="flex flex-wrap items-center justify-between gap-2.5 text-xs">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span class="font-bold text-gray-800 dark:text-gray-200 flex items-center gap-1.5">
+              <Database class="w-3.5 h-3.5 text-indigo-500" />
+              <span>{{ t('types.indexedDbCache') }}</span>
+            </span>
+            <span class="font-mono tabular-nums text-indigo-600 dark:text-indigo-400 font-bold">
+              {{ cachedChannelsCount.toLocaleString() }}
+            </span>
+            <span class="text-gray-500 dark:text-gray-400">{{ t('types.channelsCached') }}</span>
+            <span class="text-gray-300 dark:text-gray-700">·</span>
+            <span class="text-[11px] font-mono text-gray-600 dark:text-gray-300">
+              {{ backgroundSyncMessage || (isCacheLoaded ? t('types.loadedInstantly') : (cachedChannelsCount > 0 ? t('types.directory.standbyReady') : t('types.ready'))) }}
+            </span>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-1.5">
+            <!-- Memory Cap Selector (Relevant in Local Cache Mode) -->
+            <div
+              v-if="dataSourceMode === 'local'"
+              class="flex items-center gap-1.5 text-xs bg-gray-50 dark:bg-gray-900/60 px-2.5 py-1 rounded-lg border border-gray-200 dark:border-gray-700"
+            >
+              <span class="text-gray-500 dark:text-gray-400 font-medium">{{ t('types.memoryCap') }}</span>
+              <select
+                v-model="memoryLimit"
+                @change="reloadStream"
+                class="bg-transparent font-bold text-gray-800 dark:text-gray-200 outline-none cursor-pointer"
+              >
+                <option
+                  v-for="opt in MAX_LIMIT_OPTIONS"
+                  :key="opt.label"
+                  :value="opt.value"
+                  class="dark:bg-gray-800 text-gray-900 dark:text-white"
+                >
+                  {{ opt.label }}
+                </option>
+              </select>
+            </div>
+
+            <!-- Foreground Stream Pause/Resume (Local Mode) -->
+            <button
+              v-if="isStreaming && !isPaused"
+              type="button"
+              @click="pauseStream"
+              class="flex items-center gap-1 px-2.5 py-1 text-xs font-bold rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:hover:bg-amber-900/60 dark:text-amber-300 border border-amber-200 dark:border-amber-800 transition cursor-pointer"
+            >
+              <Pause class="w-3 h-3" />
+              <span>{{ t('types.pause') }}</span>
+            </button>
+            <button
+              v-else-if="dataSourceMode === 'local' && !isCompleted"
+              type="button"
+              @click="startStreaming(true)"
+              class="flex items-center gap-1 px-2.5 py-1 text-xs font-bold rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:hover:bg-emerald-900/60 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 transition cursor-pointer"
+            >
+              <Play class="w-3 h-3" />
+              <span>{{ t('types.resume') }}</span>
+            </button>
+
+            <!-- Background Sync Pause / Resume -->
+            <button
+              v-if="isBackgroundSyncing || backgroundSyncStatus === 'paused'"
+              type="button"
+              @click="toggleBackgroundSync"
+              class="px-2.5 py-1 text-xs font-semibold rounded-lg border transition cursor-pointer flex items-center gap-1"
+              :class="isBackgroundSyncPaused
+                ? 'bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                : 'bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'"
+            >
+              <Play v-if="isBackgroundSyncPaused" class="w-3 h-3" />
+              <Pause v-else class="w-3 h-3" />
+              <span>{{ isBackgroundSyncPaused ? t('types.resumeSync') : t('types.pauseSync') }}</span>
+            </button>
+
+            <!-- Check Remote ETag / Warm Cache -->
+            <button
+              v-if="!isBackgroundSyncing && !isStreaming"
+              type="button"
+              @click="cachedChannelsCount > 0 ? scheduleBackgroundRevalidation(null, null) : startBackgroundSync(false)"
+              class="px-2.5 py-1 text-xs font-medium rounded-lg bg-white hover:bg-slate-100 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 transition cursor-pointer flex items-center gap-1"
+            >
+              <RefreshCw class="w-3 h-3 text-slate-500" :class="{ 'animate-spin': backgroundSyncStatus === 'checking' }" />
+              <span>{{ cachedChannelsCount > 0 ? t('types.checkRemote') : t('types.directory.warmCacheNow') }}</span>
+            </button>
+
+            <!-- Clear Cache -->
+            <button
+              type="button"
+              @click="handleClearCache"
+              :disabled="isClearingCache"
+              class="px-2.5 py-1 text-xs font-medium rounded-lg bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 dark:hover:bg-rose-900/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-900 transition cursor-pointer flex items-center gap-1"
+            >
+              <RotateCcw class="w-3 h-3 text-rose-500" :class="{ 'animate-spin': isClearingCache }" />
+              <span>{{ t('types.clearCache') }}</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Unified Ingestion & Background Sync Progress Bar -->
+        <div class="space-y-1.5">
+          <div class="flex items-center justify-between text-[11px] font-mono text-gray-500 dark:text-gray-400">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span v-if="isBackgroundSyncing && bgSyncIsProbing" class="flex items-center gap-1.5 text-sky-600 dark:text-sky-400 font-bold">
+                <RefreshCw class="w-3 h-3 animate-spin text-sky-500" />
+                {{ t('types.probingLz4') }}
+              </span>
+              <span v-else-if="isBackgroundSyncing" class="flex items-center gap-1.5 text-sky-600 dark:text-sky-400 font-bold">
+                <RefreshCw class="w-3 h-3 animate-spin text-sky-500" />
+                {{ t('types.backgroundSyncActive') }}
+              </span>
+              <span v-else-if="backgroundSyncStatus === 'paused' && bgSyncLoadedBytes > 0" class="text-amber-600 dark:text-amber-400 font-bold">
+                {{ t('types.syncPaused') }}
+              </span>
+              <span v-else-if="isProbingLz4" class="flex items-center gap-1.5 text-purple-600 dark:text-purple-400 font-bold">
+                <RefreshCw class="w-3 h-3 animate-spin text-purple-500" />
+                {{ lz4ProbeMessage || t('types.probingLz4') }}
+              </span>
+              <span v-else-if="isAutoRetrying" class="flex items-center gap-1.5 text-amber-600 dark:text-amber-400 font-bold">
+                <RefreshCw class="w-3 h-3 animate-spin text-amber-500" />
+                {{ t('types.retrying', { seconds: retryCountdown, attempt: retryAttempt, max: maxRetries }) }}
+              </span>
+              <span v-else-if="isStreaming" class="flex items-center gap-1.5 font-bold" :class="isUsingLz4 ? 'text-purple-600 dark:text-purple-400' : 'text-indigo-600 dark:text-indigo-400'">
+                <RefreshCw class="w-3 h-3 animate-spin" />
+                {{ isUsingLz4 ? t('types.streamingLz4') : t('types.streamingNdjson') }}
+              </span>
+              <span v-else-if="isCompleted || cachedChannelsCount > 0" class="text-emerald-600 dark:text-emerald-400 font-bold">
+                {{ t('types.ingestionComplete') }}
+              </span>
+              <span v-else-if="isPaused" class="text-amber-600 dark:text-amber-400 font-bold">
+                {{ t('types.paused') }}
+              </span>
+
+              <!-- Stream Format Label -->
+              <span class="hidden sm:inline-flex items-center gap-1 text-[10px] font-mono text-gray-500 dark:text-gray-400">
+                <Zap v-if="displayProgressIsUsingLz4" class="w-2.5 h-2.5 text-purple-500" />
+                <span>{{ displayProgressIsUsingLz4 ? t('types.lz4Stream') : t('types.rawNdjson') }}</span>
+                <span v-if="displayProgressIsUsingLz4 && displayProgressDecompressedBytes > 0">
+                  {{ t('types.decompressed', { size: (displayProgressDecompressedBytes / (1024 * 1024)).toFixed(1) }) }}
+                </span>
+              </span>
+            </div>
+            <div class="flex items-center gap-2 tabular-nums">
+              <div v-if="isBackgroundSyncing && bgSyncIsProbing && bgSyncLoadedBytes === 0" class="text-sky-600 dark:text-sky-400">
+                ...
+              </div>
+              <div v-else-if="displayProgressLoadedBytes > 0 || isStreaming || isBgSyncProgressActive">
+                {{ (displayProgressLoadedBytes / (1024 * 1024)).toFixed(1) }} MB
+                <span class="text-gray-400">
+                  / {{ displayProgressExactTotalBytes ? '' : '~' }}{{ (displayProgressTotalBytes / (1024 * 1024)).toFixed(1) }} MB
+                </span>
+                <span class="font-bold" :class="isBackgroundSyncing ? 'text-sky-600 dark:text-sky-400' : ''">
+                  ({{ displayProgressPercent }}%)
+                </span>
+              </div>
+              <div v-else-if="isCompleted || cachedChannelsCount > 0" class="text-emerald-600 dark:text-emerald-400 font-bold">
+                100%
+              </div>
+            </div>
+          </div>
+          <div class="w-full h-1.5 bg-gray-100 dark:bg-gray-700/60 rounded-full overflow-hidden">
+            <div
+              v-if="isBackgroundSyncing && bgSyncIsProbing && bgSyncLoadedBytes === 0"
+              class="h-full w-1/3 bg-gradient-to-r from-sky-400 via-blue-500 to-indigo-500 rounded-full animate-pulse"
+            ></div>
+            <div
+              v-else
+              class="h-full transition-all duration-300 rounded-full"
+              :class="isBackgroundSyncing
+                ? 'bg-gradient-to-r from-sky-500 via-blue-500 to-indigo-500'
+                : (backgroundSyncStatus === 'paused' && bgSyncLoadedBytes > 0)
+                  ? 'bg-gradient-to-r from-amber-400 to-amber-500'
+                  : 'bg-gradient-to-r from-indigo-500 via-cyan-500 to-emerald-500'"
+              :style="{ width: `${cachedChannelsCount > 0 && !isStreaming && !isBgSyncProgressActive ? 100 : displayProgressPercent}%` }"
+            ></div>
+          </div>
         </div>
 
         <!-- Network Throttle Auto-Recovery Banner -->
         <div
           v-if="isAutoRetrying"
-          class="mt-2.5 p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs shadow-2xs"
+          class="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
         >
           <div class="flex items-start sm:items-center gap-2 text-amber-800 dark:text-amber-200">
             <RefreshCw class="w-4 h-4 text-amber-600 dark:text-amber-400 animate-spin shrink-0 mt-0.5 sm:mt-0" />
@@ -3498,7 +4246,7 @@ const copyProfileChannelName = async (channel: string) => {
           <div class="flex items-center gap-2 shrink-0">
             <button
               @click="manualResumeNow"
-              class="px-2.5 py-1 text-xs font-bold rounded-lg bg-amber-600 hover:bg-amber-700 text-white cursor-pointer transition shadow-2xs"
+              class="px-2.5 py-1 text-xs font-bold rounded-lg bg-amber-600 hover:bg-amber-700 text-white cursor-pointer transition"
             >
               {{ t('types.resumeNow') }}
             </button>
@@ -3511,10 +4259,10 @@ const copyProfileChannelName = async (channel: string) => {
           </div>
         </div>
 
-        <!-- Error & Manual Resume Banner (Exhausted retries or non-recoverable error) -->
+        <!-- Error & Manual Resume Banner -->
         <div
           v-else-if="streamError && !isPaused"
-          class="mt-2.5 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs shadow-2xs"
+          class="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
         >
           <div class="flex items-start sm:items-center gap-2 text-rose-800 dark:text-rose-200">
             <AlertTriangle class="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5 sm:mt-0" />
@@ -3527,7 +4275,7 @@ const copyProfileChannelName = async (channel: string) => {
             <button
               v-if="loadedBytes > 0"
               @click="manualResumeNow"
-              class="px-2.5 py-1 text-xs font-bold rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer transition shadow-2xs"
+              class="px-2.5 py-1 text-xs font-bold rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer transition"
             >
               {{ t('types.resumeFrom', { size: (loadedBytes / (1024 * 1024)).toFixed(1) }) }}
             </button>
@@ -3539,153 +4287,17 @@ const copyProfileChannelName = async (channel: string) => {
             </button>
           </div>
         </div>
-
-        <!-- IndexedDB Cache Intelligence & Background Revalidation Banner -->
-        <div
-          v-if="cachedChannelsCount > 0 || isCheckingCache || isBackgroundSyncing || backgroundSyncStatus"
-          class="mt-2.5 p-3 rounded-xl bg-slate-50/90 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs"
-        >
-          <!-- Left: Database Stats & Sync Status -->
-          <div class="flex items-center gap-2.5 flex-wrap">
-            <div class="flex items-center gap-1.5 font-bold text-slate-800 dark:text-slate-200">
-              <Database class="w-3.5 h-3.5 text-indigo-500" />
-              <span>{{ t('types.indexedDbCache') }}</span>
-              <span class="tabular-nums font-mono text-indigo-600 dark:text-indigo-400">
-                {{ cachedChannelsCount.toLocaleString() }}
-              </span>
-              <span class="text-slate-500 dark:text-slate-400 font-normal">{{ t('types.channelsCached') }}</span>
-            </div>
-
-            <!-- Sync State Pill/Text -->
-            <div class="flex items-center gap-1.5 pl-2 border-l border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
-              <!-- Status Dot -->
-              <span
-                class="w-2 h-2 rounded-full shrink-0"
-                :class="{
-                  'bg-emerald-500': backgroundSyncStatus === 'fresh',
-                  'bg-blue-500 animate-pulse': backgroundSyncStatus === 'syncing' || backgroundSyncStatus === 'checking',
-                  'bg-amber-500': backgroundSyncStatus === 'paused',
-                  'bg-purple-500': backgroundSyncStatus === 'uncertain' || backgroundSyncStatus === 'remote_updated',
-                  'bg-rose-500': backgroundSyncStatus === 'error',
-                  'bg-slate-400': !backgroundSyncStatus
-                }"
-              ></span>
-              <span class="text-[11px] font-mono">
-                {{ backgroundSyncMessage || (isCacheLoaded ? t('types.loadedInstantly') : t('types.ready')) }}
-              </span>
-              <span
-                v-if="isBackgroundSyncing && !bgSyncIsProbing && bgSyncLoadedBytes > 0"
-                class="text-[10px] font-mono font-bold tabular-nums px-1.5 py-0.5 rounded bg-sky-100 dark:bg-sky-950/80 text-sky-700 dark:text-sky-300 border border-sky-200/70 dark:border-sky-800/70"
-              >
-                {{ displayProgressPercent }}% · {{ (bgSyncLoadedBytes / (1024 * 1024)).toFixed(1) }} MB
-              </span>
-            </div>
-
-            <!-- Pre-computed Similarity Index Status -->
-            <div
-              v-if="cachedChannelsCount > 0"
-              class="flex items-center gap-1.5 pl-2 border-l border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300"
-            >
-              <Compass
-                class="w-3.5 h-3.5 shrink-0"
-                :class="
-                  isBuildingSimIndex
-                    ? 'text-teal-500 animate-spin'
-                    : simIndexStatus.ready
-                      ? 'text-teal-600 dark:text-teal-400'
-                      : 'text-slate-400'
-                "
-              />
-              <span v-if="isBuildingSimIndex" class="text-[11px] font-mono tabular-nums text-teal-700 dark:text-teal-300">
-                {{
-                  t('channelSuggestions.buildingIndexProgress', {
-                    percent: simIndexProgress.percent || 0,
-                  }) || `Building index ${simIndexProgress.percent || 0}%`
-                }}
-              </span>
-              <span v-else-if="simIndexStatus.ready" class="text-[11px] font-mono tabular-nums text-teal-700 dark:text-teal-300">
-                {{
-                  t('channelSuggestions.precomputedIndexReady', {
-                    count: simIndexStatus.total.toLocaleString(),
-                  }) || `Similarity index ready (${simIndexStatus.total.toLocaleString()})`
-                }}
-              </span>
-              <span v-else class="text-[11px] text-slate-500 dark:text-slate-400">
-                {{ t('channelSuggestions.precomputedIndexNotBuilt') || 'Similarity index not built' }}
-              </span>
-            </div>
-          </div>
-
-          <!-- Right: Sync Controls & Cache Actions -->
-          <div class="flex items-center gap-1.5 flex-wrap shrink-0">
-            <!-- Build / Rebuild Pre-computed Similarity Index -->
-            <button
-              v-if="cachedChannelsCount > 0 && !isStreaming"
-              type="button"
-              @click="handleBuildOrRebuildSimIndex(simIndexStatus.ready)"
-              :disabled="isBuildingSimIndex"
-              class="px-2.5 py-1 text-xs font-medium rounded-lg border transition cursor-pointer flex items-center gap-1 disabled:opacity-50 whitespace-nowrap"
-              :class="
-                simIndexStatus.ready
-                  ? 'bg-white hover:bg-teal-50 dark:bg-slate-800 dark:hover:bg-teal-950/50 text-teal-700 dark:text-teal-300 border-slate-200 dark:border-slate-700'
-                  : 'bg-teal-600 hover:bg-teal-700 text-white border-teal-600'
-              "
-              :title="
-                simIndexStatus.ready
-                  ? (t('channelSuggestions.rebuildIndexTooltip') || 'Rebuild pre-computed similarity index')
-                  : (t('channelSuggestions.buildIndexBtn') || 'Build Similarity Index')
-              "
-            >
-              <Zap class="w-3 h-3 shrink-0" :class="{ 'animate-pulse': isBuildingSimIndex }" />
-              <span>
-                {{
-                  simIndexStatus.ready
-                    ? (t('channelSuggestions.rebuildIndexBtn') || 'Rebuild Index')
-                    : (t('channelSuggestions.buildIndexBtn') || 'Build Index')
-                }}
-              </span>
-            </button>
-
-            <!-- Pause / Resume Background Sync -->
-            <button
-              v-if="isBackgroundSyncing || backgroundSyncStatus === 'paused'"
-              @click="toggleBackgroundSync"
-              class="px-2.5 py-1 text-xs font-semibold rounded-lg border transition cursor-pointer flex items-center gap-1"
-              :class="isBackgroundSyncPaused
-                ? 'bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-                : 'bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'"
-              :title="isBackgroundSyncPaused ? t('types.resumeSync') : t('types.pauseSync')"
-            >
-              <Play v-if="isBackgroundSyncPaused" class="w-3 h-3" />
-              <Pause v-else class="w-3 h-3" />
-              <span>{{ isBackgroundSyncPaused ? t('types.resumeSync') : t('types.pauseSync') }}</span>
-            </button>
-
-            <!-- Recheck Remote ETag -->
-            <button
-              v-if="!isBackgroundSyncing"
-              @click="scheduleBackgroundRevalidation(null, null)"
-              class="px-2.5 py-1 text-xs font-medium rounded-lg bg-white hover:bg-slate-100 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 transition cursor-pointer flex items-center gap-1"
-              :title="t('types.checkRemote')"
-            >
-              <RefreshCw class="w-3 h-3 text-slate-500" :class="{ 'animate-spin': backgroundSyncStatus === 'checking' }" />
-              <span>{{ t('types.checkRemote') }}</span>
-            </button>
-
-            <!-- Clear Cache -->
-            <button
-              @click="handleClearCache"
-              :disabled="isClearingCache"
-              class="px-2.5 py-1 text-xs font-medium rounded-lg bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 dark:hover:bg-rose-900/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-900 transition cursor-pointer flex items-center gap-1"
-              :title="t('types.clearCache')"
-            >
-              <RotateCcw class="w-3 h-3 text-rose-500" :class="{ 'animate-spin': isClearingCache }" />
-              <span>{{ t('types.clearCache') }}</span>
-            </button>
-          </div>
-        </div>
       </div>
     </div>
+
+    <!-- Server-Backed Channel Similarity Lookup Studio (tg-hots-mc) -->
+    <TypesChannelSimilarityLookup
+      ref="similarityLookupRef"
+      :listen-directory="props.listenDirectory"
+      @explore-channel="handleExplore"
+      @add-to-listen="(payload) => emit('add-to-listen', payload)"
+      @inspect-hit="handleInspectSimilarityHit"
+    />
 
     <!-- Filters, Search & Facet Control Deck -->
     <div class="bg-white dark:bg-gray-800/90 rounded-2xl border border-gray-200/80 dark:border-gray-700/80 p-5 shadow-sm space-y-4">
@@ -3877,19 +4489,18 @@ const copyProfileChannelName = async (channel: string) => {
 
           <!-- Matching Count & AI Status Tag -->
           <div class="ml-auto flex items-center gap-2">
-            <span class="text-[11px] font-mono text-gray-500 dark:text-gray-400">
-              {{ t('types.matchesCount', { count: filteredItems.length.toLocaleString() }) }}
+            <span class="text-[11px] font-mono tabular-nums text-gray-500 dark:text-gray-400">
+              {{ t('types.matchesCount', { count: displayedTotalCount.toLocaleString() }) }}
             </span>
             <span
               v-if="activeNlFilter.isAiParsed"
-              class="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60 px-2 py-0.5 rounded-full border border-emerald-200 dark:border-emerald-800"
+              class="text-[10px] font-semibold text-emerald-700 dark:text-emerald-400"
             >
-              <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
               {{ t('types.kevSystemOneVerified') }}
             </span>
             <span
               v-else
-              class="inline-flex items-center gap-1 text-[10px] font-medium text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/60 px-2 py-0.5 rounded-full border border-indigo-200 dark:border-indigo-800"
+              class="text-[10px] font-semibold text-indigo-600 dark:text-indigo-400"
             >
               {{ t('types.fastRulePreFiltered') }}
             </span>
@@ -3897,8 +4508,8 @@ const copyProfileChannelName = async (channel: string) => {
         </div>
       </div>
 
-      <!-- Row 1: Search & Sort Bar -->
-      <div class="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
+      <!-- Row 1: Search, Directory Scope Toggles, Sort & View Mode -->
+      <div class="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
         <!-- Channel Search -->
         <div class="relative flex-1 max-w-md">
           <Search class="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
@@ -3910,15 +4521,77 @@ const copyProfileChannelName = async (channel: string) => {
           />
           <button
             v-if="searchQuery"
+            type="button"
             @click="searchQuery = ''"
-            class="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200"
+            class="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 cursor-pointer"
           >
             <X class="w-3.5 h-3.5" />
           </button>
         </div>
 
-        <!-- Controls Cluster: Sort Select + View Mode Segmented Switcher -->
-        <div class="flex items-center gap-2 flex-wrap justify-between md:justify-end">
+        <!-- Controls Cluster: Listen Scope + Linked Group + Sort Select + View Mode -->
+        <div class="flex items-center gap-2 flex-wrap justify-between lg:justify-end">
+          <!-- Listen Scope Segmented Filter -->
+          <div
+            class="flex items-center p-0.5 bg-gray-100 dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-700 text-xs"
+            :title="t('types.directory.listenScopeTooltip')"
+          >
+            <button
+              type="button"
+              @click="inListenFilter = null"
+              :class="[
+                'px-2 py-1 rounded-lg font-bold transition cursor-pointer',
+                inListenFilter === null
+                  ? 'bg-white dark:bg-gray-800 text-gray-900 dark:text-white shadow-xs'
+                  : 'text-gray-500 hover:text-gray-900 dark:hover:text-white font-medium'
+              ]"
+            >
+              {{ t('types.all') }}
+            </button>
+            <button
+              type="button"
+              @click="inListenFilter = true"
+              :class="[
+                'flex items-center gap-1 px-2 py-1 rounded-lg font-bold transition cursor-pointer',
+                inListenFilter === true
+                  ? 'bg-white dark:bg-gray-800 text-teal-700 dark:text-teal-400 shadow-xs'
+                  : 'text-gray-500 hover:text-teal-700 dark:hover:text-teal-300 font-medium'
+              ]"
+            >
+              <BookmarkCheck class="w-3 h-3" />
+              <span>{{ t('types.directory.inListenOnly') }}</span>
+            </button>
+            <button
+              type="button"
+              @click="inListenFilter = false"
+              :class="[
+                'px-2 py-1 rounded-lg font-bold transition cursor-pointer',
+                inListenFilter === false
+                  ? 'bg-white dark:bg-gray-800 text-indigo-600 dark:text-indigo-400 shadow-xs'
+                  : 'text-gray-500 hover:text-gray-900 dark:hover:text-white font-medium'
+              ]"
+            >
+              {{ t('types.directory.undiscoveredOnly') }}
+            </button>
+          </div>
+
+          <!-- Linked Group Toggle (Live API Mode) -->
+          <button
+            v-if="dataSourceMode === 'api'"
+            type="button"
+            @click="hasLinkedGroupFilter = !hasLinkedGroupFilter"
+            :class="[
+              'flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer',
+              hasLinkedGroupFilter
+                ? 'bg-indigo-600 text-white border-indigo-600'
+                : 'bg-gray-50 dark:bg-gray-900 text-gray-600 dark:text-gray-300 border-gray-200 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800'
+            ]"
+            :title="t('types.directory.linkedGroupTooltip')"
+          >
+            <MessageSquare class="w-3.5 h-3.5" />
+            <span>{{ t('types.directory.hasLinkedGroup') }}</span>
+          </button>
+
           <!-- Sort Select -->
           <div class="flex items-center gap-1.5 text-xs bg-gray-50 dark:bg-gray-900 px-3 py-1.5 rounded-xl border border-gray-200 dark:border-gray-700">
             <SlidersHorizontal class="w-3.5 h-3.5 text-gray-400" />
@@ -3926,7 +4599,7 @@ const copyProfileChannelName = async (channel: string) => {
               v-model="sortBy"
               class="bg-transparent font-bold text-gray-800 dark:text-gray-200 outline-none cursor-pointer py-0.5"
             >
-              <option v-if="activeNlFilter" value="aiRelevance" class="dark:bg-gray-800 text-indigo-600 dark:text-indigo-400 font-bold">{{ t('types.sortAiRelevance') }}</option>
+              <option v-if="activeNlFilter && dataSourceMode === 'local'" value="aiRelevance" class="dark:bg-gray-800 text-indigo-600 dark:text-indigo-400 font-bold">{{ t('types.sortAiRelevance') }}</option>
               <option value="readValDesc" class="dark:bg-gray-800">{{ t('types.sortReadValDesc') }}</option>
               <option value="readValAsc" class="dark:bg-gray-800">{{ t('types.sortReadValAsc') }}</option>
               <option value="topicConf" class="dark:bg-gray-800">{{ t('types.sortTopicConf') }}</option>
@@ -3934,13 +4607,15 @@ const copyProfileChannelName = async (channel: string) => {
               <option value="domesticDesc" class="dark:bg-gray-800">{{ t('types.sortDomesticDesc') }}</option>
               <option value="domesticAsc" class="dark:bg-gray-800">{{ t('types.sortDomesticAsc') }}</option>
               <option value="channelAsc" class="dark:bg-gray-800">{{ t('types.sortChannelAsc') }}</option>
-              <option value="latencyAsc" class="dark:bg-gray-800">{{ t('types.sortLatencyAsc') }}</option>
+              <option v-if="dataSourceMode === 'api'" value="updatedDesc" class="dark:bg-gray-800">{{ t('types.directory.sortUpdatedDesc') }}</option>
+              <option v-if="dataSourceMode === 'local'" value="latencyAsc" class="dark:bg-gray-800">{{ t('types.sortLatencyAsc') }}</option>
             </select>
           </div>
 
           <!-- View Mode Segmented Control (Classic vs Tile Treemap) -->
-          <div class="flex items-center p-0.5 bg-gray-100 dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-700 text-xs shadow-2xs">
+          <div class="flex items-center p-0.5 bg-gray-100 dark:bg-gray-900 rounded-xl border border-gray-200 dark:border-gray-700 text-xs">
             <button
+              type="button"
               @click="filterViewMode = 'classic'"
               :class="[
                 'flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-bold transition cursor-pointer',
@@ -3955,6 +4630,7 @@ const copyProfileChannelName = async (channel: string) => {
               <span class="sm:hidden">Classic</span>
             </button>
             <button
+              type="button"
               @click="filterViewMode = 'tile'"
               :class="[
                 'flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-bold transition cursor-pointer',
@@ -4179,95 +4855,142 @@ const copyProfileChannelName = async (channel: string) => {
         </div>
       </div>
 
-      <!-- CATEGORY FILTERS: Classic Mode Chips vs Tile Treemap Matrix -->
+      <!-- CATEGORY FILTERS: Multi-Select Classic Mode Chips vs Multi-Select Tile Treemap Matrix -->
       <template v-if="filterViewMode === 'classic'">
-        <!-- Row 3: Topic Chips -->
+        <!-- Row 3: Multi-Select Topic Chips -->
         <div class="space-y-1.5 pt-2 border-t border-gray-100 dark:border-gray-700/60">
-          <label class="block text-[10px] font-black uppercase tracking-wider text-gray-400 dark:text-gray-500">
-            {{ t('types.filterByTopic') }}
-          </label>
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <label class="text-[10px] font-black uppercase tracking-wider text-gray-400 dark:text-gray-500 flex items-center gap-2">
+              <span>{{ t('types.filterByTopic') }}</span>
+              <span class="text-[10px] font-normal normal-case text-gray-400">
+                {{ t('types.directory.multiSelectHint') }}
+              </span>
+            </label>
+            <div class="flex items-center gap-2.5">
+              <label
+                v-if="dataSourceMode === 'api' && selectedTopics.length > 0"
+                class="inline-flex items-center gap-1.5 text-[11px] text-gray-600 dark:text-gray-300 cursor-pointer select-none"
+              >
+                <input
+                  type="checkbox"
+                  v-model="includeSecondaryTopic"
+                  class="rounded border-gray-300 dark:border-gray-600 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                />
+                <span>{{ t('types.directory.includeSecondaryTopic') }}</span>
+              </label>
+              <button
+                v-if="selectedTopics.length > 0"
+                type="button"
+                @click="clearTopics"
+                class="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+              >
+                {{ t('types.directory.clearSelectedCount', { count: selectedTopics.length }) }}
+              </button>
+            </div>
+          </div>
           <div class="flex flex-wrap items-center gap-1.5">
             <button
-              @click="selectedTopic = 'all'"
+              type="button"
+              @click="clearTopics"
               :class="[
                 'px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer',
-                selectedTopic === 'all'
-                  ? 'bg-indigo-600 text-white shadow-sm'
+                selectedTopics.length === 0
+                  ? 'bg-indigo-600 text-white'
                   : 'bg-gray-100 hover:bg-gray-200 dark:bg-gray-700/60 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300'
               ]"
             >
-              {{ t('types.allTopics') }}
-              <span class="text-[10px] px-1.5 py-0.2 rounded-full font-mono" :class="selectedTopic === 'all' ? 'bg-white/20' : 'bg-gray-200 dark:bg-gray-600'">
-                {{ items.length.toLocaleString() }}
+              <span>{{ t('types.allTopics') }}</span>
+              <span class="text-[10px] font-mono tabular-nums opacity-80">
+                {{ totalDatasetCount.toLocaleString() }}
               </span>
             </button>
             <button
               v-for="(cfg, key) in TOPIC_CONFIG"
               :key="key"
-              @click="selectedTopic = key"
+              type="button"
+              @click="toggleTopic(key)"
+              :aria-pressed="selectedTopics.includes(key)"
               :class="[
                 'px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer',
-                selectedTopic === key
-                  ? 'bg-indigo-600 text-white shadow-sm ring-2 ring-indigo-500/40'
-                  : `${cfg.bg} ${cfg.color} border ${cfg.border} hover:opacity-80`
+                selectedTopics.includes(key)
+                  ? 'bg-indigo-600 text-white ring-2 ring-indigo-500/35'
+                  : `${cfg.bg} ${cfg.color} border ${cfg.border} hover:opacity-85`
               ]"
             >
+              <Check v-if="selectedTopics.includes(key)" class="w-3 h-3 shrink-0" />
               <span>{{ getTopicInfo(key).label }}</span>
-              <span
-                class="text-[10px] px-1.5 py-0.2 rounded-full font-mono"
-                :class="selectedTopic === key ? 'bg-white/20' : 'bg-black/5 dark:bg-white/10'"
-              >
+              <span class="text-[10px] font-mono tabular-nums opacity-75">
                 {{ (topicCounts[key] || 0).toLocaleString() }}
               </span>
             </button>
           </div>
         </div>
 
-        <!-- Row 4: Target Country Chips (Expanded to 12 regions) -->
+        <!-- Row 4: Multi-Select Target Region / Country Chips -->
         <div class="space-y-1.5">
-          <label class="block text-[10px] font-black uppercase tracking-wider text-gray-400 dark:text-gray-500 flex items-center justify-between">
-            <span>{{ t('types.filterByCountry') }}</span>
-            <span class="text-indigo-600 dark:text-indigo-400 lowercase font-normal">{{ t('types.includesRegionsHint') }}</span>
-          </label>
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <label class="text-[10px] font-black uppercase tracking-wider text-gray-400 dark:text-gray-500 flex items-center gap-2">
+              <span>{{ t('types.filterByCountry') }}</span>
+              <span class="text-[10px] font-normal normal-case text-gray-400">
+                {{ t('types.directory.multiSelectHint') }}
+              </span>
+            </label>
+            <div class="flex items-center gap-2.5">
+              <label
+                v-if="dataSourceMode === 'api' && selectedCountries.length > 0"
+                class="inline-flex items-center gap-1.5 text-[11px] text-gray-600 dark:text-gray-300 cursor-pointer select-none"
+              >
+                <input
+                  type="checkbox"
+                  v-model="includeSecondaryCountry"
+                  class="rounded border-gray-300 dark:border-gray-600 text-cyan-600 focus:ring-cyan-500 cursor-pointer"
+                />
+                <span>{{ t('types.directory.includeSecondaryRegion') }}</span>
+              </label>
+              <button
+                v-if="selectedCountries.length > 0"
+                type="button"
+                @click="clearCountries"
+                class="text-[11px] font-bold text-cyan-700 dark:text-cyan-400 hover:underline cursor-pointer"
+              >
+                {{ t('types.directory.clearSelectedCount', { count: selectedCountries.length }) }}
+              </button>
+            </div>
+          </div>
           <div class="flex flex-wrap items-center gap-1.5">
             <button
-              @click="selectedCountry = 'all'"
+              type="button"
+              @click="clearCountries"
               :class="[
                 'px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer',
-                selectedCountry === 'all'
-                  ? 'bg-cyan-600 text-white shadow-sm'
+                selectedCountries.length === 0
+                  ? 'bg-cyan-600 text-white'
                   : 'bg-gray-100 hover:bg-gray-200 dark:bg-gray-700/60 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300'
               ]"
             >
-              {{ t('types.allCountries') }}
-              <span class="text-[10px] px-1.5 py-0.2 rounded-full font-mono" :class="selectedCountry === 'all' ? 'bg-white/20' : 'bg-gray-200 dark:bg-gray-600'">
-                {{ items.length.toLocaleString() }}
+              <span>{{ t('types.allCountries') }}</span>
+              <span class="text-[10px] font-mono tabular-nums opacity-80">
+                {{ totalDatasetCount.toLocaleString() }}
               </span>
             </button>
             <button
               v-for="(cfg, key) in COUNTRY_CONFIG"
               :key="key"
-              @click="selectedCountry = key"
+              type="button"
+              @click="toggleCountry(key)"
+              :aria-pressed="selectedCountries.includes(key)"
               :class="[
                 'px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer relative',
-                selectedCountry === key
-                  ? 'bg-cyan-600 text-white shadow-sm ring-2 ring-cyan-500/40'
+                selectedCountries.includes(key)
+                  ? 'bg-cyan-600 text-white ring-2 ring-cyan-500/35'
                   : cfg.isNew
                     ? 'bg-cyan-50/80 dark:bg-cyan-950/30 text-cyan-800 dark:text-cyan-300 border border-cyan-200 dark:border-cyan-800/60 hover:bg-cyan-100 dark:hover:bg-cyan-900/50'
                     : 'bg-gray-50 dark:bg-gray-900/60 text-gray-700 dark:text-gray-300 border border-gray-200 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800'
               ]"
             >
+              <Check v-if="selectedCountries.includes(key)" class="w-3 h-3 shrink-0" />
               <span>{{ cfg.flag }} {{ getCountryInfo(key).label }}</span>
-              <span
-                v-if="cfg.isNew"
-                class="text-[9px] uppercase px-1 py-0.2 rounded font-extrabold bg-amber-400/20 text-amber-700 dark:text-amber-300 border border-amber-300/40"
-              >
-                {{ t('types.newBadge') }}
-              </span>
-              <span
-                class="text-[10px] px-1.5 py-0.2 rounded-full font-mono"
-                :class="selectedCountry === key ? 'bg-white/20' : 'bg-gray-200 dark:bg-gray-700 text-gray-600 dark:text-gray-400'"
-              >
+              <span class="text-[10px] font-mono tabular-nums opacity-75">
                 {{ (countryCounts[key] || 0).toLocaleString() }}
               </span>
             </button>
@@ -4275,29 +4998,117 @@ const copyProfileChannelName = async (channel: string) => {
         </div>
       </template>
 
-      <!-- TILE MODE: Squarified Treemap Filter Matrix for Topics and Regions -->
+      <!-- TILE MODE: Multi-Select Squarified Treemap Filter Matrix for Topics and Regions -->
       <TypesTileTreemapFilter
         v-else
         :topic-counts="topicCounts"
         :country-counts="countryCounts"
-        :selected-topic="selectedTopic"
-        :selected-country="selectedCountry"
-        :total-channels="items.length"
+        :selected-topics="selectedTopics"
+        :selected-countries="selectedCountries"
+        :total-channels="totalDatasetCount"
         :topic-config="TOPIC_CONFIG"
         :country-config="COUNTRY_CONFIG"
-        @update:selected-topic="selectedTopic = $event"
-        @update:selected-country="selectedCountry = $event"
+        :show-secondary-toggles="dataSourceMode === 'api'"
+        :include-secondary-topic="includeSecondaryTopic"
+        :include-secondary-country="includeSecondaryCountry"
+        @toggle-topic="toggleTopic"
+        @toggle-country="toggleCountry"
+        @clear-topics="clearTopics"
+        @clear-countries="clearCountries"
+        @update:include-secondary-topic="includeSecondaryTopic = $event"
+        @update:include-secondary-country="includeSecondaryCountry = $event"
       />
+
+      <!-- Active Filters Summary Ribbon (1-Click Removable Chips + Reset All) -->
+      <div
+        v-if="hasAnyActiveFilter"
+        class="pt-3 border-t border-gray-100 dark:border-gray-700/60 flex flex-wrap items-center gap-1.5 text-xs"
+      >
+        <span class="text-[10px] font-black uppercase tracking-wider text-gray-400 dark:text-gray-500 mr-1">
+          {{ t('types.directory.activeFilters') }}
+        </span>
+
+        <button
+          v-for="topKey in selectedTopics"
+          :key="`active-topic-${topKey}`"
+          type="button"
+          @click="toggleTopic(topKey)"
+          class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 font-semibold hover:bg-indigo-100 dark:hover:bg-indigo-900/60 transition cursor-pointer"
+        >
+          <span>{{ getTopicInfo(topKey).label }}</span>
+          <X class="w-3 h-3 opacity-70" />
+        </button>
+
+        <button
+          v-for="cKey in selectedCountries"
+          :key="`active-country-${cKey}`"
+          type="button"
+          @click="toggleCountry(cKey)"
+          class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-cyan-50 dark:bg-cyan-950/60 text-cyan-800 dark:text-cyan-300 border border-cyan-200 dark:border-cyan-800 font-semibold hover:bg-cyan-100 dark:hover:bg-cyan-900/60 transition cursor-pointer"
+        >
+          <span>{{ getCountryInfo(cKey).flag }} {{ getCountryInfo(cKey).label }}</span>
+          <X class="w-3 h-3 opacity-70" />
+        </button>
+
+        <button
+          v-if="inListenFilter !== null"
+          type="button"
+          @click="inListenFilter = null"
+          class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800 font-semibold hover:bg-teal-100 transition cursor-pointer"
+        >
+          <span>{{ inListenFilter ? t('types.directory.inListenOnly') : t('types.directory.undiscoveredOnly') }}</span>
+          <X class="w-3 h-3 opacity-70" />
+        </button>
+
+        <button
+          v-if="hasLinkedGroupFilter"
+          type="button"
+          @click="hasLinkedGroupFilter = false"
+          class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 font-semibold hover:bg-indigo-100 transition cursor-pointer"
+        >
+          <span>{{ t('types.directory.hasLinkedGroup') }}</span>
+          <X class="w-3 h-3 opacity-70" />
+        </button>
+
+        <button
+          v-if="readValuePreset !== 'all' || readValueMinScore > 0"
+          type="button"
+          @click="applyReadValuePreset('all')"
+          class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-semibold hover:bg-emerald-100 transition cursor-pointer"
+        >
+          <span>RV: {{ readValuePreset === 'custom' ? `≥ ${readValueMinScore.toFixed(2)}` : readValuePreset }}</span>
+          <X class="w-3 h-3 opacity-70" />
+        </button>
+
+        <button
+          v-if="domesticPreset !== 'all'"
+          type="button"
+          @click="applyDomesticPreset('all')"
+          class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-purple-50 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800 font-semibold hover:bg-purple-100 transition cursor-pointer"
+        >
+          <span>{{ domesticPreset === 'high' ? t('types.domesticHigh') : domesticPreset === 'mid' ? t('types.domesticMid') : t('types.domesticLow') }}</span>
+          <X class="w-3 h-3 opacity-70" />
+        </button>
+
+        <button
+          type="button"
+          @click="resetAllFilters"
+          class="ml-auto text-[11px] font-bold text-gray-500 hover:text-rose-600 dark:text-gray-400 dark:hover:text-rose-400 transition cursor-pointer"
+        >
+          {{ t('types.resetFilters') }}
+        </button>
+      </div>
     </div>
 
     <!-- Active Filter Summary & Pagination Bar -->
     <div class="flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-gray-500 dark:text-gray-400 px-1">
-      <div class="flex items-center gap-2">
+      <div class="flex items-center gap-2 font-mono tabular-nums">
+        <Loader2 v-if="isLoadingRemote" class="w-3.5 h-3.5 animate-spin text-indigo-500 shrink-0" />
         <span>
           {{ t('types.showingChannels', {
-            start: filteredItems.length === 0 ? 0 : (currentPage - 1) * pageSize + 1,
-            end: Math.min(currentPage * pageSize, filteredItems.length),
-            total: filteredItems.length.toLocaleString()
+            start: displayedTotalCount === 0 ? 0 : (currentPage - 1) * pageSize + 1,
+            end: Math.min(currentPage * pageSize, displayedTotalCount),
+            total: displayedTotalCount.toLocaleString()
           }) }}
         </span>
       </div>
@@ -4318,17 +5129,17 @@ const copyProfileChannelName = async (channel: string) => {
         <div class="flex items-center gap-1">
           <button
             @click="currentPage = Math.max(1, currentPage - 1)"
-            :disabled="currentPage <= 1"
+            :disabled="currentPage <= 1 || isLoadingRemote"
             class="p-1.5 rounded-lg border border-gray-200 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition"
           >
             <ChevronLeft class="w-4 h-4" />
           </button>
-          <span class="px-2 font-mono font-bold text-gray-800 dark:text-gray-200">
+          <span class="px-2 font-mono tabular-nums font-bold text-gray-800 dark:text-gray-200">
             {{ currentPage }} / {{ totalFilteredPages }}
           </span>
           <button
             @click="currentPage = Math.min(totalFilteredPages, currentPage + 1)"
-            :disabled="currentPage >= totalFilteredPages"
+            :disabled="currentPage >= totalFilteredPages || isLoadingRemote"
             class="p-1.5 rounded-lg border border-gray-200 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition"
           >
             <ChevronRight class="w-4 h-4" />
@@ -4337,9 +5148,35 @@ const copyProfileChannelName = async (channel: string) => {
       </div>
     </div>
 
+    <!-- Loading Skeleton Grid (API First Load) -->
+    <div
+      v-if="dataSourceMode === 'api' && isLoadingRemote && displayedPageItems.length === 0"
+      class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4"
+    >
+      <div
+        v-for="idx in 8"
+        :key="`skeleton-${idx}`"
+        class="bg-white dark:bg-gray-800/90 rounded-2xl border border-gray-200/80 dark:border-gray-700/80 p-4.5 space-y-3 animate-pulse"
+      >
+        <div class="flex items-center gap-2.5">
+          <div class="w-9 h-9 rounded-full bg-gray-200 dark:bg-gray-700 shrink-0"></div>
+          <div class="flex-1 space-y-1.5">
+            <div class="h-3.5 bg-gray-200 dark:bg-gray-700 rounded w-3/5"></div>
+            <div class="h-2.5 bg-gray-100 dark:bg-gray-700/60 rounded w-2/5"></div>
+          </div>
+        </div>
+        <div class="h-14 rounded-xl bg-gray-100 dark:bg-gray-900/50"></div>
+        <div class="h-14 rounded-xl bg-gray-100 dark:bg-gray-900/50"></div>
+        <div class="grid grid-cols-2 gap-2">
+          <div class="h-16 rounded-xl bg-gray-100 dark:bg-gray-900/50"></div>
+          <div class="h-16 rounded-xl bg-gray-100 dark:bg-gray-900/50"></div>
+        </div>
+      </div>
+    </div>
+
     <!-- Empty State -->
     <div
-      v-if="filteredItems.length === 0"
+      v-else-if="displayedTotalCount === 0"
       class="bg-white dark:bg-gray-800/80 rounded-3xl border border-gray-200 dark:border-gray-700 p-12 text-center space-y-3"
     >
       <div class="w-12 h-12 rounded-2xl bg-gray-100 dark:bg-gray-700 text-gray-400 mx-auto flex items-center justify-center">
@@ -4350,7 +5187,8 @@ const copyProfileChannelName = async (channel: string) => {
         {{ t('types.emptyDesc') }}
       </p>
       <button
-        @click="searchQuery = ''; selectedTopic = 'all'; selectedCountry = 'all'; applyDomesticPreset('all'); applyReadValuePreset('all')"
+        type="button"
+        @click="resetAllFilters"
         class="px-4 py-2 text-xs font-bold rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 transition cursor-pointer"
       >
         {{ t('types.resetFilters') }}
@@ -4358,17 +5196,23 @@ const copyProfileChannelName = async (channel: string) => {
     </div>
 
     <!-- Classified Channels Card Grid -->
-    <div v-else class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+    <div
+      v-else
+      :class="[
+        'grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 transition-opacity duration-150',
+        isLoadingRemote ? 'opacity-60 pointer-events-none' : 'opacity-100'
+      ]"
+    >
       <div
-        v-for="item in paginatedItems"
+        v-for="item in displayedPageItems"
         :key="item.channel"
         :id="`types-channel-${item.channel.replace(/^@/, '')}`"
         :data-types-channel="item.channel.replace(/^@/, '')"
-        :data-in-listen-directory="isInListenDirectory(item.channel) ? 'true' : undefined"
+        :data-in-listen-directory="(item.inListenRemote || isInListenDirectory(item.channel)) ? 'true' : undefined"
         :class="[
-          'bg-white dark:bg-gray-800/90 rounded-2xl border p-4.5 shadow-sm hover:shadow-md transition-all duration-200 flex flex-col justify-between space-y-3 group relative',
-          isInListenDirectory(item.channel)
-            ? 'border-teal-500 ring-1 ring-teal-500/35 hover:border-teal-600 shadow-teal-500/10 dark:border-teal-400/90 dark:ring-teal-400/30 dark:hover:border-teal-300 dark:shadow-teal-400/10'
+          'bg-white dark:bg-gray-800/90 rounded-2xl border p-4.5 hover:border-indigo-300 dark:hover:border-indigo-700/80 transition-colors duration-150 flex flex-col justify-between space-y-3 group relative',
+          (item.inListenRemote || isInListenDirectory(item.channel))
+            ? 'border-teal-500 ring-1 ring-teal-500/30 hover:border-teal-600 dark:border-teal-400/90 dark:ring-teal-400/25 dark:hover:border-teal-300'
             : 'border-gray-200/80 dark:border-gray-700/80'
         ]"
       >
@@ -4398,7 +5242,7 @@ const copyProfileChannelName = async (channel: string) => {
                 <h4
                   class="text-xs font-extrabold text-gray-900 dark:text-white truncate hover:text-indigo-600 dark:hover:text-indigo-400 hover:underline cursor-pointer transition select-text"
                   data-profile-trigger="true"
-                  :title="t('types.channelCard.viewProfileHint', { channel: item.channel })"
+                  :title="item.displayName ? `${item.displayName} (@${item.channel})` : t('types.channelCard.viewProfileHint', { channel: item.channel })"
                   @mouseenter="handleChannelMouseEnter($event, item.channel)"
                   @mouseleave="handleChannelMouseLeave"
                   @click.stop="handleExplore(item.channel)"
@@ -4407,9 +5251,9 @@ const copyProfileChannelName = async (channel: string) => {
                 </h4>
 
                 <span
-                  v-if="isInListenDirectory(item.channel)"
+                  v-if="item.inListenRemote || isInListenDirectory(item.channel)"
                   class="inline-flex items-center text-teal-600 dark:text-teal-400 shrink-0"
-                  :title="`${t('listen.listenDirectory')} · ${t('explorer.listenDirectoryLinked')}`"
+                  :title="item.listenFolderPath ? `${t('listen.listenDirectory')} · ${item.listenFolderPath}` : `${t('listen.listenDirectory')} · ${t('explorer.listenDirectoryLinked')}`"
                 >
                   <BookmarkCheck class="w-3.5 h-3.5 shrink-0" />
                 </span>
@@ -4417,7 +5261,7 @@ const copyProfileChannelName = async (channel: string) => {
                 <!-- Language Easy View Badge -->
                 <div
                   v-if="getChannelLang(item.channel)"
-                  class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[9px] font-black tracking-wider uppercase border shrink-0 bg-violet-50 text-violet-700 dark:bg-violet-950/70 dark:text-violet-300 border-violet-200 dark:border-violet-800/80 shadow-2xs hover:scale-105 transition-transform"
+                  class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[9px] font-black tracking-wider uppercase border shrink-0 bg-violet-50 text-violet-700 dark:bg-violet-950/70 dark:text-violet-300 border-violet-200 dark:border-violet-800/80"
                   :title="`Language: ${getLanguageDisplayName(getChannelLang(item.channel))} (${getChannelLang(item.channel)})`"
                 >
                   <Languages class="w-2.5 h-2.5 shrink-0 text-violet-600 dark:text-violet-400" />
@@ -4426,7 +5270,7 @@ const copyProfileChannelName = async (channel: string) => {
                 </div>
                 <div
                   v-else-if="getChannelJobMeta(item.channel)?.loading"
-                  class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[8.5px] font-bold tracking-wider border shrink-0 bg-gray-50 text-gray-400 dark:bg-gray-800 dark:text-gray-500 border-gray-200 dark:border-gray-700 animate-pulse"
+                  class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[8.5px] font-bold tracking-wider border shrink-0 bg-gray-50 text-gray-400 dark:bg-gray-800 dark:text-gray-500 border-gray-200 dark:border-gray-700"
                   :title="t('types.channelCard.detectingLang')"
                 >
                   <Languages class="w-2.5 h-2.5 shrink-0 opacity-60 animate-spin" />
@@ -4437,12 +5281,12 @@ const copyProfileChannelName = async (channel: string) => {
                 <div
                   v-if="item.hasReadValue && item.readValueScore !== null"
                   :class="[
-                    'inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[9px] font-black tracking-wide border shrink-0',
-                    item.readValueScore >= 2.2
-                      ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/80 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700 ring-1 ring-emerald-500/20'
+                    'inline-flex items-center gap-1 px-1.5 py-0.2 rounded-md text-[9px] font-black tracking-wide border shrink-0 font-mono tabular-nums',
+                    item.readValueScore >= 2.25
+                      ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/80 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700'
                       : item.readValueScore >= 1.5
                         ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/80 dark:text-blue-300 border-blue-300 dark:border-blue-700'
-                        : item.readValueScore >= 0.8
+                        : item.readValueScore >= 0.75
                           ? 'bg-amber-50 text-amber-700 dark:bg-amber-950/80 dark:text-amber-300 border-amber-300 dark:border-amber-700'
                           : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 border-slate-300 dark:border-slate-700'
                   ]"
@@ -4454,7 +5298,7 @@ const copyProfileChannelName = async (channel: string) => {
                 <!-- AI Match Affinity Badge -->
                 <div
                   v-if="activeNlFilter"
-                  class="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[9px] font-black tracking-wide border shrink-0 bg-indigo-50 text-indigo-700 dark:bg-indigo-950/80 dark:text-indigo-300 border-indigo-300 dark:border-indigo-700"
+                  class="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-md text-[9px] font-black tracking-wide border shrink-0 bg-indigo-50 text-indigo-700 dark:bg-indigo-950/80 dark:text-indigo-300 border-indigo-300 dark:border-indigo-700 font-mono tabular-nums"
                   :title="t('types.channelCard.matchAffinity', { percent: Math.round(calculateDistributionAwareScore(item, activeNlFilter) * 100) })"
                 >
                   <Sparkles class="w-2.5 h-2.5 shrink-0 text-indigo-500" />
@@ -4462,16 +5306,25 @@ const copyProfileChannelName = async (channel: string) => {
                 </div>
                 <div
                   v-else-if="!item.hasReadValue"
-                  class="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[9px] font-medium text-gray-500 dark:text-gray-400 bg-gray-100 dark:bg-gray-800 border border-dashed border-gray-300 dark:border-gray-700 shrink-0"
+                  class="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-md text-[9px] font-medium text-gray-500 dark:text-gray-400 bg-gray-100 dark:bg-gray-800 border border-dashed border-gray-300 dark:border-gray-700 shrink-0"
                   :title="t('types.legacyTooltip')"
                 >
                   <span>{{ t('types.legacy') }}</span>
                 </div>
               </div>
+              <div
+                v-if="item.displayName && item.displayName.toLowerCase() !== item.channel.toLowerCase()"
+                class="text-[11px] font-medium text-gray-600 dark:text-gray-300 truncate mt-0.5"
+                :title="item.displayName"
+              >
+                {{ item.displayName }}
+              </div>
               <div class="flex items-center gap-1.5 text-[10px] text-gray-400 font-mono mt-0.5 flex-wrap">
                 <span>{{ item.model }}</span>
-                <span>·</span>
-                <span>{{ Math.round(item.latencyMs) }}ms</span>
+                <template v-if="item.latencyMs > 0">
+                  <span>·</span>
+                  <span>{{ Math.round(item.latencyMs) }}ms</span>
+                </template>
                 <template v-if="getChannelLang(item.channel)">
                   <span>·</span>
                   <span class="inline-flex items-center gap-1 text-gray-600 dark:text-gray-300 font-sans font-medium" :title="getLanguageDisplayName(getChannelLang(item.channel))">
@@ -4712,13 +5565,27 @@ const copyProfileChannelName = async (channel: string) => {
         </div>
 
         <!-- Card Footer Action Bar -->
-        <div class="pt-2 border-t border-gray-100 dark:border-gray-700/60 flex items-center justify-between">
-          <div class="text-[10px] font-mono text-gray-400">
-            {{ t('types.channelCard.tokensIn', { tokens: (item.tokensIn / 1000).toFixed(1) }) }}
+        <div class="pt-2 border-t border-gray-100 dark:border-gray-700/60 flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2 text-[10px] font-mono text-gray-400 min-w-0">
+            <span v-if="item.tokensIn > 0" class="shrink-0">
+              {{ t('types.channelCard.tokensIn', { tokens: (item.tokensIn / 1000).toFixed(1) }) }}
+            </span>
+            <a
+              v-if="item.hasLinkedGroup && item.groupUsername"
+              :href="item.groupUrl || `https://t.me/${item.groupUsername}`"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 hover:underline truncate"
+              :title="item.groupTitle || `@${item.groupUsername}`"
+            >
+              <MessageSquare class="w-3 h-3 shrink-0" />
+              <span class="truncate">@{{ item.groupUsername }}</span>
+            </a>
           </div>
           <button
+            type="button"
             @click="handleExplore(item.channel)"
-            class="text-xs font-bold text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 dark:hover:text-indigo-300 flex items-center gap-1 cursor-pointer"
+            class="text-xs font-bold text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 dark:hover:text-indigo-300 flex items-center gap-1 cursor-pointer shrink-0"
           >
             <span>{{ t('types.channelCard.exploreChannel') }}</span>
             <ArrowUpRight class="w-3.5 h-3.5" />
@@ -4728,22 +5595,22 @@ const copyProfileChannelName = async (channel: string) => {
     </div>
 
     <!-- Bottom Pagination Footer -->
-    <div v-if="filteredItems.length > 0" class="flex flex-col sm:flex-row items-center justify-between gap-3 pt-4 border-t border-gray-200/80 dark:border-gray-700/80 text-xs">
-      <div class="text-gray-500 dark:text-gray-400 font-mono">
-        {{ t('types.pageSummary', { current: currentPage, total: totalFilteredPages, count: filteredItems.length.toLocaleString() }) }}
+    <div v-if="displayedTotalCount > 0" class="flex flex-col sm:flex-row items-center justify-between gap-3 pt-4 border-t border-gray-200/80 dark:border-gray-700/80 text-xs">
+      <div class="text-gray-500 dark:text-gray-400 font-mono tabular-nums">
+        {{ t('types.pageSummary', { current: currentPage, total: totalFilteredPages, count: displayedTotalCount.toLocaleString() }) }}
       </div>
 
       <div class="flex items-center gap-1.5">
         <button
           @click="currentPage = 1"
-          :disabled="currentPage <= 1"
+          :disabled="currentPage <= 1 || isLoadingRemote"
           class="px-2.5 py-1.5 rounded-xl border border-gray-200 dark:border-gray-700 font-bold hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition"
         >
           {{ t('types.first') }}
         </button>
         <button
           @click="currentPage = Math.max(1, currentPage - 1)"
-          :disabled="currentPage <= 1"
+          :disabled="currentPage <= 1 || isLoadingRemote"
           class="px-3 py-1.5 rounded-xl border border-gray-200 dark:border-gray-700 font-bold hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition flex items-center gap-1"
         >
           <ChevronLeft class="w-3.5 h-3.5" />
@@ -4751,7 +5618,7 @@ const copyProfileChannelName = async (channel: string) => {
         </button>
         <button
           @click="currentPage = Math.min(totalFilteredPages, currentPage + 1)"
-          :disabled="currentPage >= totalFilteredPages"
+          :disabled="currentPage >= totalFilteredPages || isLoadingRemote"
           class="px-3 py-1.5 rounded-xl border border-gray-200 dark:border-gray-700 font-bold hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition flex items-center gap-1"
         >
           <span>{{ t('types.next') }}</span>
@@ -4759,7 +5626,7 @@ const copyProfileChannelName = async (channel: string) => {
         </button>
         <button
           @click="currentPage = totalFilteredPages"
-          :disabled="currentPage >= totalFilteredPages"
+          :disabled="currentPage >= totalFilteredPages || isLoadingRemote"
           class="px-2.5 py-1.5 rounded-xl border border-gray-200 dark:border-gray-700 font-bold hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition"
         >
           {{ t('types.last') }}

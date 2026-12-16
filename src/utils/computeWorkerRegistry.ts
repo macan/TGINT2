@@ -5,9 +5,8 @@
  *  1. ner-ml             (Explorer)         - nerInference.worker.ts (CJK BERT + GLiNER ONNX)
  *  2. hots-embed         (Listen, Explorer) - hotsEmbed.worker.ts (MiniLM-L12-v2 ONNX)
  *  3. hots-compute       (Listen)           - hots.worker.ts (Hots TF-IDF / Vector Clustering)
- *  4. channel-similarity (Explorer, Types)  - channelSimilarity.worker.ts (Sharded Similarity Index)
- *  5. explorer-briefing  (Explorer)         - briefing.worker.ts (Neural LexRank / MMR Synthesis)
- *  6. ner-graph-layout   (Explorer)         - nerGraphLayout.worker.ts (Force-Directed Graph Solver)
+ *  4. explorer-briefing  (Explorer)         - briefing.worker.ts (Neural LexRank / MMR Synthesis)
+ *  5. ner-graph-layout   (Explorer)         - nerGraphLayout.worker.ts (Force-Directed Graph Solver)
  *
  * All metrics are strictly real runtime state reported by each worker client.
  * Stopping/unloading a worker genuinely calls `worker.terminate()` to reclaim CPU/RAM/WebGPU.
@@ -19,7 +18,6 @@ export type ComputeWorkerId =
   | "ner-ml"
   | "hots-embed"
   | "hots-compute"
-  | "channel-similarity"
   | "explorer-briefing"
   | "ner-graph-layout";
 
@@ -108,7 +106,6 @@ function initialAutoStart(id: ComputeWorkerId): boolean {
 const HEAVY_AUTO_START_IDS: ComputeWorkerId[] = [
   "ner-ml",
   "hots-embed",
-  "channel-similarity",
   "explorer-briefing",
 ];
 
@@ -165,24 +162,6 @@ const workersMap = reactive<Record<ComputeWorkerId, ComputeWorkerEntry>>({
     provider: null,
     detail: "Not started",
     autoStartEnabled: initialAutoStart("hots-compute"),
-    canPause: false,
-    startedAt: null,
-    lastActiveAt: null,
-  },
-  "channel-similarity": {
-    id: "channel-similarity",
-    name: "Channel Similarity Indexer",
-    description: "Builds & queries sharded channel similarity vectors from Types cache.",
-    tabs: ["explorer", "types"],
-    workerFile: "channelSimilarity.worker.ts",
-    engineLabel: "Sharded Vector Indexer",
-    memoryFootprintHint: "Index RAM",
-    resourceTier: "high",
-    workerAlive: false,
-    status: "stopped",
-    provider: null,
-    detail: "Not started",
-    autoStartEnabled: initialAutoStart("channel-similarity"),
     canPause: false,
     startedAt: null,
     lastActiveAt: null,

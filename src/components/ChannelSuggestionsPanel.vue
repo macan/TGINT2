@@ -8,26 +8,34 @@ import {
   BookmarkPlus,
   Compass,
   GitFork,
+  MessagesSquare,
+  Radio,
   RefreshCw,
   RotateCcw,
   Search,
+  SlidersHorizontal,
   Waypoints,
   X,
 } from "lucide-vue-next";
 import type { ListenItem } from "../types";
 import {
-  fetchChannelForwardGraph,
-  findSimilarChannels,
-  searchCachedChannelHandles,
-  subscribeSimilarityIndexProgress,
-  type ChannelHandleMatch,
+  ChannelSimilarityApiError,
+  DEFAULT_CHANNEL_SIMILARITY_WEIGHTS,
+  fetchChannelForwardGraphLightweight,
+  formatSimilarityRegionLabel,
+  formatSimilaritySentimentLabel,
+  formatSimilarityTopicLabel,
+  getSimilarityAvatarCandidates,
+  normalizeChannelSimilarityKey,
+  searchSimilarChannelsByChannel,
+  type ChannelClassificationProfile,
+  type ChannelSimilarityByChannelParams,
+  type ChannelSimilarityByChannelResponse,
+  type ChannelSimilarityHit,
+  type ChannelSimilarityWeights,
   type ForwardGraphInput,
   type GraphRelation,
-  type IndexingProgressEvent,
-  type SimilarChannelHit,
-  type SimilarityQueryResult,
-} from "../utils/channelSimilarityClient";
-import { isWorkerAutoStartAllowed } from "../utils/computeWorkerRegistry";
+} from "../utils/remoteChannelSimilarity";
 
 const props = withDefaults(
   defineProps<{
@@ -60,76 +68,11 @@ const { t } = useI18n();
 const TOP_K_OPTIONS = [5, 10, 20] as const;
 type TopKOption = (typeof TOP_K_OPTIONS)[number];
 
-const TOPIC_LABELS: Record<string, string> = {
-  technology: "Technology",
-  general_news: "News",
-  blog: "Blog",
-  financial: "Finance",
-  military: "Military",
-  university: "University",
-  political: "Politics",
-  game: "Game",
-  entertainment: "Entertainment",
-  sports: "Sports",
-  economy: "Economy",
-  science: "Science",
-  society: "Society",
-  education: "Education",
-  lifestyle: "Lifestyle",
-  crypto: "Crypto",
-  conflict: "Conflict",
-  diplomacy: "Diplomacy",
-  security: "Security",
-  energy: "Energy",
-  culture: "Culture",
-  health: "Health",
-  law: "Law",
-  unknown: "Unknown",
-};
+const normalizeHandle = (raw?: string | null): string =>
+  normalizeChannelSimilarityKey(raw || "").toLowerCase();
 
-const normalizeHandle = (raw?: string | null): string => {
-  if (!raw) return "";
-  return String(raw)
-    .trim()
-    .toLowerCase()
-    .replace(/^https?:\/\/(?:t\.me|telegram\.me)\//i, "")
-    .replace(/^@/, "")
-    .replace(/\/+$/, "")
-    .trim();
-};
-
-const cleanHandleDisplay = (raw?: string | null): string => {
-  if (!raw) return "";
-  return String(raw)
-    .trim()
-    .replace(/^https?:\/\/(?:t\.me|telegram\.me)\//i, "")
-    .replace(/^@/, "")
-    .replace(/\/+$/, "")
-    .trim();
-};
-
-const formatTopicLabel = (topic?: string): string => {
-  if (!topic) return "Unknown";
-  const key = topic.trim().toLowerCase();
-  if (TOPIC_LABELS[key]) return TOPIC_LABELS[key];
-  return key
-    .split(/[_\s-]+/)
-    .filter(Boolean)
-    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-    .join(" ");
-};
-
-const formatCountryLabel = (country?: string): string => {
-  if (!country) return "Global";
-  const key = country.trim();
-  if (!key || key.toLowerCase() === "unknown") return "Global";
-  if (key.length <= 3) return key.toUpperCase();
-  return key
-    .split(/[_\s-]+/)
-    .filter(Boolean)
-    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-    .join(" ");
-};
+const cleanHandleDisplay = (raw?: string | null): string =>
+  normalizeChannelSimilarityKey(raw || "");
 
 // Saved Listen directory lookup (reactive)
 const savedListenHandlesSet = computed(() => {
@@ -162,70 +105,39 @@ const activeTarget = ref<string>(cleanHandleDisplay(props.targetChannel));
 const pivotHistory = ref<string[]>([]);
 const topK = ref<TopKOption>(10);
 
+// Server-side & client-side filter controls
 const filterSameTopic = ref(false);
 const filterSameCountry = ref(false);
 const filterHighReadValue = ref(false);
+const filterInListenOnly = ref(false);
+const filterHasLinkedGroup = ref(false);
 const filterExcludeSaved = ref(false);
 const filterForwardLinkedOnly = ref(false);
-const useForwardGraphSignal = ref(true);
 
-const status = ref<"idle" | "indexing" | "querying" | "ready" | "not_found" | "cache_empty" | "error">("idle");
-const indexProgress = ref<IndexingProgressEvent>({
-  phase: "idle",
-  processed: 0,
-  total: 0,
-  percent: 0,
-});
+// Optional Hellinger weight & threshold tuning drawer
+const isTuningOpen = ref(false);
+const minScoreThreshold = ref(0);
+const weights = ref<ChannelSimilarityWeights>({ ...DEFAULT_CHANNEL_SIMILARITY_WEIGHTS });
+
+const status = ref<"idle" | "querying" | "ready" | "not_found" | "error">("idle");
 const errorMessage = ref<string>("");
-const queryResult = ref<SimilarityQueryResult | null>(null);
+const apiResponse = ref<ChannelSimilarityByChannelResponse | null>(null);
+const lastKnownTargetProfile = ref<ChannelClassificationProfile | null>(null);
+
+// Optional forward graph enrichment
 const resolvedForwardGraph = ref<ForwardGraphInput | null>(null);
 const isLoadingForwardGraph = ref(false);
 const avatarFallbackStage = ref<Record<string, number>>({});
 
-const isActiveBuildPhase = (phase: IndexingProgressEvent["phase"]): boolean =>
-  phase === "reading" || phase === "packing" || phase === "saving_cache" || phase === "loading_cache";
-
-const unsubscribeProgress = subscribeSimilarityIndexProgress((evt) => {
-  indexProgress.value = evt;
-  if (status.value === "querying" && !queryResult.value && isActiveBuildPhase(evt.phase)) {
-    status.value = "indexing";
-  }
-});
-
-const indexingStatusText = computed(() => {
-  const p = indexProgress.value;
-  if (p.phase === "loading_cache") {
-    return t("channelSuggestions.loadingCachedIndex") || "Loading pre-computed similarity index...";
-  }
-  if (p.phase === "saving_cache") {
-    return t("channelSuggestions.savingIndex") || "Saving pre-computed index to IndexedDB...";
-  }
-  if (p.phase === "packing") {
-    return t("channelSuggestions.packingIndex") || "Packing similarity vectors...";
-  }
-  if (p.phase === "reading" && p.total > 0) {
-    return (
-      t("channelSuggestions.indexingProgress", {
-        processed: p.processed.toLocaleString(),
-        total: p.total.toLocaleString(),
-        percent: p.percent,
-      }) ||
-      `Indexing ${p.processed.toLocaleString()} / ${p.total.toLocaleString()} channels (${p.percent}%)`
-    );
-  }
-  return t("channelSuggestions.indexing") || "Preparing channel similarity index...";
-});
-
-// Inline target lookup / autocomplete
+// Inline target lookup box
 const isLookupOpen = ref(false);
 const lookupQuery = ref("");
-const lookupSuggestions = ref<ChannelHandleMatch[]>([]);
-const isSearchingHandles = ref(false);
-let lookupDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
-// Request sequencing & abort control
+// Request sequencing & abort controllers
 let querySeq = 0;
+let queryAbortController: AbortController | null = null;
 let forwardGraphAbortController: AbortController | null = null;
+let tuningDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 const hostTargetClean = computed(() => cleanHandleDisplay(props.targetChannel));
 const isPivoted = computed(
@@ -235,63 +147,67 @@ const isPivoted = computed(
       normalizeHandle(activeTarget.value) !== normalizeHandle(hostTargetClean.value))
 );
 
+const isCustomWeightsActive = computed(() => {
+  const w = weights.value;
+  const d = DEFAULT_CHANNEL_SIMILARITY_WEIGHTS;
+  return (
+    Math.abs(w.topic - d.topic) > 0.001 ||
+    Math.abs(w.region - d.region) > 0.001 ||
+    Math.abs(w.read_value - d.read_value) > 0.001 ||
+    Math.abs(w.domestic - d.domestic) > 0.001 ||
+    Math.abs(w.sentiment - d.sentiment) > 0.001 ||
+    minScoreThreshold.value > 0
+  );
+});
+
 const hasActiveFilters = computed(
   () =>
     filterSameTopic.value ||
     filterSameCountry.value ||
     filterHighReadValue.value ||
+    filterInListenOnly.value ||
+    filterHasLinkedGroup.value ||
     filterExcludeSaved.value ||
-    filterForwardLinkedOnly.value
+    filterForwardLinkedOnly.value ||
+    minScoreThreshold.value > 0
 );
 
-const forwardLinksTotal = computed(() => {
+const activeTargetProfile = computed<ChannelClassificationProfile | null>(
+  () => apiResponse.value?.query || lastKnownTargetProfile.value
+);
+
+// Normalized forward graph sets for O(1) lookup
+const forwardSets = computed(() => {
   const fg = resolvedForwardGraph.value;
-  if (!fg) return queryResult.value?.target?.forwardLinksCount || 0;
-  const set = new Set<string>();
-  for (const h of fg.forwards || []) {
-    const n = normalizeHandle(h);
-    if (n) set.add(n);
+  const fwd = new Set<string>();
+  const fto = new Set<string>();
+  if (fg) {
+    for (const h of fg.forwards || []) {
+      const n = normalizeHandle(h);
+      if (n) fwd.add(n);
+    }
+    for (const h of fg.fto || []) {
+      const n = normalizeHandle(h);
+      if (n) fto.add(n);
+    }
   }
-  for (const h of fg.fto || []) {
-    const n = normalizeHandle(h);
-    if (n) set.add(n);
-  }
-  return set.size;
+  return { fwd, fto };
 });
 
-const getAvatarFallbackCandidates = (channel: string): string[] => {
-  const clean = cleanHandleDisplay(channel);
-  if (!clean) return [];
-  const encoded = encodeURIComponent(clean);
-  const candidates = [`https://i.gogingko.net/api/v1/v/telegram-profile/${encoded}`];
-  if (/^-?\d+$/.test(clean)) {
-    const toggled = clean.startsWith("-100") ? clean.slice(4) : `-100${clean}`;
-    candidates.push(`https://i.gogingko.net/api/v1/v/telegram-profile/${encodeURIComponent(toggled)}`);
-  }
-  candidates.push(`https://i.gogingko.net/api/v1/v/avatars/${encoded}`);
-  return candidates;
-};
+const forwardLinksTotal = computed(() => {
+  const merged = new Set<string>([...forwardSets.value.fwd, ...forwardSets.value.fto]);
+  return merged.size;
+});
 
-const getChannelAvatarSrc = (channel: string): string => {
-  const key = channel.toLowerCase();
-  const stage = avatarFallbackStage.value[key] || 0;
-  const candidates = getAvatarFallbackCandidates(channel);
-  return candidates[stage] || "";
-};
-
-const handleAvatarError = (channel: string) => {
-  const key = channel.toLowerCase();
-  const current = avatarFallbackStage.value[key] || 0;
-  avatarFallbackStage.value = {
-    ...avatarFallbackStage.value,
-    [key]: current + 1,
-  };
-};
-
-const isAvatarBroken = (channel: string): boolean => {
-  const key = channel.toLowerCase();
-  const stage = avatarFallbackStage.value[key] || 0;
-  return stage >= getAvatarFallbackCandidates(channel).length;
+const getGraphRelation = (channel: string): GraphRelation => {
+  const key = normalizeHandle(channel);
+  if (!key) return null;
+  const inFwd = forwardSets.value.fwd.has(key);
+  const inFto = forwardSets.value.fto.has(key);
+  if (inFwd && inFto) return "mutual";
+  if (inFwd) return "forwards_from";
+  if (inFto) return "forwards_to";
+  return null;
 };
 
 const getGraphRelationLabel = (rel: GraphRelation): string => {
@@ -301,99 +217,163 @@ const getGraphRelationLabel = (rel: GraphRelation): string => {
   return "";
 };
 
-const buildExcludeHandles = (): string[] | undefined => {
-  if (!filterExcludeSaved.value) return undefined;
-  const arr = Array.from(savedListenHandlesSet.value);
-  return arr.length > 0 ? arr : undefined;
+// Displayed results after optional client-side Hide Saved & Forward Graph filtering
+interface DisplayHit extends ChannelSimilarityHit {
+  graphRelation: GraphRelation;
+}
+
+const displayedHits = computed<DisplayHit[]>(() => {
+  const raw = apiResponse.value?.results || [];
+  const out: DisplayHit[] = [];
+  for (const hit of raw) {
+    if (filterExcludeSaved.value && isChannelSaved(hit.channel_key)) {
+      continue;
+    }
+    const rel = getGraphRelation(hit.channel_key);
+    if (filterForwardLinkedOnly.value && forwardLinksTotal.value > 0 && !rel) {
+      continue;
+    }
+    out.push({
+      ...hit,
+      graphRelation: rel,
+    });
+    if (out.length >= topK.value) break;
+  }
+  return out;
+});
+
+const getChannelAvatarSrc = (hit: ChannelSimilarityHit): string => {
+  const key = hit.channel_key.toLowerCase();
+  const stage = avatarFallbackStage.value[key] || 0;
+  const candidates = getSimilarityAvatarCandidates(hit);
+  return candidates[stage] || "";
 };
 
-const getEffectiveForwardGraphForActiveTarget = (): ForwardGraphInput | null => {
-  const activeNorm = normalizeHandle(activeTarget.value);
-  const hostNorm = normalizeHandle(props.targetChannel);
-  if (activeNorm && hostNorm && activeNorm === hostNorm && props.forwardGraph) {
-    const f = Array.isArray(props.forwardGraph.forwards) ? [...props.forwardGraph.forwards] : [];
-    const tList = Array.isArray(props.forwardGraph.fto) ? [...props.forwardGraph.fto] : [];
-    if (f.length > 0 || tList.length > 0) {
-      return { forwards: f, fto: tList };
-    }
-  }
-  const resolved = resolvedForwardGraph.value;
-  if (!resolved) return null;
-  return {
-    forwards: Array.isArray(resolved.forwards) ? [...resolved.forwards] : [],
-    fto: Array.isArray(resolved.fto) ? [...resolved.fto] : [],
+const handleAvatarError = (hit: ChannelSimilarityHit) => {
+  const key = hit.channel_key.toLowerCase();
+  const current = avatarFallbackStage.value[key] || 0;
+  avatarFallbackStage.value = {
+    ...avatarFallbackStage.value,
+    [key]: current + 1,
   };
+};
+
+const isAvatarBroken = (hit: ChannelSimilarityHit): boolean => {
+  const key = hit.channel_key.toLowerCase();
+  const stage = avatarFallbackStage.value[key] || 0;
+  return stage >= getSimilarityAvatarCandidates(hit).length;
+};
+
+const formatHitDisplayName = (hit: ChannelSimilarityHit): string => {
+  const dn = (hit.display_name || "").trim();
+  if (dn && dn.toLowerCase() !== hit.channel_key.toLowerCase()) {
+    return dn;
+  }
+  return `@${hit.channel_key}`;
+};
+
+const buildRequestParams = (): ChannelSimilarityByChannelParams => {
+  const profile = activeTargetProfile.value;
+  const needOverfetch =
+    filterExcludeSaved.value || (filterForwardLinkedOnly.value && forwardLinksTotal.value > 0);
+  const requestedTopK = filterForwardLinkedOnly.value && forwardLinksTotal.value > 0
+    ? Math.min(200, Math.max(100, topK.value * 5))
+    : needOverfetch
+      ? Math.min(200, topK.value + Math.min(savedListenHandlesSet.value.size, 60) + 12)
+      : topK.value;
+
+  const params: ChannelSimilarityByChannelParams = {
+    top_k: requestedTopK,
+    min_score: minScoreThreshold.value > 0 ? minScoreThreshold.value : undefined,
+    in_listen_only: filterInListenOnly.value || undefined,
+    has_linked_group: filterHasLinkedGroup.value || undefined,
+    min_read_value: filterHighReadValue.value ? 2.0 : undefined,
+  };
+
+  if (filterSameTopic.value && profile?.topic && profile.topic !== "none" && profile.topic !== "unknown") {
+    params.topic = profile.topic;
+  }
+  if (
+    filterSameCountry.value &&
+    profile?.target_country &&
+    profile.target_country !== "none" &&
+    profile.target_country !== "unknown"
+  ) {
+    params.region = profile.target_country;
+  }
+
+  const w = weights.value;
+  const d = DEFAULT_CHANNEL_SIMILARITY_WEIGHTS;
+  if (
+    Math.abs(w.topic - d.topic) > 0.001 ||
+    Math.abs(w.region - d.region) > 0.001 ||
+    Math.abs(w.read_value - d.read_value) > 0.001 ||
+    Math.abs(w.domestic - d.domestic) > 0.001 ||
+    Math.abs(w.sentiment - d.sentiment) > 0.001
+  ) {
+    params.w_topic = w.topic;
+    params.w_region = w.region;
+    params.w_read_value = w.read_value;
+    params.w_domestic = w.domestic;
+    params.w_sentiment = w.sentiment;
+  }
+
+  return params;
 };
 
 async function executeQuery(options?: { bypassCache?: boolean; silent?: boolean }) {
   const target = cleanHandleDisplay(activeTarget.value);
   if (!target) {
     status.value = "idle";
-    queryResult.value = null;
+    apiResponse.value = null;
     return;
+  }
+
+  if (queryAbortController) {
+    queryAbortController.abort();
+    queryAbortController = null;
   }
 
   const reqId = ++querySeq;
+  const controller = new AbortController();
+  queryAbortController = controller;
+
   if (!options?.silent) {
-    // Stay in lightweight "querying" state for fast O(1) pre-computed lookups;
-    // only escalate to "indexing" if the worker reports an active index build phase.
-    status.value = isActiveBuildPhase(indexProgress.value.phase) && !queryResult.value
-      ? "indexing"
-      : "querying";
+    status.value = "querying";
     errorMessage.value = "";
   }
 
-  const fg = getEffectiveForwardGraphForActiveTarget();
-
   try {
-    const res = await findSimilarChannels(
-      {
-        targetChannel: target,
-        topK: topK.value,
-        filters: {
-          sameTopic: filterSameTopic.value,
-          sameCountry: filterSameCountry.value,
-          highReadValue: filterHighReadValue.value,
-          forwardLinkedOnly: filterForwardLinkedOnly.value && forwardLinksTotal.value > 0,
-          excludeHandles: buildExcludeHandles(),
-          useForwardGraph: useForwardGraphSignal.value,
-        },
-        forwardGraph: fg,
-      },
-      {
-        bypassCache: options?.bypassCache,
-        onProgress: (evt) => {
-          if (reqId === querySeq) {
-            indexProgress.value = evt;
-            if (!queryResult.value && isActiveBuildPhase(evt.phase)) {
-              status.value = "indexing";
-            }
-          }
-        },
-      }
-    );
+    const res = await searchSimilarChannelsByChannel(target, buildRequestParams(), {
+      signal: controller.signal,
+      bypassCache: options?.bypassCache,
+    });
+    if (reqId !== querySeq || controller.signal.aborted) return;
 
-    if (reqId !== querySeq) return;
-
-    queryResult.value = res;
-    if (res.status === "cache_empty") {
-      status.value = "cache_empty";
-    } else if (res.status === "not_found") {
-      status.value = "not_found";
-    } else {
-      status.value = "ready";
+    apiResponse.value = res;
+    if (res.query) {
+      lastKnownTargetProfile.value = res.query;
     }
+    status.value = "ready";
   } catch (err: any) {
-    if (reqId !== querySeq) return;
-    errorMessage.value = err?.message || t("channelSuggestions.errorFallback") || "Unable to compute similar channels.";
+    if (reqId !== querySeq || err?.name === "AbortError") return;
+    if (err instanceof ChannelSimilarityApiError && err.status === 404) {
+      apiResponse.value = null;
+      lastKnownTargetProfile.value = null;
+      status.value = "not_found";
+      return;
+    }
+    errorMessage.value =
+      err?.message || t("channelSuggestions.errorFallback") || "Unable to fetch similar channels.";
     status.value = "error";
+  } finally {
+    if (queryAbortController === controller) {
+      queryAbortController = null;
+    }
   }
 }
 
-async function ensureForwardGraphAndRequery(target: string, isAutoTrigger = false) {
-  if (isAutoTrigger && !isWorkerAutoStartAllowed("channel-similarity")) {
-    return;
-  }
+async function loadTargetAndForwardGraph(target: string) {
   if (forwardGraphAbortController) {
     forwardGraphAbortController.abort();
     forwardGraphAbortController = null;
@@ -402,10 +382,13 @@ async function ensureForwardGraphAndRequery(target: string, isAutoTrigger = fals
   const clean = cleanHandleDisplay(target);
   if (!clean) {
     resolvedForwardGraph.value = null;
+    apiResponse.value = null;
+    lastKnownTargetProfile.value = null;
+    status.value = "idle";
     return;
   }
 
-  // If Explorer already passed populated forwardGraph for this exact target, use it directly
+  // Use host forwardGraph if provided by Explorer
   const isHost = normalizeHandle(clean) === normalizeHandle(props.targetChannel);
   if (
     isHost &&
@@ -420,31 +403,30 @@ async function ensureForwardGraphAndRequery(target: string, isAutoTrigger = fals
     return;
   }
 
-  // 1. Run Types distribution query immediately so results appear in <25ms
   resolvedForwardGraph.value = null;
-  await executeQuery();
+  const queryPromise = executeQuery();
 
-  // 2. Fetch forward-graph (forwards / fto) asynchronously in background and silently re-rank if links exist
+  // Lightweight background forward-graph enrichment for peer relation cues
   const controller = new AbortController();
   forwardGraphAbortController = controller;
   const targetNorm = normalizeHandle(clean);
   isLoadingForwardGraph.value = true;
 
-  try {
-    const fg = await fetchChannelForwardGraph(clean, controller.signal);
-    if (controller.signal.aborted || normalizeHandle(activeTarget.value) !== targetNorm) return;
-    resolvedForwardGraph.value = fg;
-    if (fg.forwards.length > 0 || fg.fto.length > 0) {
-      await executeQuery({ silent: true });
-    }
-  } finally {
-    if (forwardGraphAbortController === controller) {
-      forwardGraphAbortController = null;
-    }
-    if (normalizeHandle(activeTarget.value) === targetNorm) {
-      isLoadingForwardGraph.value = false;
-    }
-  }
+  const fgPromise = fetchChannelForwardGraphLightweight(clean, controller.signal)
+    .then((fg) => {
+      if (controller.signal.aborted || normalizeHandle(activeTarget.value) !== targetNorm) return;
+      resolvedForwardGraph.value = fg;
+    })
+    .finally(() => {
+      if (forwardGraphAbortController === controller) {
+        forwardGraphAbortController = null;
+      }
+      if (normalizeHandle(activeTarget.value) === targetNorm) {
+        isLoadingForwardGraph.value = false;
+      }
+    });
+
+  await Promise.all([queryPromise, fgPromise]);
 }
 
 // Actions
@@ -454,12 +436,27 @@ const selectTopK = (k: TopKOption) => {
   void executeQuery();
 };
 
-const toggleFilter = (which: "topic" | "country" | "rv" | "saved" | "fwd") => {
+const toggleFilter = (which: "topic" | "country" | "rv" | "listen" | "group" | "saved" | "fwd") => {
   if (which === "topic") filterSameTopic.value = !filterSameTopic.value;
   else if (which === "country") filterSameCountry.value = !filterSameCountry.value;
   else if (which === "rv") filterHighReadValue.value = !filterHighReadValue.value;
+  else if (which === "listen") filterInListenOnly.value = !filterInListenOnly.value;
+  else if (which === "group") filterHasLinkedGroup.value = !filterHasLinkedGroup.value;
   else if (which === "saved") filterExcludeSaved.value = !filterExcludeSaved.value;
   else if (which === "fwd") filterForwardLinkedOnly.value = !filterForwardLinkedOnly.value;
+  void executeQuery();
+};
+
+const scheduleTuningRequery = () => {
+  if (tuningDebounceTimer) clearTimeout(tuningDebounceTimer);
+  tuningDebounceTimer = setTimeout(() => {
+    void executeQuery();
+  }, 220);
+};
+
+const resetWeightsAndThreshold = () => {
+  minScoreThreshold.value = 0;
+  weights.value = { ...DEFAULT_CHANNEL_SIMILARITY_WEIGHTS };
   void executeQuery();
 };
 
@@ -467,8 +464,11 @@ const resetFilters = () => {
   filterSameTopic.value = false;
   filterSameCountry.value = false;
   filterHighReadValue.value = false;
+  filterInListenOnly.value = false;
+  filterHasLinkedGroup.value = false;
   filterExcludeSaved.value = false;
   filterForwardLinkedOnly.value = false;
+  minScoreThreshold.value = 0;
   void executeQuery();
 };
 
@@ -485,12 +485,14 @@ const handlePivotToChannel = (channel: string) => {
     pivotHistory.value = [...pivotHistory.value, activeTarget.value];
   }
   filterForwardLinkedOnly.value = false;
+  filterSameTopic.value = false;
+  filterSameCountry.value = false;
   isLookupOpen.value = false;
   lookupQuery.value = "";
-  lookupSuggestions.value = [];
+  lastKnownTargetProfile.value = null;
   activeTarget.value = next;
   emit("pivot-channel", next);
-  void ensureForwardGraphAndRequery(next);
+  void loadTargetAndForwardGraph(next);
 };
 
 const handleStepBackPivot = () => {
@@ -502,8 +504,11 @@ const handleStepBackPivot = () => {
   const prevTarget = prevStack.pop()!;
   pivotHistory.value = prevStack;
   filterForwardLinkedOnly.value = false;
+  filterSameTopic.value = false;
+  filterSameCountry.value = false;
+  lastKnownTargetProfile.value = null;
   activeTarget.value = prevTarget;
-  void ensureForwardGraphAndRequery(prevTarget);
+  void loadTargetAndForwardGraph(prevTarget);
 };
 
 const handleResetToHostTarget = () => {
@@ -511,46 +516,30 @@ const handleResetToHostTarget = () => {
   if (!host) return;
   pivotHistory.value = [];
   filterForwardLinkedOnly.value = false;
+  filterSameTopic.value = false;
+  filterSameCountry.value = false;
+  lastKnownTargetProfile.value = null;
   activeTarget.value = host;
-  void ensureForwardGraphAndRequery(host);
+  void loadTargetAndForwardGraph(host);
 };
 
-const handleExploreHit = (hit: SimilarChannelHit) => {
-  emit("explore-channel", hit.channel);
+const handleExploreHit = (hit: ChannelSimilarityHit) => {
+  emit("explore-channel", hit.channel_key);
 };
 
-const handleAddToListenHit = (hit: SimilarChannelHit) => {
-  if (isChannelSaved(hit.channel)) return;
-  emit("add-to-listen", { name: hit.channel, username: hit.channel });
+const handleAddToListenHit = (hit: ChannelSimilarityHit) => {
+  if (isChannelSaved(hit.channel_key)) return;
+  emit("add-to-listen", {
+    name: (hit.display_name || "").trim() || hit.channel_key,
+    username: hit.channel_key,
+  });
 };
 
-// Target lookup autocomplete
 const openManualLookup = () => {
   isLookupOpen.value = !isLookupOpen.value;
   if (!isLookupOpen.value) {
     lookupQuery.value = "";
-    lookupSuggestions.value = [];
   }
-};
-
-const handleLookupInput = () => {
-  if (lookupDebounceTimer) {
-    clearTimeout(lookupDebounceTimer);
-    lookupDebounceTimer = null;
-  }
-  const q = cleanHandleDisplay(lookupQuery.value);
-  if (!q) {
-    lookupSuggestions.value = [];
-    return;
-  }
-  lookupDebounceTimer = setTimeout(async () => {
-    isSearchingHandles.value = true;
-    try {
-      lookupSuggestions.value = await searchCachedChannelHandles(q, 8);
-    } finally {
-      isSearchingHandles.value = false;
-    }
-  }, 120);
 };
 
 const submitManualTarget = (channel?: string) => {
@@ -566,21 +555,23 @@ watch(
     const clean = cleanHandleDisplay(newVal);
     pivotHistory.value = [];
     filterForwardLinkedOnly.value = false;
+    filterSameTopic.value = false;
+    filterSameCountry.value = false;
     isLookupOpen.value = false;
     lookupQuery.value = "";
-    lookupSuggestions.value = [];
+    lastKnownTargetProfile.value = null;
     activeTarget.value = clean;
     if (clean) {
-      void ensureForwardGraphAndRequery(clean, true);
+      void loadTargetAndForwardGraph(clean);
     } else {
-      queryResult.value = null;
+      apiResponse.value = null;
       status.value = "idle";
     }
   },
   { immediate: true }
 );
 
-// React when Explorer finishes loading forwards / fto for the active host channel
+// Sync forwardGraph when Explorer finishes loading forwards / fto for active host channel
 watch(
   () => [props.forwardGraph?.forwards?.length || 0, props.forwardGraph?.fto?.length || 0],
   () => {
@@ -594,7 +585,6 @@ watch(
         forwards: props.forwardGraph.forwards || [],
         fto: props.forwardGraph.fto || [],
       };
-      void executeQuery({ silent: true });
     }
   }
 );
@@ -610,13 +600,20 @@ watch(
 );
 
 onUnmounted(() => {
-  unsubscribeProgress();
-  if (lookupDebounceTimer) clearTimeout(lookupDebounceTimer);
+  if (tuningDebounceTimer) clearTimeout(tuningDebounceTimer);
+  if (queryAbortController) queryAbortController.abort();
   if (forwardGraphAbortController) forwardGraphAbortController.abort();
 });
 
 const skeletonCount = computed(() => (props.variant === "sidebar" ? 5 : 6));
 const isCompact = computed(() => props.variant === "sidebar");
+
+const normalizedWeightPercent = (key: keyof ChannelSimilarityWeights): number => {
+  const w = weights.value;
+  const sum = w.topic + w.region + w.read_value + w.domestic + w.sentiment;
+  if (sum <= 0) return 0;
+  return Math.round((w[key] / sum) * 100);
+};
 </script>
 
 <template>
@@ -659,6 +656,21 @@ const isCompact = computed(() => props.variant === "sidebar");
           </button>
         </div>
 
+        <!-- Weights & Threshold Tuner Toggle -->
+        <button
+          type="button"
+          @click="isTuningOpen = !isTuningOpen"
+          class="p-1.5 rounded-lg border transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
+          :class="
+            isTuningOpen || isCustomWeightsActive
+              ? 'bg-teal-50 dark:bg-teal-950/50 border-teal-200 dark:border-teal-800 text-teal-700 dark:text-teal-300'
+              : 'border-transparent text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-700/70'
+          "
+          :title="t('channelSuggestions.tuneWeightsTooltip') || 'Adjust similarity weights & threshold'"
+        >
+          <SlidersHorizontal class="w-3.5 h-3.5" />
+        </button>
+
         <!-- Inline Target Lookup Toggle -->
         <button
           type="button"
@@ -676,7 +688,7 @@ const isCompact = computed(() => props.variant === "sidebar");
       </div>
     </div>
 
-    <!-- Pivot Back-Navigation Bar (when pivoted away from host target) -->
+    <!-- Pivot Back-Navigation Bar -->
     <div
       v-if="isPivoted && !delegatePivot"
       class="mt-2.5 flex items-center justify-between gap-2 text-xs text-gray-600 dark:text-gray-300 bg-gray-50 dark:bg-gray-900/50 rounded-xl px-2.5 py-1.5 border border-gray-200/60 dark:border-gray-700/60"
@@ -705,22 +717,21 @@ const isCompact = computed(() => props.variant === "sidebar");
       </button>
     </div>
 
-    <!-- Manual Target Lookup Autocomplete Box -->
-    <div v-if="isLookupOpen" class="mt-2.5 space-y-1.5">
+    <!-- Manual Target Lookup Input -->
+    <div v-if="isLookupOpen" class="mt-2.5">
       <form @submit.prevent="submitManualTarget()" class="relative flex items-center gap-1.5">
         <div class="relative flex-1 min-w-0">
           <Search class="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
           <input
             v-model="lookupQuery"
-            @input="handleLookupInput"
             type="text"
-            :placeholder="t('channelSuggestions.lookupPlaceholder') || 'Enter @channel handle...'"
+            :placeholder="t('channelSuggestions.lookupPlaceholder') || 'Enter @channel handle or t.me link...'"
             class="w-full pl-8 pr-7 py-1.5 text-xs bg-gray-50 dark:bg-gray-900/70 border border-gray-200 dark:border-gray-700 rounded-xl text-gray-900 dark:text-gray-100 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-teal-500/40 focus:border-teal-500"
           />
           <button
             v-if="lookupQuery"
             type="button"
-            @click="lookupQuery = ''; lookupSuggestions = []"
+            @click="lookupQuery = ''"
             class="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 cursor-pointer"
           >
             <X class="w-3.5 h-3.5" />
@@ -734,46 +745,98 @@ const isCompact = computed(() => props.variant === "sidebar");
           {{ t('channelSuggestions.compareBtn') || 'Compare' }}
         </button>
       </form>
+    </div>
 
-      <!-- Autocomplete Matches -->
-      <div
-        v-if="lookupSuggestions.length > 0"
-        class="rounded-xl border border-gray-200/80 dark:border-gray-700/80 bg-white dark:bg-gray-900 divide-y divide-gray-100 dark:divide-gray-800 max-h-44 overflow-y-auto"
-      >
+    <!-- Expandable Weights & Min-Score Tuner -->
+    <div
+      v-if="isTuningOpen"
+      class="mt-2.5 p-3 rounded-xl bg-gray-50/90 dark:bg-gray-900/50 border border-gray-200/70 dark:border-gray-700/70 space-y-2.5"
+    >
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-[11px] font-semibold text-gray-700 dark:text-gray-200">
+          {{ t('channelSuggestions.weightsTitle') || 'Similarity Weights & Threshold' }}
+        </span>
         <button
-          v-for="s in lookupSuggestions"
-          :key="s.channel"
+          v-if="isCustomWeightsActive"
           type="button"
-          @click="submitManualTarget(s.channel)"
-          class="w-full px-3 py-2 text-left flex items-center justify-between gap-2 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors cursor-pointer"
+          @click="resetWeightsAndThreshold"
+          class="inline-flex items-center gap-1 text-[11px] font-medium text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
         >
-          <span class="text-xs font-semibold text-gray-900 dark:text-gray-100 truncate">
-            @{{ s.channel }}
-          </span>
-          <span class="text-[11px] text-gray-500 dark:text-gray-400 whitespace-nowrap shrink-0">
-            {{ formatTopicLabel(s.topic) }} · {{ formatCountryLabel(s.country) }}
-          </span>
+          <RotateCcw class="w-3 h-3" />
+          <span>{{ t('channelSuggestions.resetTarget') || 'Reset' }}</span>
         </button>
+      </div>
+
+      <!-- Min Score Threshold -->
+      <div class="space-y-1">
+        <div class="flex items-center justify-between text-[11px] text-gray-500 dark:text-gray-400 tabular-nums">
+          <span>{{ t('channelSuggestions.minScoreLabel') || 'Min Similarity' }}</span>
+          <span class="font-mono font-semibold text-gray-800 dark:text-gray-200">
+            {{ Math.round(minScoreThreshold * 100) }}%
+          </span>
+        </div>
+        <input
+          v-model.number="minScoreThreshold"
+          @input="scheduleTuningRequery"
+          type="range"
+          min="0"
+          max="0.95"
+          step="0.05"
+          class="w-full h-1.5 bg-gray-200 dark:bg-gray-700 rounded-full appearance-none cursor-pointer accent-teal-600"
+        />
+      </div>
+
+      <!-- 5-Axis Hellinger Weights -->
+      <div class="grid grid-cols-1 gap-1.5 pt-1 border-t border-gray-200/60 dark:border-gray-700/60">
+        <label
+          v-for="axis in ([
+            { key: 'topic', label: t('channelSuggestions.weightTopic') || 'Topic' },
+            { key: 'region', label: t('channelSuggestions.weightRegion') || 'Region' },
+            { key: 'read_value', label: t('channelSuggestions.weightReadValue') || 'Read Value' },
+            { key: 'domestic', label: t('channelSuggestions.weightDomestic') || 'Domestic' },
+            { key: 'sentiment', label: t('channelSuggestions.weightSentiment') || 'Sentiment' },
+          ] as const)"
+          :key="axis.key"
+          class="flex items-center gap-2 text-[11px] text-gray-600 dark:text-gray-300"
+        >
+          <span class="w-16 shrink-0 truncate">{{ axis.label }}</span>
+          <input
+            v-model.number="weights[axis.key]"
+            @input="scheduleTuningRequery"
+            type="range"
+            min="0"
+            max="1"
+            step="0.02"
+            class="flex-1 h-1 bg-gray-200 dark:bg-gray-700 rounded-full appearance-none cursor-pointer accent-teal-600"
+          />
+          <span class="w-8 text-right font-mono tabular-nums text-[10px] text-gray-500 dark:text-gray-400 shrink-0">
+            {{ normalizedWeightPercent(axis.key) }}%
+          </span>
+        </label>
       </div>
     </div>
 
     <!-- Active Target Context Line (Clean Unboxed Metadata) -->
     <div
-      v-if="queryResult?.target"
+      v-if="activeTargetProfile"
       class="mt-2.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-gray-500 dark:text-gray-400"
     >
       <span class="font-semibold text-gray-800 dark:text-gray-200 truncate max-w-[160px]">
-        @{{ queryResult.target.channel }}
+        @{{ activeTargetProfile.channel_key }}
       </span>
       <span aria-hidden="true">·</span>
-      <span>{{ formatTopicLabel(queryResult.target.topic) }}</span>
+      <span>{{ formatSimilarityTopicLabel(activeTargetProfile.topic) }}</span>
       <span aria-hidden="true">·</span>
-      <span>{{ formatCountryLabel(queryResult.target.country) }}</span>
-      <template v-if="queryResult.target.hasReadValue && queryResult.target.readValueScore !== null">
+      <span>{{ formatSimilarityRegionLabel(activeTargetProfile.target_country) }}</span>
+      <template v-if="activeTargetProfile.read_value_score != null">
         <span aria-hidden="true">·</span>
         <span class="font-mono tabular-nums">
-          {{ t('channelSuggestions.rvShort') || 'RV' }} {{ queryResult.target.readValueScore.toFixed(2) }}
+          {{ t('channelSuggestions.rvShort') || 'RV' }} {{ activeTargetProfile.read_value_score.toFixed(2) }}
         </span>
+      </template>
+      <template v-if="activeTargetProfile.sentiment">
+        <span aria-hidden="true">·</span>
+        <span>{{ formatSimilaritySentimentLabel(activeTargetProfile.sentiment) }}</span>
       </template>
       <template v-if="forwardLinksTotal > 0">
         <span aria-hidden="true">·</span>
@@ -781,21 +844,11 @@ const isCompact = computed(() => props.variant === "sidebar");
           {{ forwardLinksTotal }} {{ t('channelSuggestions.fwdLinksShort') || 'fwd' }}
         </span>
       </template>
-      <template v-if="queryResult.target.source === 'forward_graph_proxy'">
-        <span aria-hidden="true">·</span>
-        <span class="text-amber-700 dark:text-amber-400">
-          {{
-            t('channelSuggestions.inferredFromPeers', {
-              count: queryResult.target.proxyNeighborCount || 1,
-            }) || `Inferred from ${queryResult.target.proxyNeighborCount || 1} forward peers`
-          }}
-        </span>
-      </template>
     </div>
 
-    <!-- Quick Filter Controls (Functional Buttons) -->
+    <!-- Quick Filter Controls (Functional Buttons wired to tg-hots-mc API) -->
     <div
-      v-if="status === 'ready' || (status === 'querying' && queryResult)"
+      v-if="status === 'ready' || (status === 'querying' && apiResponse)"
       class="mt-3 flex flex-wrap items-center gap-1.5"
     >
       <button
@@ -839,6 +892,34 @@ const isCompact = computed(() => props.variant === "sidebar");
 
       <button
         type="button"
+        @click="toggleFilter('listen')"
+        class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
+        :class="
+          filterInListenOnly
+            ? 'bg-teal-600 text-white border-teal-600 dark:bg-teal-500 dark:border-teal-500 dark:text-gray-950'
+            : 'bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-300 border-gray-200 dark:border-gray-700 hover:border-gray-300 dark:hover:border-gray-600 hover:text-gray-900 dark:hover:text-white'
+        "
+      >
+        <Radio class="w-3 h-3 shrink-0" />
+        <span>{{ t('channelSuggestions.filterInListen') || 'In Listen' }}</span>
+      </button>
+
+      <button
+        type="button"
+        @click="toggleFilter('group')"
+        class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
+        :class="
+          filterHasLinkedGroup
+            ? 'bg-teal-600 text-white border-teal-600 dark:bg-teal-500 dark:border-teal-500 dark:text-gray-950'
+            : 'bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-300 border-gray-200 dark:border-gray-700 hover:border-gray-300 dark:hover:border-gray-600 hover:text-gray-900 dark:hover:text-white'
+        "
+      >
+        <MessagesSquare class="w-3 h-3 shrink-0" />
+        <span>{{ t('channelSuggestions.filterLinkedGroup') || 'Linked Group' }}</span>
+      </button>
+
+      <button
+        type="button"
         @click="toggleFilter('saved')"
         class="px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
         :class="
@@ -867,128 +948,61 @@ const isCompact = computed(() => props.variant === "sidebar");
       </button>
     </div>
 
-    <!-- STATE 1: Indexing / Loading Skeleton with Live Progress -->
-    <div v-if="status === 'indexing' || (status === 'querying' && !queryResult)" class="mt-3 space-y-2.5">
-      <div v-if="status === 'indexing'" class="space-y-1.5">
-        <div class="flex items-center justify-between gap-2 text-[11px] text-gray-500 dark:text-gray-400">
-          <span class="truncate">{{ indexingStatusText }}</span>
-          <span
-            v-if="indexProgress.percent > 0 && indexProgress.phase !== 'ready'"
-            class="font-mono tabular-nums font-semibold text-teal-700 dark:text-teal-400 shrink-0"
-          >
-            {{ indexProgress.percent }}%
-          </span>
-        </div>
-        <div class="h-1.5 w-full rounded-full bg-gray-100 dark:bg-gray-700/80 overflow-hidden">
-          <div
-            v-if="indexProgress.percent > 0 && indexProgress.phase !== 'ready'"
-            class="h-full rounded-full bg-teal-500 dark:bg-teal-400 transition-all duration-150 ease-out"
-            :style="{ width: `${Math.max(4, Math.min(100, indexProgress.percent))}%` }"
-          ></div>
-          <div
-            v-else
-            class="h-full w-1/3 rounded-full bg-teal-500/70 dark:bg-teal-400/70 animate-pulse"
-          ></div>
-        </div>
-      </div>
-      <div class="divide-y divide-gray-100 dark:divide-gray-700/70">
-        <div
-          v-for="idx in skeletonCount"
-          :key="idx"
-          class="py-2.5 flex items-center gap-2.5 animate-pulse"
-        >
-          <div class="w-4 h-3 rounded bg-gray-200 dark:bg-gray-700 shrink-0"></div>
-          <div class="w-7 h-7 rounded-full bg-gray-200 dark:bg-gray-700 shrink-0"></div>
-          <div class="flex-1 min-w-0 space-y-1.5">
-            <div class="h-3 w-32 rounded bg-gray-200 dark:bg-gray-700"></div>
-            <div class="h-2.5 w-44 rounded bg-gray-100 dark:bg-gray-700/70"></div>
-          </div>
-          <div class="w-10 h-3 rounded bg-gray-200 dark:bg-gray-700 shrink-0"></div>
-        </div>
-      </div>
-    </div>
-
-    <!-- STATE 2: Empty Types Cache -->
-    <div v-else-if="status === 'cache_empty'" class="mt-4 py-5 text-center space-y-2.5">
-      <p class="text-xs font-semibold text-gray-800 dark:text-gray-200">
-        {{ t('channelSuggestions.cacheEmptyTitle') || 'Types classification cache is empty' }}
-      </p>
-      <p class="text-xs text-gray-500 dark:text-gray-400 leading-relaxed max-w-xs mx-auto">
-        {{
-          t('channelSuggestions.cacheEmptyHint') ||
-            'Open the Types tab once to sync the local channel classification dataset for instant similarity matching.'
-        }}
-      </p>
-      <button
-        type="button"
-        @click="emit('open-types')"
-        class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+    <!-- STATE 1: Loading Skeleton -->
+    <div v-if="status === 'querying' && !apiResponse" class="mt-3 divide-y divide-gray-100 dark:divide-gray-700/70">
+      <div
+        v-for="idx in skeletonCount"
+        :key="idx"
+        class="py-2.5 flex items-center gap-2.5 animate-pulse"
       >
-        <span>{{ t('channelSuggestions.openTypesBtn') || 'Open Types Tab' }}</span>
-        <ArrowUpRight class="w-3.5 h-3.5" />
-      </button>
+        <div class="w-4 h-3 rounded bg-gray-200 dark:bg-gray-700 shrink-0"></div>
+        <div class="w-7 h-7 rounded-full bg-gray-200 dark:bg-gray-700 shrink-0"></div>
+        <div class="flex-1 min-w-0 space-y-1.5">
+          <div class="h-3 w-32 rounded bg-gray-200 dark:bg-gray-700"></div>
+          <div class="h-2.5 w-44 rounded bg-gray-100 dark:bg-gray-700/70"></div>
+        </div>
+        <div class="w-10 h-3 rounded bg-gray-200 dark:bg-gray-700 shrink-0"></div>
+      </div>
     </div>
 
-    <!-- STATE 3: Target Not Found in Types Cache -->
+    <!-- STATE 2: Target Not Found in Classification Index (404) -->
     <div v-else-if="status === 'not_found'" class="mt-4 py-4 space-y-3">
       <div class="text-center space-y-1">
         <p class="text-xs font-semibold text-gray-800 dark:text-gray-200">
           {{
             t('channelSuggestions.notFoundTitle', { channel: activeTarget }) ||
-              `@${activeTarget} is not in the Types cache`
+              `@${activeTarget} is not in the similarity index`
           }}
         </p>
         <p class="text-xs text-gray-500 dark:text-gray-400 leading-relaxed">
           {{
-            t('channelSuggestions.notFoundHint') ||
-              'Search any classified channel handle below to find similar peers.'
+            t('channelSuggestions.notFoundRemoteHint') ||
+              'This channel has not been classified in the remote similarity index yet. Compare another classified handle below or explore custom profiles in Types.'
           }}
         </p>
       </div>
 
-      <form v-if="!isLookupOpen" @submit.prevent="submitManualTarget()" class="space-y-1.5">
-        <div class="relative flex items-center gap-1.5">
-          <div class="relative flex-1 min-w-0">
-            <Search class="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
-            <input
-              v-model="lookupQuery"
-              @input="handleLookupInput"
-              type="text"
-              :placeholder="t('channelSuggestions.lookupPlaceholder') || 'Enter @channel handle...'"
-              class="w-full pl-8 pr-3 py-1.5 text-xs bg-gray-50 dark:bg-gray-900/70 border border-gray-200 dark:border-gray-700 rounded-xl text-gray-900 dark:text-gray-100 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-teal-500/40 focus:border-teal-500"
-            />
-          </div>
-          <button
-            type="submit"
-            :disabled="!lookupQuery.trim()"
-            class="px-3 py-1.5 text-xs font-semibold rounded-xl bg-teal-600 hover:bg-teal-700 text-white disabled:opacity-40 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-          >
-            {{ t('channelSuggestions.compareBtn') || 'Compare' }}
-          </button>
+      <form v-if="!isLookupOpen" @submit.prevent="submitManualTarget()" class="relative flex items-center gap-1.5">
+        <div class="relative flex-1 min-w-0">
+          <Search class="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
+          <input
+            v-model="lookupQuery"
+            type="text"
+            :placeholder="t('channelSuggestions.lookupPlaceholder') || 'Enter @channel handle...'"
+            class="w-full pl-8 pr-3 py-1.5 text-xs bg-gray-50 dark:bg-gray-900/70 border border-gray-200 dark:border-gray-700 rounded-xl text-gray-900 dark:text-gray-100 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-teal-500/40 focus:border-teal-500"
+          />
         </div>
-        <div
-          v-if="lookupSuggestions.length > 0"
-          class="rounded-xl border border-gray-200/80 dark:border-gray-700/80 bg-white dark:bg-gray-900 divide-y divide-gray-100 dark:divide-gray-800 max-h-40 overflow-y-auto"
+        <button
+          type="submit"
+          :disabled="!lookupQuery.trim()"
+          class="px-3 py-1.5 text-xs font-semibold rounded-xl bg-teal-600 hover:bg-teal-700 text-white disabled:opacity-40 transition-colors cursor-pointer whitespace-nowrap shrink-0"
         >
-          <button
-            v-for="s in lookupSuggestions"
-            :key="s.channel"
-            type="button"
-            @click="submitManualTarget(s.channel)"
-            class="w-full px-3 py-2 text-left flex items-center justify-between gap-2 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors cursor-pointer"
-          >
-            <span class="text-xs font-semibold text-gray-900 dark:text-gray-100 truncate">
-              @{{ s.channel }}
-            </span>
-            <span class="text-[11px] text-gray-500 dark:text-gray-400 whitespace-nowrap shrink-0">
-              {{ formatTopicLabel(s.topic) }} · {{ formatCountryLabel(s.country) }}
-            </span>
-          </button>
-        </div>
+          {{ t('channelSuggestions.compareBtn') || 'Compare' }}
+        </button>
       </form>
     </div>
 
-    <!-- STATE 4: Error Recovery -->
+    <!-- STATE 3: Error Recovery -->
     <div v-else-if="status === 'error'" class="mt-4 py-5 text-center space-y-2.5">
       <p class="text-xs text-rose-600 dark:text-rose-400">{{ errorMessage }}</p>
       <button
@@ -1001,10 +1015,18 @@ const isCompact = computed(() => props.variant === "sidebar");
       </button>
     </div>
 
-    <!-- STATE 5: Populated Results (or Filtered Empty) -->
-    <div v-else-if="queryResult && status === 'ready'" class="mt-3">
+    <!-- STATE 4: Populated Results (or Filtered Empty) -->
+    <div v-else-if="apiResponse && (status === 'ready' || status === 'querying')" class="mt-3">
+      <!-- Subtle refreshing bar when re-querying with filters -->
+      <div
+        v-if="status === 'querying'"
+        class="mb-2 h-0.5 w-full rounded-full bg-gray-100 dark:bg-gray-700 overflow-hidden"
+      >
+        <div class="h-full w-1/3 bg-teal-500 dark:bg-teal-400 animate-pulse rounded-full"></div>
+      </div>
+
       <!-- Filtered Empty -->
-      <div v-if="queryResult.results.length === 0" class="py-6 text-center space-y-2.5">
+      <div v-if="displayedHits.length === 0" class="py-6 text-center space-y-2.5">
         <p class="text-xs text-gray-500 dark:text-gray-400">
           {{
             hasActiveFilters
@@ -1024,10 +1046,16 @@ const isCompact = computed(() => props.variant === "sidebar");
       </div>
 
       <!-- Ranked List -->
-      <div v-else class="divide-y divide-gray-100 dark:divide-gray-700/70">
+      <div
+        v-else
+        :class="[
+          'divide-y divide-gray-100 dark:divide-gray-700/70 transition-opacity',
+          status === 'querying' ? 'opacity-65' : 'opacity-100',
+        ]"
+      >
         <div
-          v-for="(hit, idx) in queryResult.results"
-          :key="hit.channel"
+          v-for="(hit, idx) in displayedHits"
+          :key="hit.channel_key"
           class="py-2.5 -mx-2 px-2 rounded-xl hover:bg-gray-50/90 dark:hover:bg-gray-700/40 transition-colors group"
         >
           <div class="flex items-start gap-2.5">
@@ -1038,7 +1066,7 @@ const isCompact = computed(() => props.variant === "sidebar");
               {{ idx + 1 }}
             </span>
 
-            <!-- Avatar with clean monogram fallback -->
+            <!-- Avatar with profile URL + monogram fallback -->
             <button
               type="button"
               @click="handleExploreHit(hit)"
@@ -1046,57 +1074,71 @@ const isCompact = computed(() => props.variant === "sidebar");
               :title="t('channelSuggestions.actionExplore') || 'Open in Explorer'"
             >
               <img
-                v-if="!isAvatarBroken(hit.channel)"
-                :src="getChannelAvatarSrc(hit.channel)"
-                :alt="`@${hit.channel}`"
+                v-if="!isAvatarBroken(hit)"
+                :src="getChannelAvatarSrc(hit)"
+                :alt="`@${hit.channel_key}`"
                 referrerpolicy="no-referrer"
-                @error="handleAvatarError(hit.channel)"
+                @error="handleAvatarError(hit)"
                 class="w-7 h-7 rounded-full object-cover border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-700"
               />
               <span
                 v-else
                 class="w-7 h-7 rounded-full bg-gray-100 dark:bg-gray-700 border border-gray-200 dark:border-gray-600 text-gray-600 dark:text-gray-300 flex items-center justify-center text-[11px] font-bold uppercase"
               >
-                {{ hit.channel.charAt(0) }}
+                {{ hit.channel_key.charAt(0) }}
               </span>
             </button>
 
-            <!-- Handle, Unboxed Metadata, Match Bar & Sub-Scores -->
+            <!-- Handle, Unboxed Metadata, Match Bar & 5-Dimension Breakdown -->
             <div class="flex-1 min-w-0">
               <div class="flex items-center justify-between gap-2">
                 <button
                   type="button"
                   @click="handleExploreHit(hit)"
                   class="text-xs font-semibold text-gray-900 dark:text-gray-100 hover:text-teal-600 dark:hover:text-teal-400 hover:underline truncate text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 rounded"
-                  :title="`@${hit.channel}`"
+                  :title="`${formatHitDisplayName(hit)} (@${hit.channel_key})`"
                 >
-                  @{{ hit.channel }}
+                  {{ formatHitDisplayName(hit) }}
                 </button>
 
                 <span
                   class="text-xs font-mono font-bold tabular-nums shrink-0"
                   :class="
-                    hit.score >= 0.9
+                    hit.similarity >= 0.9
                       ? 'text-teal-700 dark:text-teal-400'
-                      : hit.score >= 0.78
+                      : hit.similarity >= 0.78
                         ? 'text-indigo-700 dark:text-indigo-400'
                         : 'text-gray-700 dark:text-gray-300'
                   "
-                  :title="`${t('channelSuggestions.scoreLabel') || 'Similarity'}: ${(hit.score * 100).toFixed(1)}%`"
+                  :title="`${t('channelSuggestions.scoreLabel') || 'Similarity'}: ${(hit.similarity * 100).toFixed(1)}%`"
                 >
-                  {{ (hit.score * 100).toFixed(1) }}%
+                  {{ (hit.similarity * 100).toFixed(1) }}%
                 </span>
               </div>
 
-              <!-- Unboxed Primary Metadata (Topic · Country · RV · Forward Graph Cue) -->
+              <!-- Unboxed Primary Metadata -->
               <div class="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-gray-500 dark:text-gray-400">
-                <span>{{ formatTopicLabel(hit.metadata.topic) }}</span>
+                <template v-if="hit.display_name && hit.display_name.toLowerCase() !== hit.channel_key.toLowerCase()">
+                  <span class="truncate max-w-[110px]">@{{ hit.channel_key }}</span>
+                  <span aria-hidden="true">·</span>
+                </template>
+                <span>{{ formatSimilarityTopicLabel(hit.topic) }}</span>
                 <span aria-hidden="true">·</span>
-                <span>{{ formatCountryLabel(hit.metadata.country) }}</span>
-                <template v-if="hit.metadata.hasReadValue && hit.metadata.readValueScore !== null">
+                <span>{{ formatSimilarityRegionLabel(hit.target_country) }}</span>
+                <template v-if="hit.read_value_score != null">
                   <span aria-hidden="true">·</span>
                   <span class="font-mono tabular-nums">
-                    {{ t('channelSuggestions.rvShort') || 'RV' }} {{ hit.metadata.readValueScore.toFixed(2) }}
+                    {{ t('channelSuggestions.rvShort') || 'RV' }} {{ hit.read_value_score.toFixed(2) }}
+                  </span>
+                </template>
+                <template v-if="hit.sentiment">
+                  <span aria-hidden="true">·</span>
+                  <span>{{ formatSimilaritySentimentLabel(hit.sentiment) }}</span>
+                </template>
+                <template v-if="hit.has_linked_group">
+                  <span aria-hidden="true">·</span>
+                  <span class="text-teal-700 dark:text-teal-400">
+                    {{ t('channelSuggestions.groupTagShort') || 'Group' }}
                   </span>
                 </template>
                 <template v-if="hit.graphRelation">
@@ -1107,38 +1149,50 @@ const isCompact = computed(() => props.variant === "sidebar");
                 </template>
               </div>
 
-              <!-- Hairline Match Bar + Detailed Breakdown (Drawer variant or subtle inline on Sidebar) -->
+              <!-- Hairline Match Bar -->
               <div class="mt-1.5 flex items-center gap-2">
                 <div class="flex-1 h-1 rounded-full bg-gray-100 dark:bg-gray-700/80 overflow-hidden">
                   <div
                     class="h-full rounded-full transition-opacity"
                     :class="
-                      hit.score >= 0.9
+                      hit.similarity >= 0.9
                         ? 'bg-teal-500 dark:bg-teal-400'
                         : 'bg-indigo-500 dark:bg-indigo-400'
                     "
-                    :style="{ width: `${Math.max(8, Math.round(hit.score * 100))}%` }"
+                    :style="{ width: `${Math.max(8, Math.round(hit.similarity * 100))}%` }"
                   ></div>
                 </div>
               </div>
 
-              <!-- Sub-score transparency & Quick Actions Row -->
+              <!-- Per-Dimension Breakdown & Quick Actions Row -->
               <div class="mt-1.5 flex items-center justify-between gap-2 flex-wrap">
                 <div class="flex items-center gap-1.5 text-[10px] font-mono tabular-nums text-gray-400 dark:text-gray-500">
-                  <span>{{ t('channelSuggestions.dimTopic') || 'T' }} {{ Math.round(hit.breakdown.topic * 100) }}%</span>
-                  <span aria-hidden="true">·</span>
-                  <span>{{ t('channelSuggestions.dimRegion') || 'R' }} {{ Math.round(hit.breakdown.country * 100) }}%</span>
-                  <template v-if="hit.breakdown.readValue !== null && !isCompact">
+                  <span v-if="hit.breakdown?.topic_sim != null">
+                    {{ t('channelSuggestions.dimTopic') || 'T' }} {{ Math.round(hit.breakdown.topic_sim * 100) }}%
+                  </span>
+                  <template v-if="hit.breakdown?.region_sim != null">
                     <span aria-hidden="true">·</span>
-                    <span>{{ t('channelSuggestions.dimQuality') || 'Q' }} {{ Math.round(hit.breakdown.readValue * 100) }}%</span>
+                    <span>{{ t('channelSuggestions.dimRegion') || 'R' }} {{ Math.round(hit.breakdown.region_sim * 100) }}%</span>
+                  </template>
+                  <template v-if="hit.breakdown?.read_value_sim != null && !isCompact">
+                    <span aria-hidden="true">·</span>
+                    <span>{{ t('channelSuggestions.dimQuality') || 'Q' }} {{ Math.round(hit.breakdown.read_value_sim * 100) }}%</span>
+                  </template>
+                  <template v-if="hit.breakdown?.domestic_sim != null && !isCompact">
+                    <span aria-hidden="true">·</span>
+                    <span>{{ t('channelSuggestions.dimDomestic') || 'D' }} {{ Math.round(hit.breakdown.domestic_sim * 100) }}%</span>
+                  </template>
+                  <template v-if="hit.breakdown?.sentiment_sim != null && !isCompact">
+                    <span aria-hidden="true">·</span>
+                    <span>{{ t('channelSuggestions.dimSentiment') || 'S' }} {{ Math.round(hit.breakdown.sentiment_sim * 100) }}%</span>
                   </template>
                 </div>
 
-                <!-- 3 Confirmed Quick Actions -->
+                <!-- 3 Quick Actions -->
                 <div class="flex items-center gap-1 shrink-0">
                   <button
                     type="button"
-                    @click="handlePivotToChannel(hit.channel)"
+                    @click="handlePivotToChannel(hit.channel_key)"
                     class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] font-medium text-gray-500 dark:text-gray-400 hover:text-indigo-700 dark:hover:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                     :title="t('channelSuggestions.actionSimilar') || 'Find channels similar to this result'"
                   >
@@ -1149,24 +1203,24 @@ const isCompact = computed(() => props.variant === "sidebar");
                   <button
                     type="button"
                     @click="handleAddToListenHit(hit)"
-                    :disabled="isChannelSaved(hit.channel)"
+                    :disabled="isChannelSaved(hit.channel_key)"
                     class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
                     :class="
-                      isChannelSaved(hit.channel)
+                      isChannelSaved(hit.channel_key)
                         ? 'text-emerald-700 dark:text-emerald-400 cursor-default'
                         : 'text-gray-500 dark:text-gray-400 hover:text-teal-700 dark:hover:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/50 cursor-pointer'
                     "
                     :title="
-                      isChannelSaved(hit.channel)
+                      isChannelSaved(hit.channel_key)
                         ? (t('channelSuggestions.actionSaved') || 'Already in Listen directory')
                         : (t('channelSuggestions.actionAddListen') || 'Add to Listen directory')
                     "
                   >
-                    <BookmarkCheck v-if="isChannelSaved(hit.channel)" class="w-3 h-3 shrink-0" />
+                    <BookmarkCheck v-if="isChannelSaved(hit.channel_key)" class="w-3 h-3 shrink-0" />
                     <BookmarkPlus v-else class="w-3 h-3 shrink-0" />
-                    <span v-if="!isCompact || isChannelSaved(hit.channel)">
+                    <span v-if="!isCompact || isChannelSaved(hit.channel_key)">
                       {{
-                        isChannelSaved(hit.channel)
+                        isChannelSaved(hit.channel_key)
                           ? (t('channelSuggestions.actionSavedShort') || 'Saved')
                           : (t('channelSuggestions.actionListenShort') || 'Listen')
                       }}
@@ -1189,24 +1243,18 @@ const isCompact = computed(() => props.variant === "sidebar");
         </div>
       </div>
 
-      <!-- Quiet Footer Summary (Real Count Only, Zero Fake Telemetry) -->
+      <!-- Quiet Footer Summary -->
       <div class="mt-2.5 pt-2 border-t border-gray-100 dark:border-gray-700/70 flex items-center justify-between gap-2 text-[11px] text-gray-400 dark:text-gray-500">
         <span class="font-mono tabular-nums">
           {{
             t('channelSuggestions.comparedSummary', {
-              shown: queryResult.results.length,
-              pool: queryResult.candidatePoolCount.toLocaleString(),
-            }) || `Top ${queryResult.results.length} of ${queryResult.candidatePoolCount.toLocaleString()} channels`
+              shown: displayedHits.length,
+              pool: (apiResponse.indexed_count || 0).toLocaleString(),
+            }) || `Top ${displayedHits.length} of ${(apiResponse.indexed_count || 0).toLocaleString()} channels`
           }}
         </span>
         <span v-if="isLoadingForwardGraph" class="text-[10px] text-gray-400 dark:text-gray-500">
           {{ t('channelSuggestions.checkingForwardGraph') || 'Checking forward graph...' }}
-        </span>
-        <span
-          v-else-if="queryResult.fromCache"
-          class="text-[10px] text-gray-400 dark:text-gray-500 font-mono"
-        >
-          {{ t('channelSuggestions.cachedBadge') || 'IndexedDB cache' }}
         </span>
       </div>
     </div>

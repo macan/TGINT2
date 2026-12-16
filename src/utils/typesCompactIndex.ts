@@ -9,13 +9,17 @@ import type { ParsedFilterCriteria } from "./systemoneFilter";
 export interface FilterOptions {
   searchQuery?: string;
   selectedTopic?: string;
+  selectedTopics?: string[];
   selectedCountry?: string;
+  selectedCountries?: string[];
   domesticPreset?: "all" | "high" | "mid" | "low";
   domesticMinScore?: number;
   readValuePreset?: "all" | "critical" | "substantive" | "background" | "low" | "hasReadValue" | "legacyOnly" | "custom";
   readValueMinScore?: number;
+  inListenFilter?: boolean | null;
+  listenChannelSet?: Set<string>;
   activeNlFilter?: ParsedFilterCriteria | null;
-  sortBy?: "aiRelevance" | "readValDesc" | "readValAsc" | "topicConf" | "countryConf" | "domesticDesc" | "domesticAsc" | "channelAsc" | "latencyAsc";
+  sortBy?: "aiRelevance" | "readValDesc" | "readValAsc" | "topicConf" | "countryConf" | "domesticDesc" | "domesticAsc" | "channelAsc" | "latencyAsc" | "updatedDesc";
 }
 
 /**
@@ -89,11 +93,15 @@ export function matchesCompactFilter(
   const {
     searchQuery,
     selectedTopic,
+    selectedTopics,
     selectedCountry,
+    selectedCountries,
     domesticPreset = "all",
     domesticMinScore = 0,
     readValuePreset = "all",
     readValueMinScore = 0,
+    inListenFilter = null,
+    listenChannelSet,
     activeNlFilter
   } = options;
 
@@ -107,14 +115,29 @@ export function matchesCompactFilter(
     return false;
   }
 
-  // 2. Topic Filter
-  if (selectedTopic && selectedTopic !== "all" && record.topic !== selectedTopic) {
+  // 2. Topic Filter (supports multi-select array OR legacy single string)
+  if (selectedTopics && selectedTopics.length > 0) {
+    if (!selectedTopics.includes(record.topic)) {
+      return false;
+    }
+  } else if (selectedTopic && selectedTopic !== "all" && record.topic !== selectedTopic) {
     return false;
   }
 
-  // 3. Country Filter
-  if (selectedCountry && selectedCountry !== "all" && record.country !== selectedCountry) {
+  // 3. Country / Region Filter (supports multi-select array OR legacy single string)
+  if (selectedCountries && selectedCountries.length > 0) {
+    if (!selectedCountries.includes(record.country)) {
+      return false;
+    }
+  } else if (selectedCountry && selectedCountry !== "all" && record.country !== selectedCountry) {
     return false;
+  }
+
+  // 3b. Listen Directory Membership Filter
+  if (inListenFilter !== null && inListenFilter !== undefined && listenChannelSet) {
+    const isSaved = listenChannelSet.has(record.channel.toLowerCase());
+    if (inListenFilter && !isSaved) return false;
+    if (!inListenFilter && isSaved) return false;
   }
 
   // 4. Domestic Affairs Filter
@@ -130,13 +153,13 @@ export function matchesCompactFilter(
 
   // 5. Read Value Filter
   if (readValuePreset === "critical") {
-    if (!record.hasReadValue || (record.readValueScore ?? 0) < 2.2) return false;
+    if (!record.hasReadValue || (record.readValueScore ?? 0) < 2.25) return false;
   } else if (readValuePreset === "substantive") {
-    if (!record.hasReadValue || (record.readValueScore ?? 0) < 1.5) return false;
+    if (!record.hasReadValue || (record.readValueScore ?? 0) < 1.5 || (record.readValueScore ?? 0) >= 2.25) return false;
   } else if (readValuePreset === "background") {
-    if (!record.hasReadValue || (record.readValueScore ?? 0) < 0.8) return false;
+    if (!record.hasReadValue || (record.readValueScore ?? 0) < 0.75 || (record.readValueScore ?? 0) >= 1.5) return false;
   } else if (readValuePreset === "low") {
-    if (!record.hasReadValue || (record.readValueScore ?? 0) >= 0.8) return false;
+    if (!record.hasReadValue || (record.readValueScore ?? 0) >= 0.75) return false;
   } else if (readValuePreset === "hasReadValue") {
     if (!record.hasReadValue) return false;
   } else if (readValuePreset === "legacyOnly") {

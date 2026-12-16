@@ -43,20 +43,39 @@ interface Rect {
   h: number;
 }
 
-const props = defineProps<{
-  topicCounts: Record<string, number>;
-  countryCounts: Record<string, number>;
-  selectedTopic: string;
-  selectedCountry: string;
-  totalChannels: number;
-  topicConfig: Record<string, { label: string; color: string; bg: string; border: string }>;
-  countryConfig: Record<string, { label: string; flag: string; isNew?: boolean }>;
-}>();
+const props = withDefaults(
+  defineProps<{
+    topicCounts: Record<string, number>;
+    countryCounts: Record<string, number>;
+    selectedTopics: string[];
+    selectedCountries: string[];
+    totalChannels: number;
+    topicConfig: Record<string, { label: string; color: string; bg: string; border: string }>;
+    countryConfig: Record<string, { label: string; flag: string; isNew?: boolean }>;
+    showSecondaryToggles?: boolean;
+    includeSecondaryTopic?: boolean;
+    includeSecondaryCountry?: boolean;
+  }>(),
+  {
+    showSecondaryToggles: false,
+    includeSecondaryTopic: false,
+    includeSecondaryCountry: false,
+  }
+);
 
 const emit = defineEmits<{
-  (e: "update:selectedTopic", topic: string): void;
-  (e: "update:selectedCountry", country: string): void;
+  (e: "toggle-topic", topic: string): void;
+  (e: "toggle-country", country: string): void;
+  (e: "clear-topics"): void;
+  (e: "clear-countries"): void;
+  (e: "update:includeSecondaryTopic", value: boolean): void;
+  (e: "update:includeSecondaryCountry", value: boolean): void;
 }>();
+
+const isTopicSelected = (key: string): boolean => props.selectedTopics.includes(key);
+const isCountrySelected = (key: string): boolean => props.selectedCountries.includes(key);
+const hasSelectedTopics = computed(() => props.selectedTopics.length > 0);
+const hasSelectedCountries = computed(() => props.selectedCountries.length > 0);
 
 const { t } = useI18n();
 
@@ -316,22 +335,14 @@ const countryTreemapNodes = computed(() => {
   return computeSquarifiedNodes(countryItems.value, countryWidth.value, countryHeight.value);
 });
 
-// Toggle Topic Selection
+// Toggle Topic Multi-Selection
 const handleTopicClick = (key: string) => {
-  if (props.selectedTopic === key) {
-    emit("update:selectedTopic", "all");
-  } else {
-    emit("update:selectedTopic", key);
-  }
+  emit("toggle-topic", key);
 };
 
-// Toggle Country Selection
+// Toggle Country Multi-Selection
 const handleCountryClick = (key: string) => {
-  if (props.selectedCountry === key) {
-    emit("update:selectedCountry", "all");
-  } else {
-    emit("update:selectedCountry", key);
-  }
+  emit("toggle-country", key);
 };
 
 // Resize observers
@@ -380,32 +391,49 @@ onUnmounted(() => {
     <div class="space-y-2">
       <!-- Section Header with Title & All-Topics Reset Anchor -->
       <div class="flex items-center justify-between flex-wrap gap-2 px-0.5">
-        <div class="flex items-center gap-2">
-          <span class="text-[10px] font-black uppercase tracking-wider text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5">
+        <div class="flex items-center gap-2 flex-wrap">
+          <span class="text-[11px] font-bold text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5">
             <Layers class="w-3.5 h-3.5 text-indigo-500" />
             <span>{{ t('types.topicDistribution') }}</span>
           </span>
-          <span class="text-[11px] font-mono text-gray-400 dark:text-gray-500">
-            {{ topicTreemapNodes.length }} {{ t('types.categories') || 'categories' }}
+          <span class="text-[11px] font-mono tabular-nums text-gray-400 dark:text-gray-500">
+            · {{ topicTreemapNodes.length }} {{ t('types.categories') || 'categories' }}
+          </span>
+          <span class="text-[11px] text-gray-400 dark:text-gray-500 hidden sm:inline">
+            · {{ t('types.directory.multiSelectHint') }}
           </span>
         </div>
 
-        <!-- All Topics Reset / Current Active Filter Indicator -->
-        <div class="flex items-center gap-1.5">
+        <!-- All Topics Reset / Secondary Match Toggle -->
+        <div class="flex items-center gap-2 flex-wrap">
+          <label
+            v-if="showSecondaryToggles && hasSelectedTopics"
+            class="inline-flex items-center gap-1.5 text-[11px] font-medium text-gray-600 dark:text-gray-300 cursor-pointer select-none"
+          >
+            <input
+              type="checkbox"
+              :checked="includeSecondaryTopic"
+              @change="emit('update:includeSecondaryTopic', ($event.target as HTMLInputElement).checked)"
+              class="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+            />
+            <span>{{ t('types.directory.includeSecondaryTopic') }}</span>
+          </label>
           <button
-            @click="emit('update:selectedTopic', 'all')"
+            @click="emit('clear-topics')"
             :class="[
-              'px-2.5 py-1 rounded-lg text-xs font-bold transition flex items-center gap-1.5 cursor-pointer',
-              selectedTopic === 'all'
+              'px-2.5 py-1 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer',
+              !hasSelectedTopics
                 ? 'bg-indigo-600 text-white shadow-xs'
-                : 'bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300 border border-gray-200/80 dark:border-gray-700'
+                : 'bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 border border-gray-200/80 dark:border-gray-700'
             ]"
             :title="t('types.allTopics')"
           >
-            <span>{{ t('types.allTopics') }}</span>
+            <span>
+              {{ hasSelectedTopics ? t('types.directory.clearSelectedCount', { count: selectedTopics.length }) : t('types.allTopics') }}
+            </span>
             <span
-              class="text-[10px] px-1.5 py-0.2 rounded-full font-mono"
-              :class="selectedTopic === 'all' ? 'bg-white/20' : 'bg-black/5 dark:bg-white/10'"
+              v-if="!hasSelectedTopics"
+              class="text-[10.5px] font-mono tabular-nums opacity-85"
             >
               {{ totalChannels.toLocaleString() }}
             </span>
@@ -433,10 +461,10 @@ onUnmounted(() => {
           }"
           :class="[
             'absolute m-0.5 rounded-lg border transition-all duration-150 flex flex-col justify-between text-left cursor-pointer overflow-hidden group select-none',
-            selectedTopic === node.key
+            isTopicSelected(node.key)
               ? 'bg-indigo-600 text-white border-indigo-700 shadow-md ring-2 ring-indigo-500 ring-offset-1 dark:ring-offset-gray-900 z-10'
-              : selectedTopic !== 'all'
-                ? `${node.meta.bg} ${node.meta.color} ${node.meta.border} opacity-50 hover:opacity-100 hover:scale-[1.01] hover:z-20`
+              : hasSelectedTopics
+                ? `${node.meta.bg} ${node.meta.color} ${node.meta.border} opacity-45 hover:opacity-100 hover:scale-[1.01] hover:z-20`
                 : `${node.meta.bg} ${node.meta.color} ${node.meta.border} hover:scale-[1.01] hover:shadow-sm hover:z-20`
           ]"
           :title="`${node.label}: ${node.count.toLocaleString()} channels (${node.sharePercent}%)`"
@@ -447,16 +475,16 @@ onUnmounted(() => {
               <span class="text-xs shrink-0 leading-none">{{ node.meta.icon }}</span>
               <span
                 class="text-[10px] font-bold truncate leading-tight"
-                :class="selectedTopic === node.key ? 'text-white' : 'text-gray-900 dark:text-gray-100'"
+                :class="isTopicSelected(node.key) ? 'text-white' : 'text-gray-900 dark:text-gray-100'"
               >
                 {{ node.label }}
               </span>
-              <CheckCircle2 v-if="selectedTopic === node.key" class="w-2.5 h-2.5 text-white shrink-0" />
+              <CheckCircle2 v-if="isTopicSelected(node.key)" class="w-2.5 h-2.5 text-white shrink-0" />
             </div>
             <div class="flex items-baseline justify-between gap-1 text-[10px] font-mono leading-none">
               <span
                 class="font-semibold tabular-nums truncate"
-                :class="selectedTopic === node.key ? 'text-white/90' : 'text-gray-700 dark:text-gray-300'"
+                :class="isTopicSelected(node.key) ? 'text-white/90' : 'text-gray-700 dark:text-gray-300'"
               >
                 {{ node.count.toLocaleString() }}
               </span>
@@ -472,7 +500,7 @@ onUnmounted(() => {
                 <span class="text-sm shrink-0 leading-none">{{ node.meta.icon }}</span>
                 <span
                   class="font-bold text-xs truncate leading-snug"
-                  :class="selectedTopic === node.key ? 'text-white' : 'text-gray-900 dark:text-gray-100'"
+                  :class="isTopicSelected(node.key) ? 'text-white' : 'text-gray-900 dark:text-gray-100'"
                 >
                   {{ node.label }}
                 </span>
@@ -480,25 +508,25 @@ onUnmounted(() => {
 
               <!-- Active Checkmark Indicator -->
               <CheckCircle2
-                v-if="selectedTopic === node.key"
+                v-if="isTopicSelected(node.key)"
                 class="w-3.5 h-3.5 text-white shrink-0 mt-0.5"
               />
             </div>
 
-            <!-- Bottom Row: Count + Percentage Share Badge -->
+            <!-- Bottom Row: Count + Percentage Share -->
             <div class="p-2 pt-0 flex items-baseline justify-between gap-1.5 w-full min-w-0">
               <span
                 class="font-mono text-xs font-semibold tabular-nums truncate"
-                :class="selectedTopic === node.key ? 'text-white/90' : 'text-gray-700 dark:text-gray-300'"
+                :class="isTopicSelected(node.key) ? 'text-white/90' : 'text-gray-700 dark:text-gray-300'"
               >
                 {{ node.count.toLocaleString() }}
               </span>
 
               <span
-                class="text-[10px] font-mono px-1 py-0.2 rounded font-medium shrink-0"
-                :class="selectedTopic === node.key
-                  ? 'bg-white/20 text-white'
-                  : 'bg-black/5 dark:bg-white/10 text-gray-500 dark:text-gray-400'"
+                class="text-[10px] font-mono tabular-nums font-medium shrink-0"
+                :class="isTopicSelected(node.key)
+                  ? 'text-white/85'
+                  : 'text-gray-500 dark:text-gray-400'"
               >
                 {{ node.sharePercent }}%
               </span>
@@ -512,32 +540,49 @@ onUnmounted(() => {
     <div class="space-y-2 pt-1 border-t border-gray-100 dark:border-gray-700/60">
       <!-- Section Header with Title & All-Countries Reset Anchor -->
       <div class="flex items-center justify-between flex-wrap gap-2 px-0.5">
-        <div class="flex items-center gap-2">
-          <span class="text-[10px] font-black uppercase tracking-wider text-cyan-700 dark:text-cyan-300 flex items-center gap-1.5">
+        <div class="flex items-center gap-2 flex-wrap">
+          <span class="text-[11px] font-bold text-cyan-700 dark:text-cyan-300 flex items-center gap-1.5">
             <Globe2 class="w-3.5 h-3.5 text-cyan-500" />
             <span>{{ t('types.regionDistribution') }}</span>
           </span>
-          <span class="text-[11px] font-mono text-gray-400 dark:text-gray-500">
-            {{ countryTreemapNodes.length }} {{ t('types.regions') || 'spheres' }}
+          <span class="text-[11px] font-mono tabular-nums text-gray-400 dark:text-gray-500">
+            · {{ countryTreemapNodes.length }} {{ t('types.regions') || 'regions' }}
+          </span>
+          <span class="text-[11px] text-gray-400 dark:text-gray-500 hidden sm:inline">
+            · {{ t('types.directory.multiSelectHint') }}
           </span>
         </div>
 
-        <!-- All Regions Reset / Current Active Filter Indicator -->
-        <div class="flex items-center gap-1.5">
+        <!-- All Regions Reset / Secondary Match Toggle -->
+        <div class="flex items-center gap-2 flex-wrap">
+          <label
+            v-if="showSecondaryToggles && hasSelectedCountries"
+            class="inline-flex items-center gap-1.5 text-[11px] font-medium text-gray-600 dark:text-gray-300 cursor-pointer select-none"
+          >
+            <input
+              type="checkbox"
+              :checked="includeSecondaryCountry"
+              @change="emit('update:includeSecondaryCountry', ($event.target as HTMLInputElement).checked)"
+              class="rounded border-gray-300 text-cyan-600 focus:ring-cyan-500 cursor-pointer"
+            />
+            <span>{{ t('types.directory.includeSecondaryRegion') }}</span>
+          </label>
           <button
-            @click="emit('update:selectedCountry', 'all')"
+            @click="emit('clear-countries')"
             :class="[
-              'px-2.5 py-1 rounded-lg text-xs font-bold transition flex items-center gap-1.5 cursor-pointer',
-              selectedCountry === 'all'
+              'px-2.5 py-1 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer',
+              !hasSelectedCountries
                 ? 'bg-cyan-600 text-white shadow-xs'
-                : 'bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-300 border border-gray-200/80 dark:border-gray-700'
+                : 'bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 border border-gray-200/80 dark:border-gray-700'
             ]"
             :title="t('types.allCountries')"
           >
-            <span>{{ t('types.allCountries') }}</span>
+            <span>
+              {{ hasSelectedCountries ? t('types.directory.clearSelectedCount', { count: selectedCountries.length }) : t('types.allCountries') }}
+            </span>
             <span
-              class="text-[10px] px-1.5 py-0.2 rounded-full font-mono"
-              :class="selectedCountry === 'all' ? 'bg-white/20' : 'bg-black/5 dark:bg-white/10'"
+              v-if="!hasSelectedCountries"
+              class="text-[10.5px] font-mono tabular-nums opacity-85"
             >
               {{ totalChannels.toLocaleString() }}
             </span>
@@ -565,10 +610,10 @@ onUnmounted(() => {
           }"
           :class="[
             'absolute m-0.5 rounded-lg border transition-all duration-150 flex flex-col justify-between text-left cursor-pointer overflow-hidden group select-none',
-            selectedCountry === node.key
+            isCountrySelected(node.key)
               ? 'bg-cyan-600 text-white border-cyan-700 shadow-md ring-2 ring-cyan-500 ring-offset-1 dark:ring-offset-gray-900 z-10'
-              : selectedCountry !== 'all'
-                ? 'bg-white/90 dark:bg-gray-800/90 text-gray-700 dark:text-gray-300 border-gray-200 dark:border-gray-700/80 opacity-50 hover:opacity-100 hover:scale-[1.01] hover:z-20'
+              : hasSelectedCountries
+                ? 'bg-white/90 dark:bg-gray-800/90 text-gray-700 dark:text-gray-300 border-gray-200 dark:border-gray-700/80 opacity-45 hover:opacity-100 hover:scale-[1.01] hover:z-20'
                 : node.meta.isNew
                   ? 'bg-cyan-50/90 dark:bg-cyan-950/40 text-cyan-900 dark:text-cyan-200 border-cyan-200 dark:border-cyan-800/70 hover:scale-[1.01] hover:shadow-sm hover:z-20'
                   : 'bg-white/90 dark:bg-gray-800/90 text-gray-800 dark:text-gray-200 border-gray-200 dark:border-gray-700 hover:scale-[1.01] hover:shadow-sm hover:z-20'
@@ -581,16 +626,16 @@ onUnmounted(() => {
               <span class="text-xs shrink-0 leading-none">{{ node.meta.flag }}</span>
               <span
                 class="text-[10px] font-bold truncate leading-tight"
-                :class="selectedCountry === node.key ? 'text-white' : 'text-gray-900 dark:text-gray-100'"
+                :class="isCountrySelected(node.key) ? 'text-white' : 'text-gray-900 dark:text-gray-100'"
               >
                 {{ node.label }}
               </span>
-              <CheckCircle2 v-if="selectedCountry === node.key" class="w-2.5 h-2.5 text-white shrink-0" />
+              <CheckCircle2 v-if="isCountrySelected(node.key)" class="w-2.5 h-2.5 text-white shrink-0" />
             </div>
             <div class="flex items-baseline justify-between gap-1 text-[10px] font-mono leading-none">
               <span
                 class="font-semibold tabular-nums truncate"
-                :class="selectedCountry === node.key ? 'text-white/90' : 'text-gray-700 dark:text-gray-300'"
+                :class="isCountrySelected(node.key) ? 'text-white/90' : 'text-gray-700 dark:text-gray-300'"
               >
                 {{ node.count.toLocaleString() }}
               </span>
@@ -600,49 +645,40 @@ onUnmounted(() => {
 
           <!-- Standard mode for medium/large rectangles -->
           <template v-else>
-            <!-- Top Row: Flag + Label + Badges -->
+            <!-- Top Row: Flag + Label + Active Checkmark -->
             <div class="p-2 pb-0 flex items-start justify-between gap-1 w-full min-w-0">
               <div class="flex items-center gap-1.5 min-w-0">
                 <span class="text-sm shrink-0 leading-none">{{ node.meta.flag }}</span>
                 <span
                   class="font-bold text-xs truncate leading-snug"
-                  :class="selectedCountry === node.key ? 'text-white' : 'text-gray-900 dark:text-gray-100'"
+                  :class="isCountrySelected(node.key) ? 'text-white' : 'text-gray-900 dark:text-gray-100'"
                 >
                   {{ node.label }}
                 </span>
               </div>
 
               <div class="flex items-center gap-1 shrink-0">
-                <!-- New Region Badge -->
-                <span
-                  v-if="node.meta.isNew && selectedCountry !== node.key"
-                  class="text-[9px] uppercase px-1 py-0.2 rounded font-extrabold bg-amber-400/20 text-amber-700 dark:text-amber-300 border border-amber-300/40"
-                >
-                  {{ t('types.newBadge') }}
-                </span>
-
-                <!-- Active Checkmark Indicator -->
                 <CheckCircle2
-                  v-if="selectedCountry === node.key"
+                  v-if="isCountrySelected(node.key)"
                   class="w-3.5 h-3.5 text-white shrink-0 mt-0.5"
                 />
               </div>
             </div>
 
-            <!-- Bottom Row: Count + Percentage Share Badge -->
+            <!-- Bottom Row: Count + Percentage Share -->
             <div class="p-2 pt-0 flex items-baseline justify-between gap-1.5 w-full min-w-0">
               <span
                 class="font-mono text-xs font-semibold tabular-nums truncate"
-                :class="selectedCountry === node.key ? 'text-white/90' : 'text-gray-700 dark:text-gray-300'"
+                :class="isCountrySelected(node.key) ? 'text-white/90' : 'text-gray-700 dark:text-gray-300'"
               >
                 {{ node.count.toLocaleString() }}
               </span>
 
               <span
-                class="text-[10px] font-mono px-1 py-0.2 rounded font-medium shrink-0"
-                :class="selectedCountry === node.key
-                  ? 'bg-white/20 text-white'
-                  : 'bg-black/5 dark:bg-white/10 text-gray-500 dark:text-gray-400'"
+                class="text-[10px] font-mono tabular-nums font-medium shrink-0"
+                :class="isCountrySelected(node.key)
+                  ? 'text-white/85'
+                  : 'text-gray-500 dark:text-gray-400'"
               >
                 {{ node.sharePercent }}%
               </span>
