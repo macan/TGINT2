@@ -131,7 +131,7 @@ watch(
 
 // Re-hydrate from shared in-memory cache whenever remote topics snapshot refreshes
 watch(
-  () => [props.topics, props.isRemote, props.remoteHeatmap] as const,
+  [() => props.topics, () => props.isRemote, () => props.remoteHeatmap],
   ([topics, isRemote]) => {
     if (hoverFetchTimer) {
       clearTimeout(hoverFetchTimer);
@@ -213,8 +213,6 @@ const activeTooltip = computed(() => {
   return {
     row,
     cell,
-    x: tooltipPos.value.x,
-    y: tooltipPos.value.y,
     isLoadingPosts: fetchState === 'loading',
     hasFetchedPosts: fetchState === 'loaded' || Boolean(row.topic.remotePostsLoaded),
     hasFetchError: fetchState === 'error',
@@ -237,28 +235,30 @@ function positionTooltipFromRect(rect: DOMRect, measuredHeight = 250) {
   if (y + measuredHeight > vh - pad) {
     y = Math.max(pad, vh - measuredHeight - pad);
   }
-  return { x, y };
+  return { x: Math.round(x), y: Math.round(y) };
 }
 
 function repositionActiveTooltip() {
   if (!hoveredCellRect.value) return;
   const measuredHeight = tooltipElRef.value?.offsetHeight || 250;
-  tooltipPos.value = positionTooltipFromRect(hoveredCellRect.value, measuredHeight);
+  const next = positionTooltipFromRect(hoveredCellRect.value, measuredHeight);
+  if (next.x !== tooltipPos.value.x || next.y !== tooltipPos.value.y) {
+    tooltipPos.value = next;
+  }
 }
 
-watch(
-  () => [
-    activeTooltip.value?.row.topicId,
-    activeTooltip.value?.cell.bucketIndex,
-    activeTooltip.value?.cell.samplePosts.length,
-    activeTooltip.value?.isLoadingPosts,
-  ],
-  async () => {
-    if (!hoveredCellRect.value) return;
-    await nextTick();
+const tooltipLayoutKey = computed(() => {
+  const tip = activeTooltip.value;
+  if (!tip) return '';
+  return `${tip.row.topicId}:${tip.cell.bucketIndex}:${tip.cell.samplePosts.length}:${tip.isLoadingPosts ? 1 : 0}`;
+});
+
+watch(tooltipLayoutKey, (nextKey) => {
+  if (!nextKey || !hoveredCellRect.value) return;
+  void nextTick(() => {
     repositionActiveTooltip();
-  }
-);
+  });
+});
 
 async function ensureRemoteBucketPostsLoaded(
   topic: HotTopicCluster,
@@ -857,7 +857,7 @@ function formatPeakMetricLabel(): string {
         v-if="activeTooltip"
         ref="tooltipElRef"
         class="fixed z-[120] w-[368px] max-w-[calc(100vw-24px)] pointer-events-none rounded-2xl bg-gray-950/96 dark:bg-gray-900/98 text-white border border-gray-800 shadow-2xl p-3.5 text-xs space-y-2.5"
-        :style="{ left: `${activeTooltip.x}px`, top: `${activeTooltip.y}px` }"
+        :style="{ left: `${tooltipPos.x}px`, top: `${tooltipPos.y}px` }"
         role="tooltip"
       >
         <div class="space-y-0.5">
