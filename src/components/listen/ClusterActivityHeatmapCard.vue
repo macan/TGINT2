@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue';
+import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue';
 import {
   Flame,
   Eye,
@@ -9,9 +9,11 @@ import {
   ChevronUp,
   Clock,
   Grid2x2,
+  Loader2,
 } from 'lucide-vue-next';
 import { useI18n } from '../../i18n';
 import type {
+  HotPostItem,
   HotTopicCluster,
   HotsDateRange,
   HotsRemoteHeatmapMeta,
@@ -23,6 +25,13 @@ import {
   type HeatmapMetric,
   type HeatmapWindowMode,
 } from '../../utils/clusterHeatmapData';
+import {
+  type RemoteHotsTimescale,
+  fetchRemoteTopicBucketPostsCached,
+  getCachedRemoteTopicBucketPosts,
+  getCachedRemoteTopicPosts,
+  mapDateRangeToRemoteTimescale,
+} from '../../utils/remoteHotsClient';
 
 const props = withDefaults(
   defineProps<{
@@ -62,10 +71,48 @@ onMounted(() => {
   }, 60_000);
 });
 
+// Cached topic/bucket posts in Remote mode (bucket fallback only needed when activity.top_posts is absent)
+const loadedTopicPosts = ref<Record<string, HotPostItem[]>>({});
+const loadedBucketPosts = ref<Record<string, HotPostItem[]>>({});
+const bucketFetchStatus = ref<Record<string, 'loading' | 'loaded' | 'error'>>({});
+let hoverFetchTimer: ReturnType<typeof setTimeout> | null = null;
+let hoverSessionToken = 0;
+
+function resolveRemoteTimescale(topic: HotTopicCluster): RemoteHotsTimescale {
+  const ts = topic.remoteTimescale;
+  if (ts === 'today' || ts === 'yesterday' || ts === '3d' || ts === '7d' || ts === '30d') {
+    return ts;
+  }
+  return mapDateRangeToRemoteTimescale(props.dateRange);
+}
+
+function hydrateCachedRemoteTopics(topics: HotTopicCluster[]) {
+  if (!props.isRemote || !Array.isArray(topics) || topics.length === 0) return;
+  const nextPosts: Record<string, HotPostItem[]> = {};
+  for (const topic of topics) {
+    if (topic.remoteClusterId == null) continue;
+    const cached = getCachedRemoteTopicPosts(
+      resolveRemoteTimescale(topic),
+      topic.remoteClusterId,
+      topic.remoteRunId
+    );
+    if (cached && cached.posts.length > 0) {
+      nextPosts[topic.id] = cached.posts;
+    }
+  }
+  loadedTopicPosts.value = nextPosts;
+  loadedBucketPosts.value = {};
+  bucketFetchStatus.value = {};
+}
+
 onUnmounted(() => {
   if (currentTimeTimer) {
     clearInterval(currentTimeTimer);
     currentTimeTimer = null;
+  }
+  if (hoverFetchTimer) {
+    clearTimeout(hoverFetchTimer);
+    hoverFetchTimer = null;
   }
 });
 
@@ -80,6 +127,26 @@ watch(
       windowMode.value = 'range';
     }
   }
+);
+
+// Re-hydrate from shared in-memory cache whenever remote topics snapshot refreshes
+watch(
+  () => [props.topics, props.isRemote, props.remoteHeatmap] as const,
+  ([topics, isRemote]) => {
+    if (hoverFetchTimer) {
+      clearTimeout(hoverFetchTimer);
+      hoverFetchTimer = null;
+    }
+    hoverSessionToken++;
+    if (isRemote) {
+      hydrateCachedRemoteTopics(topics || []);
+    } else {
+      loadedTopicPosts.value = {};
+      loadedBucketPosts.value = {};
+      bucketFetchStatus.value = {};
+    }
+  },
+  { immediate: true }
 );
 
 const hasPrecomputedRemoteHeatmap = computed(() =>
@@ -102,6 +169,8 @@ const matrix = computed(() => {
     maxClusters: maxClusters.value,
     now: new Date(currentTimeTick.value),
     remoteHeatmap: props.remoteHeatmap,
+    extraTopicPosts: props.isRemote ? loadedTopicPosts.value : undefined,
+    extraBucketPosts: props.isRemote ? loadedBucketPosts.value : undefined,
   });
 });
 
@@ -124,19 +193,36 @@ const activeRangeButtonLabel = computed(() => {
   }
 });
 
-// Interactive hover & focus tooltip state
+// Interactive hover & focus tooltip state (reactive to live matrix updates!)
 const hoveredRowId = ref<string | null>(null);
 const hoveredColIdx = ref<number | null>(null);
-const activeTooltip = ref<{
-  row: HeatmapClusterRow;
-  cell: HeatmapCell;
-  x: number;
-  y: number;
-} | null>(null);
+const hoveredCellRect = ref<DOMRect | null>(null);
+const tooltipElRef = ref<HTMLElement | null>(null);
+const tooltipPos = ref<{ x: number; y: number }>({ x: 0, y: 0 });
 
-function positionTooltipFromRect(rect: DOMRect) {
-  const tooltipWidth = 300;
-  const tooltipHeight = 200;
+const activeTooltip = computed(() => {
+  if (!hoveredRowId.value || hoveredColIdx.value == null || !hoveredCellRect.value) {
+    return null;
+  }
+  const row = matrix.value.rows.find((r) => r.topicId === hoveredRowId.value);
+  if (!row) return null;
+  const cell = row.cells[hoveredColIdx.value];
+  if (!cell) return null;
+  const bucketKey = `${row.topicId}:${cell.bucketIndex}`;
+  const fetchState = bucketFetchStatus.value[bucketKey];
+  return {
+    row,
+    cell,
+    x: tooltipPos.value.x,
+    y: tooltipPos.value.y,
+    isLoadingPosts: fetchState === 'loading',
+    hasFetchedPosts: fetchState === 'loaded' || Boolean(row.topic.remotePostsLoaded),
+    hasFetchError: fetchState === 'error',
+  };
+});
+
+function positionTooltipFromRect(rect: DOMRect, measuredHeight = 250) {
+  const tooltipWidth = 368;
   const pad = 12;
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
   const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
@@ -144,11 +230,83 @@ function positionTooltipFromRect(rect: DOMRect) {
   let x = rect.left + rect.width / 2 - tooltipWidth / 2;
   x = Math.max(pad, Math.min(vw - tooltipWidth - pad, x));
 
-  let y = rect.top - tooltipHeight - 10;
+  let y = rect.top - measuredHeight - 10;
   if (y < pad) {
-    y = Math.min(vh - tooltipHeight - pad, rect.bottom + 10);
+    y = rect.bottom + 10;
+  }
+  if (y + measuredHeight > vh - pad) {
+    y = Math.max(pad, vh - measuredHeight - pad);
   }
   return { x, y };
+}
+
+function repositionActiveTooltip() {
+  if (!hoveredCellRect.value) return;
+  const measuredHeight = tooltipElRef.value?.offsetHeight || 250;
+  tooltipPos.value = positionTooltipFromRect(hoveredCellRect.value, measuredHeight);
+}
+
+watch(
+  () => [
+    activeTooltip.value?.row.topicId,
+    activeTooltip.value?.cell.bucketIndex,
+    activeTooltip.value?.cell.samplePosts.length,
+    activeTooltip.value?.isLoadingPosts,
+  ],
+  async () => {
+    if (!hoveredCellRect.value) return;
+    await nextTick();
+    repositionActiveTooltip();
+  }
+);
+
+async function ensureRemoteBucketPostsLoaded(
+  topic: HotTopicCluster,
+  bucketIndex: number,
+  bucketStartSec: number,
+  bucketEndSec: number,
+  sessionToken: number
+) {
+  if (!props.isRemote || topic.remoteClusterId == null) return;
+  const bucketKey = `${topic.id}:${bucketIndex}`;
+  const status = bucketFetchStatus.value[bucketKey];
+  if (status === 'loading' || status === 'loaded') return;
+
+  const timescale = resolveRemoteTimescale(topic);
+  const cached = getCachedRemoteTopicBucketPosts(
+    timescale,
+    topic.remoteClusterId,
+    bucketStartSec,
+    bucketEndSec,
+    topic.remoteRunId
+  );
+  if (cached) {
+    loadedBucketPosts.value = { ...loadedBucketPosts.value, [bucketKey]: cached.posts };
+    bucketFetchStatus.value = { ...bucketFetchStatus.value, [bucketKey]: 'loaded' };
+    return;
+  }
+
+  bucketFetchStatus.value = { ...bucketFetchStatus.value, [bucketKey]: 'loading' };
+  try {
+    const entry = await fetchRemoteTopicBucketPostsCached(
+      timescale,
+      topic.remoteClusterId,
+      bucketStartSec,
+      bucketEndSec,
+      {
+        runId: topic.remoteRunId,
+        sort: 'views',
+        limit: 3,
+      }
+    );
+    if (sessionToken !== hoverSessionToken) return;
+    loadedBucketPosts.value = { ...loadedBucketPosts.value, [bucketKey]: entry.posts };
+    bucketFetchStatus.value = { ...bucketFetchStatus.value, [bucketKey]: 'loaded' };
+  } catch (err) {
+    if (sessionToken !== hoverSessionToken) return;
+    console.warn('Failed to fetch lightweight remote bucket posts for heatmap tooltip:', err);
+    bucketFetchStatus.value = { ...bucketFetchStatus.value, [bucketKey]: 'error' };
+  }
 }
 
 function handleCellEnter(
@@ -160,18 +318,73 @@ function handleCellEnter(
   hoveredColIdx.value = cell.bucketIndex;
   const target = event.currentTarget as HTMLElement | null;
   if (!target) return;
-  const { x, y } = positionTooltipFromRect(target.getBoundingClientRect());
-  activeTooltip.value = { row, cell, x, y };
+  const rect = target.getBoundingClientRect();
+  hoveredCellRect.value = rect;
+  tooltipPos.value = positionTooltipFromRect(rect, tooltipElRef.value?.offsetHeight || 250);
+
+  if (hoverFetchTimer) {
+    clearTimeout(hoverFetchTimer);
+    hoverFetchTimer = null;
+  }
+
+  // Fallback only if server-precomputed activity.top_posts did not fully cover this active slot
+  const bucket = matrix.value.buckets[cell.bucketIndex];
+  if (
+    props.isRemote &&
+    cell.postCount > 0 &&
+    cell.isIncomplete &&
+    row.topic.remoteClusterId != null &&
+    bucket &&
+    bucket.startTs > 1e11 &&
+    bucket.endTs > bucket.startTs
+  ) {
+    const bucketKey = `${row.topicId}:${cell.bucketIndex}`;
+    const status = bucketFetchStatus.value[bucketKey];
+    if (status !== 'loaded' && status !== 'loading') {
+      const timescale = resolveRemoteTimescale(row.topic);
+      const bucketStartSec = Math.floor(bucket.startTs / 1000);
+      const bucketEndSec = Math.floor(bucket.endTs / 1000);
+      const cached = getCachedRemoteTopicBucketPosts(
+        timescale,
+        row.topic.remoteClusterId,
+        bucketStartSec,
+        bucketEndSec,
+        row.topic.remoteRunId
+      );
+      const token = hoverSessionToken;
+      if (cached) {
+        loadedBucketPosts.value = { ...loadedBucketPosts.value, [bucketKey]: cached.posts };
+        bucketFetchStatus.value = { ...bucketFetchStatus.value, [bucketKey]: 'loaded' };
+      } else {
+        hoverFetchTimer = setTimeout(() => {
+          hoverFetchTimer = null;
+          if (hoveredRowId.value === row.topicId && hoveredColIdx.value === cell.bucketIndex) {
+            void ensureRemoteBucketPostsLoaded(
+              row.topic,
+              cell.bucketIndex,
+              bucketStartSec,
+              bucketEndSec,
+              token
+            );
+          }
+        }, 90);
+      }
+    }
+  }
 }
 
 function handleCellLeave() {
+  if (hoverFetchTimer) {
+    clearTimeout(hoverFetchTimer);
+    hoverFetchTimer = null;
+  }
   hoveredRowId.value = null;
   hoveredColIdx.value = null;
-  activeTooltip.value = null;
+  hoveredCellRect.value = null;
 }
 
 function handleCellClick(row: HeatmapClusterRow) {
-  activeTooltip.value = null;
+  handleCellLeave();
   emit('inspect-topic', row.topic);
 }
 
@@ -642,7 +855,8 @@ function formatPeakMetricLabel(): string {
     <Teleport to="body">
       <div
         v-if="activeTooltip"
-        class="fixed z-[120] w-[300px] pointer-events-none rounded-2xl bg-gray-950/95 dark:bg-gray-900/98 text-white border border-gray-800 shadow-xl p-3.5 text-xs space-y-2"
+        ref="tooltipElRef"
+        class="fixed z-[120] w-[368px] max-w-[calc(100vw-24px)] pointer-events-none rounded-2xl bg-gray-950/96 dark:bg-gray-900/98 text-white border border-gray-800 shadow-2xl p-3.5 text-xs space-y-2.5"
         :style="{ left: `${activeTooltip.x}px`, top: `${activeTooltip.y}px` }"
         role="tooltip"
       >
@@ -676,19 +890,108 @@ function formatPeakMetricLabel(): string {
           </div>
         </div>
 
+        <!-- Real Summarized Posts in This Specific Time Slot (at most 3) -->
         <div
-          v-if="activeTooltip.cell.samplePosts.length > 0"
-          class="pt-2 border-t border-gray-800 space-y-1.5"
+          v-if="activeTooltip.cell.postCount > 0"
+          class="pt-2 border-t border-gray-800 space-y-2"
         >
+          <div class="flex items-center justify-between gap-2 text-[10px] font-mono tabular-nums">
+            <span class="text-gray-400 uppercase tracking-wider font-semibold">
+              {{ t('listen.hots.heatmapSlotPostsTitle') || 'Posts in this slot' }}
+            </span>
+            <span class="flex items-center gap-1.5 text-gray-400">
+              <Loader2
+                v-if="
+                  activeTooltip.isLoadingPosts ||
+                  (isRemote &&
+                    activeTooltip.cell.isIncomplete &&
+                    !activeTooltip.hasFetchedPosts &&
+                    !activeTooltip.hasFetchError &&
+                    activeTooltip.row.topic.remoteClusterId != null)
+                "
+                class="h-3 w-3 animate-spin text-teal-400 shrink-0"
+              />
+              <span v-if="activeTooltip.cell.samplePosts.length > 0">
+                {{ activeTooltip.cell.samplePosts.length }} / {{ activeTooltip.cell.postCount }}
+              </span>
+            </span>
+          </div>
+
+          <!-- Post Summaries List (up to 3) -->
           <div
-            v-for="sp in activeTooltip.cell.samplePosts.slice(0, 2)"
-            :key="sp.id"
-            class="text-[11px] leading-snug text-gray-300"
+            v-if="activeTooltip.cell.samplePosts.length > 0"
+            class="space-y-2"
           >
-            <span class="font-semibold text-teal-300">{{ sp.channelName }}:</span>
-            <span class="ml-1 line-clamp-2">{{ sp.snippet }}</span>
+            <div
+              v-for="sp in activeTooltip.cell.samplePosts.slice(0, 3)"
+              :key="sp.id"
+              class="space-y-0.5 border-l-2 border-teal-500/50 pl-2"
+            >
+              <div class="flex items-center justify-between gap-2 text-[10px] leading-none">
+                <span class="font-semibold text-teal-300 truncate">{{ sp.channelName }}</span>
+                <span class="flex items-center gap-1.5 font-mono tabular-nums text-gray-400 shrink-0">
+                  <span v-if="sp.timeLabel">{{ sp.timeLabel }}</span>
+                  <span v-if="sp.views > 0" class="text-amber-300/90">{{ formatCompact(sp.views) }}</span>
+                  <span
+                    v-if="sp.reactionsCount && sp.reactionsCount > 0"
+                    class="text-rose-300/85"
+                  >♥{{ formatCompact(sp.reactionsCount) }}</span>
+                </span>
+              </div>
+              <p class="text-[11px] leading-snug text-gray-100 line-clamp-2">
+                {{ sp.snippet }}
+              </p>
+            </div>
+          </div>
+
+          <!-- Loading Skeleton when fallback bucket fetch is in flight -->
+          <div
+            v-else-if="
+              activeTooltip.isLoadingPosts ||
+              (isRemote &&
+                activeTooltip.cell.isIncomplete &&
+                !activeTooltip.hasFetchedPosts &&
+                !activeTooltip.hasFetchError &&
+                activeTooltip.row.topic.remoteClusterId != null)
+            "
+            class="space-y-1.5 py-0.5 animate-pulse"
+          >
+            <div class="flex items-center gap-1.5 text-[11px] text-teal-300/90">
+              <span>{{ t('listen.hots.heatmapSlotPostsLoading') || 'Loading posts for this time slot…' }}</span>
+            </div>
+            <div class="h-2.5 w-4/5 rounded bg-gray-800"></div>
+            <div class="h-2.5 w-3/5 rounded bg-gray-800/80"></div>
+          </div>
+
+          <!-- +N more cue when slot has > 3 posts -->
+          <div
+            v-if="
+              !activeTooltip.cell.isIncomplete &&
+              activeTooltip.cell.postCount > activeTooltip.cell.samplePosts.length
+            "
+            class="text-[10px] font-mono tabular-nums text-gray-400 pt-0.5"
+          >
+            +{{ activeTooltip.cell.postCount - activeTooltip.cell.samplePosts.length }}
+            {{ t('listen.hots.heatmapSlotMorePosts') || 'more in this slot · Click to inspect cluster' }}
+          </div>
+
+          <!-- Transparent partial/unavailable coverage notice only if fallback fetch still returned fewer posts -->
+          <div
+            v-if="
+              !activeTooltip.isLoadingPosts &&
+              activeTooltip.cell.isIncomplete &&
+              (activeTooltip.hasFetchedPosts || activeTooltip.hasFetchError)
+            "
+            class="text-[10px] leading-snug text-amber-300/85 pt-0.5"
+          >
+            {{
+              activeTooltip.hasFetchError
+                ? (t('listen.hots.heatmapSlotPostsError') || 'Could not load full posts for this slot · Click to inspect cluster')
+                : (t('listen.hots.heatmapSlotPostsPartial') || 'Some posts in this slot were not returned by the remote endpoint.')
+            }}
           </div>
         </div>
+
         <div v-else class="pt-1.5 border-t border-gray-800 text-[11px] text-gray-400">
           {{ t('listen.hots.heatmapNoSlotActivity') || 'No posts in this time slot · Click to inspect cluster' }}
         </div>

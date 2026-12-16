@@ -77,6 +77,7 @@ import {
   fetchRemoteHotsStatus,
   fetchRemoteTopicPosts,
   mapDateRangeToRemoteTimescale,
+  seedRemoteTopicPostsCache,
   transformRemoteHotsToAnalysisResult,
   transformRemoteTopicPostsToHotPosts,
   triggerRemoteHotsRecompute
@@ -929,6 +930,14 @@ async function loadRemoteTopicPosts(topic: HotTopicCluster) {
     if (controller.signal.aborted || inspectedTopic.value?.id !== targetTopicId) return;
 
     const fullPosts = transformRemoteTopicPostsToHotPosts(res);
+    if (fullPosts.length > 0) {
+      seedRemoteTopicPostsCache(timescale, topic.remoteClusterId, fullPosts, {
+        runId: topic.remoteRunId,
+        returnedCount:
+          typeof res.returned_count === "number" ? res.returned_count : fullPosts.length,
+        expectedCount: Math.max(topic.postCount, fullPosts.length)
+      });
+    }
     if (fullPosts.length > 0 && inspectedTopic.value?.id === targetTopicId) {
       inspectedTopic.value = {
         ...inspectedTopic.value,

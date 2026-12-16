@@ -1,14 +1,12 @@
 /**
  * Standalone Remote Hots Computing Service Client & Data Transformer
  *
- * Connects to https://tg-hots-mc.gogingko.net (via same-origin /api/remote-hots proxy
- * when an API backend is available, avoiding browser CORS blocks).
+ * Connects directly to https://tg-hots-mc.gogingko.net/api.
  *
  * IMPORTANT: Remote computed clusters are NEVER persisted into local IndexedDB or localStorage.
  */
 
 import { format } from 'date-fns';
-import { probeApiBackend } from './apiCapabilities';
 import {
   type ClusterTag,
   type HotChannelItem,
@@ -17,6 +15,7 @@ import {
   type HotsAnalysisResult,
   type HotsDateRange,
   type HotsRemoteHeatmapMeta,
+  type RemoteActivityTopPost,
   computePostQualityScore,
   extractPostForwards,
   extractPostLinkPreview,
@@ -136,6 +135,9 @@ export interface RemoteTopicSamplePost {
   similarity?: number;
   preview?: string;
   content?: string;
+  summary?: string;
+  summary_zh?: string;
+  headline?: string;
   photos?: unknown[];
   videos?: unknown[];
   documents?: unknown[];
@@ -182,6 +184,21 @@ export interface RemoteHotsTopic {
     posts?: number[];
     views?: number[];
     channels?: number[];
+    top_posts?: Array<
+      Array<{
+        post_key?: string;
+        channel_key?: string;
+        channel_name?: string;
+        published_at?: number;
+        views?: number;
+        reactions_count?: number;
+        url?: string;
+        preview?: string;
+        summary?: string;
+        summary_zh?: string;
+        headline?: string;
+      }>
+    >;
   };
 }
 
@@ -209,6 +226,9 @@ export interface RemoteHotsPost {
   url?: string;
   content_preview?: string;
   content?: string;
+  summary?: string;
+  summary_zh?: string;
+  headline?: string;
   photos?: unknown[];
   videos?: unknown[];
   documents?: unknown[];
@@ -361,23 +381,16 @@ function resolveRemoteSentimentScore(topic: RemoteHotsTopic): number | undefined
 }
 
 // ---------------------------------------------------------------------------
-// API Base Resolution & Fetchers (ZERO IndexedDB / localStorage Caching)
+// Direct Remote API Fetchers (ZERO IndexedDB / localStorage Caching)
 // ---------------------------------------------------------------------------
 
-async function resolveRemoteHotsBaseUrl(): Promise<string> {
-  const cap = await probeApiBackend();
-  if (cap.hasApiBackend) {
-    return '/api/remote-hots';
-  }
-  return `${REMOTE_HOTS_DIRECT_ORIGIN}/api`;
-}
+const REMOTE_HOTS_API_BASE = `${REMOTE_HOTS_DIRECT_ORIGIN}/api`;
 
 async function fetchRemoteJson<T>(
   path: string,
   options: { method?: 'GET' | 'POST'; signal?: AbortSignal } = {}
 ): Promise<T> {
-  const baseUrl = await resolveRemoteHotsBaseUrl();
-  const url = `${baseUrl}${path}`;
+  const url = `${REMOTE_HOTS_API_BASE}${path}`;
   const res = await fetch(url, {
     method: options.method || 'GET',
     headers: { Accept: 'application/json' },
@@ -432,10 +445,21 @@ export async function fetchRemoteHots(
   );
 }
 
+export interface FetchRemoteTopicPostsOptions {
+  runId?: number;
+  sort?: RemoteTopicPostsSort;
+  bucketStart?: number;
+  bucketEnd?: number;
+  includeRawData?: boolean;
+  limit?: number;
+  offset?: number;
+  signal?: AbortSignal;
+}
+
 export async function fetchRemoteTopicPosts(
   timescale: RemoteHotsTimescale,
   clusterId: number,
-  options: { runId?: number; sort?: RemoteTopicPostsSort; signal?: AbortSignal } = {}
+  options: FetchRemoteTopicPostsOptions = {}
 ): Promise<RemoteHotsTopicPostsResponse> {
   const params = new URLSearchParams();
   if (typeof options.runId === 'number' && Number.isInteger(options.runId) && options.runId > 0) {
@@ -444,11 +468,214 @@ export async function fetchRemoteTopicPosts(
   if (options.sort) {
     params.set('sort', options.sort);
   }
+  if (typeof options.bucketStart === 'number' && Number.isFinite(options.bucketStart)) {
+    params.set('bucket_start', String(options.bucketStart));
+  }
+  if (typeof options.bucketEnd === 'number' && Number.isFinite(options.bucketEnd)) {
+    params.set('bucket_end', String(options.bucketEnd));
+  }
+  if (typeof options.includeRawData === 'boolean') {
+    params.set('include_raw_data', options.includeRawData ? 'true' : 'false');
+  }
+  if (typeof options.limit === 'number' && Number.isInteger(options.limit) && options.limit > 0) {
+    params.set('limit', String(Math.min(500, options.limit)));
+  }
+  if (typeof options.offset === 'number' && Number.isInteger(options.offset) && options.offset > 0) {
+    params.set('offset', String(options.offset));
+  }
   const qs = params.toString();
   return fetchRemoteJson<RemoteHotsTopicPostsResponse>(
     `/hots/${encodeURIComponent(timescale)}/topics/${clusterId}/posts${qs ? `?${qs}` : ''}`,
     { signal: options.signal }
   );
+}
+
+const remoteBucketPostsCache = new Map<string, CachedRemoteTopicPostsEntry>();
+const remoteBucketPostsInFlight = new Map<string, Promise<CachedRemoteTopicPostsEntry>>();
+
+export function getCachedRemoteTopicBucketPosts(
+  timescale: string,
+  clusterId: number,
+  bucketStartSec: number,
+  bucketEndSec: number,
+  runId?: number
+): CachedRemoteTopicPostsEntry | null {
+  const key = `${buildRemoteTopicPostsCacheKey(timescale, clusterId, runId)}:${Math.floor(bucketStartSec)}:${Math.floor(bucketEndSec)}`;
+  const entry = remoteBucketPostsCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.fetchedAt > REMOTE_TOPIC_POSTS_CACHE_TTL_MS) {
+    remoteBucketPostsCache.delete(key);
+    return null;
+  }
+  remoteBucketPostsCache.delete(key);
+  remoteBucketPostsCache.set(key, entry);
+  return entry;
+}
+
+export async function fetchRemoteTopicBucketPostsCached(
+  timescale: RemoteHotsTimescale,
+  clusterId: number,
+  bucketStartSec: number,
+  bucketEndSec: number,
+  options: { runId?: number; limit?: number; sort?: RemoteTopicPostsSort } = {}
+): Promise<CachedRemoteTopicPostsEntry> {
+  const cached = getCachedRemoteTopicBucketPosts(
+    timescale,
+    clusterId,
+    bucketStartSec,
+    bucketEndSec,
+    options.runId
+  );
+  if (cached) return cached;
+
+  const key = `${buildRemoteTopicPostsCacheKey(timescale, clusterId, options.runId)}:${Math.floor(bucketStartSec)}:${Math.floor(bucketEndSec)}`;
+  const existingFlight = remoteBucketPostsInFlight.get(key);
+  if (existingFlight) return existingFlight;
+
+  const flight = (async () => {
+    const res = await fetchRemoteTopicPosts(timescale, clusterId, {
+      runId: options.runId,
+      sort: options.sort || 'views',
+      bucketStart: bucketStartSec,
+      bucketEnd: bucketEndSec,
+      includeRawData: false,
+      limit: options.limit ?? 3,
+    });
+    const posts = transformRemoteTopicPostsToHotPosts(res);
+    const returnedCount =
+      typeof res.returned_count === 'number' && res.returned_count >= 0
+        ? res.returned_count
+        : posts.length;
+    const entry: CachedRemoteTopicPostsEntry = {
+      posts,
+      returnedCount,
+      fetchedAt: Date.now(),
+    };
+    remoteBucketPostsCache.set(key, entry);
+    while (remoteBucketPostsCache.size > 160) {
+      const oldestKey = remoteBucketPostsCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      remoteBucketPostsCache.delete(oldestKey);
+    }
+    return entry;
+  })().finally(() => {
+    remoteBucketPostsInFlight.delete(key);
+  });
+
+  remoteBucketPostsInFlight.set(key, flight);
+  return flight;
+}
+
+export interface CachedRemoteTopicPostsEntry {
+  posts: HotPostItem[];
+  returnedCount: number;
+  expectedCount?: number;
+  fetchedAt: number;
+}
+
+const REMOTE_TOPIC_POSTS_CACHE_TTL_MS = 10 * 60 * 1000;
+const REMOTE_TOPIC_POSTS_CACHE_MAX_ENTRIES = 80;
+const remoteTopicPostsMemoryCache = new Map<string, CachedRemoteTopicPostsEntry>();
+const remoteTopicPostsInFlight = new Map<string, Promise<CachedRemoteTopicPostsEntry>>();
+
+export function buildRemoteTopicPostsCacheKey(
+  timescale: string,
+  clusterId: number,
+  runId?: number
+): string {
+  return `${timescale}:${typeof runId === 'number' && runId > 0 ? runId : 'latest'}:${clusterId}`;
+}
+
+export function getCachedRemoteTopicPosts(
+  timescale: string,
+  clusterId: number,
+  runId?: number
+): CachedRemoteTopicPostsEntry | null {
+  const key = buildRemoteTopicPostsCacheKey(timescale, clusterId, runId);
+  const entry = remoteTopicPostsMemoryCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.fetchedAt > REMOTE_TOPIC_POSTS_CACHE_TTL_MS) {
+    remoteTopicPostsMemoryCache.delete(key);
+    return null;
+  }
+  // Refresh LRU order
+  remoteTopicPostsMemoryCache.delete(key);
+  remoteTopicPostsMemoryCache.set(key, entry);
+  return entry;
+}
+
+export function seedRemoteTopicPostsCache(
+  timescale: string,
+  clusterId: number,
+  posts: HotPostItem[],
+  options: { runId?: number; returnedCount?: number; expectedCount?: number } = {}
+): void {
+  if (!Array.isArray(posts) || posts.length === 0) return;
+  const key = buildRemoteTopicPostsCacheKey(timescale, clusterId, options.runId);
+  const entry: CachedRemoteTopicPostsEntry = {
+    posts,
+    returnedCount:
+      typeof options.returnedCount === 'number' && options.returnedCount >= 0
+        ? options.returnedCount
+        : posts.length,
+    expectedCount: options.expectedCount,
+    fetchedAt: Date.now(),
+  };
+  if (remoteTopicPostsMemoryCache.has(key)) {
+    remoteTopicPostsMemoryCache.delete(key);
+  }
+  remoteTopicPostsMemoryCache.set(key, entry);
+  while (remoteTopicPostsMemoryCache.size > REMOTE_TOPIC_POSTS_CACHE_MAX_ENTRIES) {
+    const oldestKey = remoteTopicPostsMemoryCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    remoteTopicPostsMemoryCache.delete(oldestKey);
+  }
+}
+
+export async function fetchRemoteTopicPostsCached(
+  timescale: RemoteHotsTimescale,
+  clusterId: number,
+  options: { runId?: number; sort?: RemoteTopicPostsSort; expectedCount?: number } = {}
+): Promise<CachedRemoteTopicPostsEntry> {
+  const cached = getCachedRemoteTopicPosts(timescale, clusterId, options.runId);
+  if (cached) return cached;
+
+  const key = buildRemoteTopicPostsCacheKey(timescale, clusterId, options.runId);
+  const existingFlight = remoteTopicPostsInFlight.get(key);
+  if (existingFlight) return existingFlight;
+
+  const flight = (async () => {
+    const res = await fetchRemoteTopicPosts(timescale, clusterId, {
+      runId: options.runId,
+      sort: options.sort || 'views',
+    });
+    const posts = transformRemoteTopicPostsToHotPosts(res);
+    const returnedCount =
+      typeof res.returned_count === 'number' && res.returned_count >= 0
+        ? res.returned_count
+        : posts.length;
+    const expectedCount =
+      typeof (res as Record<string, unknown>).post_count === 'number'
+        ? Number((res as Record<string, unknown>).post_count)
+        : options.expectedCount;
+    const entry: CachedRemoteTopicPostsEntry = {
+      posts,
+      returnedCount,
+      expectedCount,
+      fetchedAt: Date.now(),
+    };
+    seedRemoteTopicPostsCache(timescale, clusterId, posts, {
+      runId: options.runId,
+      returnedCount,
+      expectedCount,
+    });
+    return entry;
+  })().finally(() => {
+    remoteTopicPostsInFlight.delete(key);
+  });
+
+  remoteTopicPostsInFlight.set(key, flight);
+  return flight;
 }
 
 export async function triggerRemoteHotsRecompute(
@@ -631,6 +858,12 @@ export function transformRemotePostItem(
     linkPreview,
   });
 
+  const serverSummaryRaw =
+    (typeof raw.summary === 'string' && raw.summary.trim()) ||
+    (typeof raw.headline === 'string' && raw.headline.trim()) ||
+    (typeof raw.summary_zh === 'string' && raw.summary_zh.trim()) ||
+    undefined;
+
   return {
     id: postId,
     key: postKey,
@@ -640,6 +873,7 @@ export function transformRemotePostItem(
     channelTitle,
     text: fullText,
     cleanSnippet,
+    summary: serverSummaryRaw,
     views,
     forwards,
     replies,
@@ -796,6 +1030,38 @@ export function transformRemoteTopic(
         .map((f) => ({ folder: f.folder!.trim(), count: Number(f.count) || 0 }))
     : [];
 
+  const topPostsMatrix: RemoteActivityTopPost[][] | undefined =
+    topic.activity && Array.isArray(topic.activity.top_posts)
+      ? topic.activity.top_posts.map((bucketList) => {
+          if (!Array.isArray(bucketList)) return [];
+          return bucketList
+            .filter((item) => item && typeof item === 'object')
+            .map((item, itemIdx): RemoteActivityTopPost => {
+              const chKey = cleanChannelKey(item.channel_key);
+              const chName = (item.channel_name || chKey || 'Channel').trim();
+              const postKey =
+                (typeof item.post_key === 'string' && item.post_key.trim()) ||
+                `${chKey || 'post'}.${itemIdx + 1}`;
+              const serverSummary =
+                (typeof item.summary === 'string' && item.summary.trim()) ||
+                (typeof item.headline === 'string' && item.headline.trim()) ||
+                (typeof item.summary_zh === 'string' && item.summary_zh.trim()) ||
+                undefined;
+              return {
+                postKey,
+                channelKey: chKey,
+                channelName: chName,
+                publishedAt: normalizeRemoteTimestampMs(item.published_at),
+                views: Math.max(0, Number(item.views) || 0),
+                reactionsCount: Math.max(0, Number(item.reactions_count) || 0),
+                url: typeof item.url === 'string' && item.url.trim() ? item.url.trim() : undefined,
+                preview: typeof item.preview === 'string' ? item.preview.trim() : '',
+                summary: serverSummary,
+              };
+            });
+        })
+      : undefined;
+
   const activity =
     topic.activity &&
     Array.isArray(topic.activity.posts) &&
@@ -805,6 +1071,7 @@ export function transformRemoteTopic(
           posts: topic.activity.posts.map((n) => Math.max(0, Number(n) || 0)),
           views: topic.activity.views.map((n) => Math.max(0, Number(n) || 0)),
           channels: topic.activity.channels.map((n) => Math.max(0, Number(n) || 0)),
+          topPosts: topPostsMatrix,
         }
       : undefined;
 
@@ -926,6 +1193,19 @@ export function transformRemoteHotsToAnalysisResult(
           full_labels: Array.isArray(remote.heatmap.full_labels)
             ? remote.heatmap.full_labels.map(String)
             : remote.heatmap.labels.map(String),
+          bucket_starts: Array.isArray(remote.heatmap.bucket_starts)
+            ? remote.heatmap.bucket_starts.map((v) => Number(v)).filter((v) => Number.isFinite(v))
+            : undefined,
+          bucket_step_sec:
+            typeof remote.heatmap.bucket_step_sec === 'number' &&
+            Number.isFinite(remote.heatmap.bucket_step_sec) &&
+            remote.heatmap.bucket_step_sec > 0
+              ? remote.heatmap.bucket_step_sec
+              : undefined,
+          timezone:
+            typeof remote.heatmap.timezone === 'string' && remote.heatmap.timezone.trim()
+              ? remote.heatmap.timezone.trim()
+              : undefined,
         }
       : undefined;
 

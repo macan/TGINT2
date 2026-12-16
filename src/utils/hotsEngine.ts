@@ -60,6 +60,7 @@ export interface HotPostItem {
   channelTitle?: string;
   text: string;
   cleanSnippet: string;
+  summary?: string;
   views: number;
   forwards: number;
   replies: number;
@@ -77,6 +78,18 @@ export interface HotPostItem {
 export interface ClusterTag {
   type: 'person' | 'entity' | 'fact' | 'option' | 'keyword';
   label: string;
+}
+
+export interface RemoteActivityTopPost {
+  postKey: string;
+  channelKey: string;
+  channelName: string;
+  publishedAt: number; // ms epoch
+  views: number;
+  reactionsCount: number;
+  url?: string;
+  preview: string;
+  summary?: string;
 }
 
 export interface HotTopicCluster {
@@ -119,6 +132,7 @@ export interface HotTopicCluster {
     posts: number[];
     views: number[];
     channels: number[];
+    topPosts?: RemoteActivityTopPost[][];
   };
   remotePostsLoaded?: boolean;
   timeSpan: {
@@ -344,6 +358,9 @@ export interface HotsRemoteHeatmapMeta {
   unit: string;
   labels: string[];
   full_labels: string[];
+  bucket_starts?: number[];
+  bucket_step_sec?: number;
+  timezone?: string;
 }
 
 export interface HotsAnalysisResult {
