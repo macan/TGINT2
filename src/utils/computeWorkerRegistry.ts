@@ -360,7 +360,11 @@ export function setComputeEcoMode(enabled: boolean): void {
           // ignore
         }
       }
-      if (workersMap[id].workerAlive) {
+      if (
+        workersMap[id].workerAlive ||
+        workersMap[id].status === "running" ||
+        workersMap[id].status === "loading"
+      ) {
         stopComputeWorker(id);
       }
     }

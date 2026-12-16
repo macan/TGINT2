@@ -312,6 +312,19 @@ function sanitizeCachedChannels(
 let embedWorkerInstance: Worker | null = null;
 let embedRpcCounter = 0;
 let lastKnownEmbedProvider: 'webgpu' | 'wasm' | null = null;
+const pendingEmbedRejectors = new Set<(err: Error) => void>();
+
+function rejectAllPendingEmbedRpcs(err: Error): void {
+  const rejectors = Array.from(pendingEmbedRejectors);
+  pendingEmbedRejectors.clear();
+  for (const rejectFn of rejectors) {
+    try {
+      rejectFn(err);
+    } catch {
+      // ignore
+    }
+  }
+}
 
 function getOrCreateEmbedWorker(): Worker | null {
   if (typeof Worker === 'undefined') return null;
@@ -331,6 +344,7 @@ function getOrCreateEmbedWorker(): Worker | null {
           provider: null,
           detail: 'Embedding worker crashed',
         });
+        rejectAllPendingEmbedRpcs(new Error('Embedding worker crashed'));
       }
     });
     embedWorkerInstance = w;
@@ -392,6 +406,7 @@ export function terminateHotsEmbedWorker(): void {
     embedWorkerInstance = null;
   }
   lastKnownEmbedProvider = null;
+  rejectAllPendingEmbedRpcs(new DOMException('Embedding worker unloaded', 'AbortError'));
   updateComputeWorkerState('hots-embed', {
     workerAlive: false,
     status: 'stopped',
@@ -451,12 +466,23 @@ export async function warmupHotsEmbedModel(
   const id = ++embedRpcCounter;
 
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const onForceReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
     const cleanup = () => {
+      pendingEmbedRejectors.delete(onForceReject);
       w.removeEventListener('message', onMsg);
       w.removeEventListener('error', onErr);
     };
 
     const onErr = (ev: ErrorEvent) => {
+      if (settled) return;
+      settled = true;
       cleanup();
       reject(new Error(ev.message || 'Embedding worker crashed'));
     };
@@ -496,6 +522,8 @@ export async function warmupHotsEmbedModel(
 
       if (m.id !== id) return;
       if (m.type === 'warmup-done') {
+        if (settled) return;
+        settled = true;
         lastKnownEmbedProvider = m.provider;
         updateComputeWorkerState('hots-embed', {
           workerAlive: Boolean(embedWorkerInstance),
@@ -506,6 +534,8 @@ export async function warmupHotsEmbedModel(
         cleanup();
         resolve({ provider: m.provider, cached: m.cached });
       } else if (m.type === 'error') {
+        if (settled) return;
+        settled = true;
         updateComputeWorkerState('hots-embed', {
           workerAlive: Boolean(embedWorkerInstance),
           status: m.aborted ? 'idle' : 'error',
@@ -517,6 +547,7 @@ export async function warmupHotsEmbedModel(
       }
     };
 
+    pendingEmbedRejectors.add(onForceReject);
     w.addEventListener('message', onMsg);
     w.addEventListener('error', onErr);
     updateComputeWorkerState('hots-embed', {
@@ -562,19 +593,50 @@ export async function embedBriefingItemsWithCachedModel(
 
   const rpcId = ++embedRpcCounter;
 
+  const BRIEFING_EMBED_TIMEOUT_MS = 30_000;
+
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
     const cleanup = () => {
+      pendingEmbedRejectors.delete(onForceReject);
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
       w.removeEventListener('message', onMsg);
       w.removeEventListener('error', onErr);
       signal?.removeEventListener('abort', onAbort);
     };
 
-    const onAbort = () => {
+    const onForceReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
       cleanup();
+      reject(err);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (embedWorkerInstance === w && pendingEmbedRejectors.size === 0) {
+        updateComputeWorkerState('hots-embed', {
+          workerAlive: true,
+          status: 'idle',
+          provider: lastKnownEmbedProvider,
+          detail: lastKnownEmbedProvider
+            ? `Model loaded (${lastKnownEmbedProvider.toUpperCase()})`
+            : 'Worker idle',
+        });
+      }
       reject(new DOMException('Briefing embedding aborted', 'AbortError'));
     };
 
     const onErr = (ev: ErrorEvent) => {
+      if (settled) return;
+      settled = true;
       cleanup();
       reject(new Error(ev.message || 'Embedding worker failed'));
     };
@@ -585,6 +647,8 @@ export async function embedBriefingItemsWithCachedModel(
       if (m.id !== rpcId) return;
 
       if (m.type === 'embed-done') {
+        if (settled) return;
+        settled = true;
         lastKnownEmbedProvider = m.provider;
         updateComputeWorkerState('hots-embed', {
           workerAlive: Boolean(embedWorkerInstance),
@@ -600,6 +664,8 @@ export async function embedBriefingItemsWithCachedModel(
           newlyEmbedded: m.newlyEmbedded,
         });
       } else if (m.type === 'error') {
+        if (settled) return;
+        settled = true;
         updateComputeWorkerState('hots-embed', {
           workerAlive: Boolean(embedWorkerInstance),
           status: m.aborted ? 'idle' : 'error',
@@ -614,6 +680,22 @@ export async function embedBriefingItemsWithCachedModel(
         }
       }
     };
+
+    pendingEmbedRejectors.add(onForceReject);
+    timeoutId = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (embedWorkerInstance === w && pendingEmbedRejectors.size === 0) {
+        updateComputeWorkerState('hots-embed', {
+          workerAlive: true,
+          status: 'idle',
+          provider: lastKnownEmbedProvider,
+          detail: 'Embedding timed out (fallback active)',
+        });
+      }
+      reject(new Error('Briefing embedding timed out'));
+    }, BRIEFING_EMBED_TIMEOUT_MS);
 
     signal?.addEventListener('abort', onAbort, { once: true });
     w.addEventListener('message', onMsg);
@@ -672,18 +754,31 @@ async function computePostEmbeddingsInWorker(
   const rpcId = ++embedRpcCounter;
 
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const onForceReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
     const cleanup = () => {
+      pendingEmbedRejectors.delete(onForceReject);
       w.removeEventListener('message', onMsg);
       w.removeEventListener('error', onErr);
     };
 
     const onErr = (ev: ErrorEvent) => {
+      if (settled) return;
+      settled = true;
       cleanup();
       reject(new Error(ev.message || 'Embedding worker failed'));
     };
 
     const onMsg = (ev: MessageEvent<HotsEmbedWorkerOutMessage>) => {
       if (requestId !== currentRequestId) {
+        if (settled) return;
+        settled = true;
         cleanup();
         reject(new DOMException('Superseded by newer request', 'AbortError'));
         return;
@@ -753,6 +848,8 @@ async function computePostEmbeddingsInWorker(
           provider: m.provider,
         });
       } else if (m.type === 'embed-done') {
+        if (settled) return;
+        settled = true;
         lastKnownEmbedProvider = m.provider;
         updateComputeWorkerState('hots-embed', {
           workerAlive: Boolean(embedWorkerInstance),
@@ -769,6 +866,8 @@ async function computePostEmbeddingsInWorker(
           newlyEmbedded: m.newlyEmbedded,
         });
       } else if (m.type === 'error') {
+        if (settled) return;
+        settled = true;
         updateComputeWorkerState('hots-embed', {
           workerAlive: Boolean(embedWorkerInstance),
           status: m.aborted ? 'idle' : 'error',
@@ -784,6 +883,7 @@ async function computePostEmbeddingsInWorker(
       }
     };
 
+    pendingEmbedRejectors.add(onForceReject);
     w.addEventListener('message', onMsg);
     w.addEventListener('error', onErr);
     updateComputeWorkerState('hots-embed', {
@@ -824,18 +924,31 @@ async function scorePostsSpamInEmbedWorker(
   const rpcId = ++embedRpcCounter;
 
   return new Promise((resolve) => {
+    let settled = false;
+    const onForceReject = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve([]);
+    };
+
     const cleanup = () => {
+      pendingEmbedRejectors.delete(onForceReject);
       w.removeEventListener('message', onMsg);
       w.removeEventListener('error', onErr);
     };
 
     const onErr = () => {
+      if (settled) return;
+      settled = true;
       cleanup();
       resolve([]);
     };
 
     const onMsg = (ev: MessageEvent<HotsEmbedWorkerOutMessage>) => {
       if (requestId !== currentRequestId) {
+        if (settled) return;
+        settled = true;
         cleanup();
         resolve([]);
         return;
@@ -843,15 +956,20 @@ async function scorePostsSpamInEmbedWorker(
       const m = ev.data;
       if (!m || !('id' in m) || m.id !== rpcId) return;
       if (m.type === 'spam-scores-done') {
+        if (settled) return;
+        settled = true;
         lastKnownEmbedProvider = m.provider;
         cleanup();
         resolve(m.scores || []);
       } else if (m.type === 'error') {
+        if (settled) return;
+        settled = true;
         cleanup();
         resolve([]);
       }
     };
 
+    pendingEmbedRejectors.add(onForceReject);
     w.addEventListener('message', onMsg);
     w.addEventListener('error', onErr);
     w.postMessage({

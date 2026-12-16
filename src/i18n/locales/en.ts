@@ -496,6 +496,12 @@ export default {
     private: "Private",
     linkedChatGroup: "Linked Chat Group of",
     exploreLinkedChatGroup: "Explore main channel: {channel}",
+    linkedDiscussionGroup: "Linked Discussion Group",
+    exploreLinkedDiscussionGroup: "Explore linked discussion group: {group}",
+    linkedGroupIndexed: "Scraped",
+    linkedGroupNotIndexed: "Not scraped",
+    openLinkedInTelegram: "Open in Telegram",
+    checkingLinkedGroup: "Checking linked chat group...",
     exploreLinkedAction: "Explore",
     addToWorkspace: "Add to Workspace",
     view: "View",
@@ -544,6 +550,9 @@ export default {
       downloadingNeural: "Caching neural model ({percent}%)...",
       translatingZh: "Translating to Chinese...",
       cancel: "Cancel",
+      autoPausedEco: "Auto-briefing is paused in Eco Mode. Click to synthesize on demand.",
+      autoPausedManual: "Feed briefing synthesizer is unloaded. Click to generate now.",
+      generateNow: "Generate briefing",
     }
   },
   search: {

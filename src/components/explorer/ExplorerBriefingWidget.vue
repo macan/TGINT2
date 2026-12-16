@@ -79,9 +79,8 @@
 
         <button
           type="button"
-          @click="triggerBriefing(true)"
-          :disabled="isLoading"
-          class="p-1.5 rounded-lg text-gray-500 dark:text-gray-400 hover:text-teal-600 dark:hover:text-teal-400 hover:bg-gray-100 dark:hover:bg-gray-700/70 disabled:opacity-45 transition-colors cursor-pointer shrink-0"
+          @click="handleManualRegenerate"
+          class="p-1.5 rounded-lg text-gray-500 dark:text-gray-400 hover:text-teal-600 dark:hover:text-teal-400 hover:bg-gray-100 dark:hover:bg-gray-700/70 transition-colors cursor-pointer shrink-0"
           :title="t('explorer.briefing.refresh')"
         >
           <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': isLoading }" />
@@ -318,6 +317,23 @@
           </div>
         </div>
       </div>
+
+      <!-- Idle / Paused State (Eco Mode or Auto-Start Off / Unloaded) -->
+      <div
+        v-else
+        class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-1 text-xs text-gray-500 dark:text-gray-400"
+      >
+        <span class="leading-relaxed">
+          {{ isEcoMode ? t('explorer.briefing.autoPausedEco') : t('explorer.briefing.autoPausedManual') }}
+        </span>
+        <button
+          type="button"
+          @click="handleManualRegenerate"
+          class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-teal-600 hover:bg-teal-700 text-white transition-colors cursor-pointer whitespace-nowrap shrink-0 self-start sm:self-auto"
+        >
+          {{ t('explorer.briefing.generateNow') }}
+        </button>
+      </div>
     </div>
   </section>
 </template>
@@ -348,7 +364,10 @@ import {
   type BriefingEngineChoice,
   type ExplorerBriefingData,
 } from "../../utils/explorerBriefing";
-import { isWorkerAutoStartAllowed } from "../../utils/computeWorkerRegistry";
+import {
+  isWorkerAutoStartAllowed,
+  useComputeWorkers,
+} from "../../utils/computeWorkerRegistry";
 
 const props = defineProps<{
   posts: any[];
@@ -361,6 +380,7 @@ defineEmits<{
 }>();
 
 const { t, locale } = useI18n();
+const { workersMap, isEcoMode } = useComputeWorkers();
 
 const COLLAPSE_STORAGE_KEY = "explorer_briefing_collapsed_v1";
 
@@ -447,9 +467,26 @@ const toggleCollapsed = () => {
   } catch {
     // ignore storage errors
   }
-  if (!isCollapsed.value && !briefing.value && props.posts.length > 0) {
+  if (
+    !isCollapsed.value &&
+    !briefing.value &&
+    props.posts.length > 0 &&
+    isWorkerAutoStartAllowed("explorer-briefing")
+  ) {
     scheduleBriefing(false, 80);
   }
+};
+
+const handleManualRegenerate = () => {
+  if (isCollapsed.value) {
+    isCollapsed.value = false;
+    try {
+      localStorage.setItem(COLLAPSE_STORAGE_KEY, "0");
+    } catch {
+      // ignore storage errors
+    }
+  }
+  void triggerBriefing(true);
 };
 
 const selectEngine = (choice: "local" | "gemini") => {
@@ -692,6 +729,37 @@ watch(
     }
   },
   { immediate: true }
+);
+
+// Automatically resume synthesis when Eco Mode is turned off or briefing auto-start is re-enabled
+watch(
+  () => [
+    isEcoMode.value,
+    workersMap["explorer-briefing"].autoStartEnabled,
+    workersMap["hots-embed"].autoStartEnabled,
+  ] as const,
+  ([eco, briefingAuto, embedAuto], [prevEco, prevBriefingAuto, prevEmbedAuto]) => {
+    if (isCollapsed.value || !props.currentChannelName?.trim() || props.posts.length === 0) {
+      return;
+    }
+
+    const reEnabledBriefing =
+      (briefingAuto && prevBriefingAuto === false) || (eco === false && prevEco === true);
+    if (reEnabledBriefing && !briefing.value && !isLoading.value) {
+      scheduleBriefing(true, 120);
+      return;
+    }
+
+    const reEnabledNeural =
+      ((embedAuto && prevEmbedAuto === false) || (eco === false && prevEco === true)) &&
+      effectiveEngine.value === "local" &&
+      localNeuralCached.value &&
+      briefing.value?.engineUsed === "local-fast" &&
+      !isLoading.value;
+    if (reEnabledNeural) {
+      scheduleBriefing(true, 180);
+    }
+  }
 );
 
 // Refresh briefing language when UI locale changes (only if expanded & populated)

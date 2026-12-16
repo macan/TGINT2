@@ -480,6 +480,12 @@ export default {
     private: "Приватный",
     linkedChatGroup: "Связанный чат канала",
     exploreLinkedChatGroup: "Открыть основной канал: {channel}",
+    linkedDiscussionGroup: "Связанный чат обсуждений",
+    exploreLinkedDiscussionGroup: "Открыть связанный чат: {group}",
+    linkedGroupIndexed: "Собран",
+    linkedGroupNotIndexed: "Не собран",
+    openLinkedInTelegram: "Открыть в Telegram",
+    checkingLinkedGroup: "Поиск связанного чата...",
     exploreLinkedAction: "Открыть",
     addToWorkspace: "Добавить в рабочее пространство",
     view: "Открыть",
@@ -528,6 +534,9 @@ export default {
       downloadingNeural: "Кэширование нейросети ({percent}%)...",
       translatingZh: "Перевод на китайский...",
       cancel: "Отмена",
+      autoPausedEco: "Автоматическая сводка приостановлена в Эко-режиме. Нажмите для запуска вручную.",
+      autoPausedManual: "Синтезатор сводок выгружен. Нажмите, чтобы сформировать сводку.",
+      generateNow: "Сформировать сводку",
     }
   },
   search: {

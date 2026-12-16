@@ -480,6 +480,12 @@ export default {
     private: "プライベート",
     linkedChatGroup: "関連チャットグループ（主チャンネル）",
     exploreLinkedChatGroup: "メインチャンネルを探索: {channel}",
+    linkedDiscussionGroup: "関連ディスカッショングループ",
+    exploreLinkedDiscussionGroup: "関連ディスカッショングループを探索: {group}",
+    linkedGroupIndexed: "収集済み",
+    linkedGroupNotIndexed: "未収集",
+    openLinkedInTelegram: "Telegramで開く",
+    checkingLinkedGroup: "関連チャットグループを確認中...",
     exploreLinkedAction: "探索",
     addToWorkspace: "ワークスペースに追加",
     view: "表示",
@@ -528,6 +534,9 @@ export default {
       downloadingNeural: "ニューラルモデルをキャッシュ中 ({percent}%)...",
       translatingZh: "中国語に翻訳中...",
       cancel: "キャンセル",
+      autoPausedEco: "エコモード中は自動要約が一時停止しています。クリックして手動生成できます。",
+      autoPausedManual: "要約シンセサイザーはアンロードされています。クリックして生成してください。",
+      generateNow: "要約を生成",
     }
   },
   search: {

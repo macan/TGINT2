@@ -480,6 +480,12 @@ export default {
     private: "私密",
     linkedChatGroup: "以下頻道的關聯討論群",
     exploreLinkedChatGroup: "探索主頻道：{channel}",
+    linkedDiscussionGroup: "關聯討論群",
+    exploreLinkedDiscussionGroup: "探索關聯討論群：{group}",
+    linkedGroupIndexed: "已採集",
+    linkedGroupNotIndexed: "未採集",
+    openLinkedInTelegram: "在 Telegram 中開啟",
+    checkingLinkedGroup: "正在查詢關聯討論群...",
     exploreLinkedAction: "探索",
     addToWorkspace: "新增至工作空間",
     view: "檢視",
@@ -528,6 +534,9 @@ export default {
       downloadingNeural: "正在快取神經模型 ({percent}%)...",
       translatingZh: "正在翻譯為中文...",
       cancel: "取消",
+      autoPausedEco: "省電模式下已暫停自動產生摘要，可點擊手動產生。",
+      autoPausedManual: "摘要合成模型目前未載入，點擊即可產生。",
+      generateNow: "產生摘要",
     }
   },
   search: {

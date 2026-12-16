@@ -495,6 +495,12 @@ export default {
     private: "私有",
     linkedChatGroup: "以下频道的关联讨论群",
     exploreLinkedChatGroup: "探索主频道：{channel}",
+    linkedDiscussionGroup: "关联讨论群",
+    exploreLinkedDiscussionGroup: "探索关联讨论群：{group}",
+    linkedGroupIndexed: "已采集",
+    linkedGroupNotIndexed: "未采集",
+    openLinkedInTelegram: "在 Telegram 中打开",
+    checkingLinkedGroup: "正在查询关联讨论群...",
     exploreLinkedAction: "探索",
     addToWorkspace: "添加到工作空间",
     view: "查看",
@@ -543,6 +549,9 @@ export default {
       downloadingNeural: "正在缓存神经模型 ({percent}%)...",
       translatingZh: "正在翻译为中文...",
       cancel: "取消",
+      autoPausedEco: "省电模式下已暂停自动生成摘要，可点击手动生成。",
+      autoPausedManual: "摘要合成模型当前未加载，点击即可生成。",
+      generateNow: "生成摘要",
     }
   },
   search: {

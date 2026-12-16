@@ -480,6 +480,12 @@ export default {
     private: "Privado",
     linkedChatGroup: "Grupo de chat vinculado de",
     exploreLinkedChatGroup: "Explorar canal principal: {channel}",
+    linkedDiscussionGroup: "Grupo de discusión vinculado",
+    exploreLinkedDiscussionGroup: "Explorar grupo de discusión vinculado: {group}",
+    linkedGroupIndexed: "Indexado",
+    linkedGroupNotIndexed: "Sin indexar",
+    openLinkedInTelegram: "Abrir en Telegram",
+    checkingLinkedGroup: "Buscando grupo vinculado...",
     exploreLinkedAction: "Explorar",
     addToWorkspace: "Añadir al Espacio de Trabajo",
     view: "Ver",
@@ -528,6 +534,9 @@ export default {
       downloadingNeural: "Guardando modelo neuronal ({percent}%)...",
       translatingZh: "Traduciendo al chino...",
       cancel: "Cancelar",
+      autoPausedEco: "El resumen automático está pausado en Modo Eco. Haz clic para generarlo bajo demanda.",
+      autoPausedManual: "El sintetizador de resúmenes está descargado. Haz clic para generar ahora.",
+      generateNow: "Generar resumen",
     }
   },
   search: {

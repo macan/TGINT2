@@ -27,6 +27,7 @@ import type {
   BriefingWorkerResult,
 } from "../workers/briefing.worker";
 import {
+  isWorkerAutoStartAllowed,
   registerComputeWorkerActions,
   updateComputeWorkerState,
 } from "./computeWorkerRegistry";
@@ -78,6 +79,19 @@ export interface GenerateExplorerBriefingOptions {
 
 let briefingWorker: Worker | null = null;
 let briefingRpcCounter = 0;
+const pendingBriefingRejectors = new Set<(err: Error) => void>();
+
+function rejectAllPendingBriefingRpcs(err: Error): void {
+  const rejectors = Array.from(pendingBriefingRejectors);
+  pendingBriefingRejectors.clear();
+  for (const rejectFn of rejectors) {
+    try {
+      rejectFn(err);
+    } catch {
+      // ignore
+    }
+  }
+}
 
 function getBriefingWorker(): Worker | null {
   if (typeof Worker === "undefined") return null;
@@ -96,6 +110,7 @@ function getBriefingWorker(): Worker | null {
           provider: null,
           detail: "Worker crashed",
         });
+        rejectAllPendingBriefingRpcs(new Error("Briefing worker crashed"));
       }
     });
     briefingWorker = w;
@@ -121,6 +136,7 @@ export function terminateBriefingWorker(): void {
     }
     briefingWorker = null;
   }
+  rejectAllPendingBriefingRpcs(new DOMException("Briefing worker unloaded", "AbortError"));
   updateComputeWorkerState("explorer-briefing", {
     workerAlive: false,
     status: "stopped",
@@ -152,12 +168,22 @@ function runBriefingWorker(
     detail: "Synthesizing feed briefing...",
   });
 
+  const BRIEFING_WORKER_TIMEOUT_MS = 15_000;
+
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
     const cleanup = () => {
+      pendingBriefingRejectors.delete(onForceReject);
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
       w.removeEventListener("message", onMsg);
       w.removeEventListener("error", onErr);
       signal?.removeEventListener("abort", onAbort);
-      if (briefingWorker === w) {
+      if (briefingWorker === w && pendingBriefingRejectors.size === 0) {
         updateComputeWorkerState("explorer-briefing", {
           workerAlive: true,
           status: "idle",
@@ -167,12 +193,23 @@ function runBriefingWorker(
       }
     };
 
+    const onForceReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
     const onAbort = () => {
+      if (settled) return;
+      settled = true;
       cleanup();
       reject(new DOMException("Briefing aborted", "AbortError"));
     };
 
     const onErr = (ev: ErrorEvent) => {
+      if (settled) return;
+      settled = true;
       cleanup();
       reject(new Error(ev.message || "Briefing worker crashed"));
     };
@@ -180,6 +217,8 @@ function runBriefingWorker(
     const onMsg = (ev: MessageEvent<BriefingWorkerResponse>) => {
       const m = ev.data;
       if (!m || m.id !== id) return;
+      if (settled) return;
+      settled = true;
       cleanup();
       if (m.ok) {
         resolve(m.result);
@@ -187,6 +226,14 @@ function runBriefingWorker(
         reject(new Error("error" in m ? m.error : "Briefing synthesis failed"));
       }
     };
+
+    pendingBriefingRejectors.add(onForceReject);
+    timeoutId = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("Feed briefing worker timed out"));
+    }, BRIEFING_WORKER_TIMEOUT_MS);
 
     signal?.addEventListener("abort", onAbort, { once: true });
     w.addEventListener("message", onMsg);
@@ -685,7 +732,10 @@ export async function generateExplorerBriefing(
   let usedNeuralVectors = false;
   let neuralProvider: "webgpu" | "wasm" | null = null;
 
-  if (modelCacheInfo.isCached) {
+  const shouldAttemptLocalNeural =
+    modelCacheInfo.isCached && (forceRefresh || isWorkerAutoStartAllowed("hots-embed"));
+
+  if (shouldAttemptLocalNeural) {
     try {
       onStageChange?.("embedding");
       const embedItems = extracted.map((item) => ({
@@ -706,7 +756,7 @@ export async function generateExplorerBriefing(
       if (signal?.aborted || err?.name === "AbortError") {
         throw err;
       }
-      // If cached neural worker hits a transient runtime issue, degrade gracefully to fast worker LexRank
+      // If cached neural worker hits a transient runtime issue or timeout, degrade gracefully to fast worker LexRank
       console.warn("[ExplorerBriefing] Cached neural embed skipped, using fast worker:", err);
       usedNeuralVectors = false;
     }

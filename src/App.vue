@@ -149,6 +149,15 @@ import {
   formatLanguageCode
 } from "./utils/channelLanguage";
 import {
+  resolveLinkedGroup,
+  resolveLinkedGroupCandidates,
+  buildLinkedGroupCandidates,
+  mergeExplorerLinkedRelations,
+  normalizeComparableChatKey,
+  type LinkedGroupResolveResponse,
+  type MergedExplorerLinkedRelations,
+} from "./utils/remoteLinkedGroups";
+import {
   pruneOldPostsIndexedDB,
   initListenPostsIndexedDB,
   getCachedPostsIndexedDB as getCachedPostsFromIndexedDB,
@@ -15711,46 +15720,92 @@ const isPrivateChannelTarget = (channelId: string | null | undefined, meta?: any
   return false;
 };
 
+const explorerLinkedGroupResolve = ref<LinkedGroupResolveResponse | null>(null);
+const isResolvingLinkedGroups = ref(false);
+let linkedGroupLookupRequestId = 0;
+
+const explorerLinkedRelations = computed<MergedExplorerLinkedRelations>(() =>
+  mergeExplorerLinkedRelations(
+    currentChannelName.value,
+    metadata.value,
+    explorerLinkedGroupResolve.value,
+    isPrivateChannelTarget(currentChannelName.value, metadata.value)
+  )
+);
+
 const explorerLinkedChannel = computed<{ target: string; displayLabel: string } | null>(() => {
-  const meta = metadata.value;
-  if (!meta || !isPrivateChannelTarget(currentChannelName.value, meta)) {
-    return null;
-  }
-  const raw = meta.linked_channel;
-  if (raw === null || raw === undefined || raw === false || raw === 0) {
-    return null;
-  }
-  if (typeof raw === "number") {
-    if (!Number.isFinite(raw) || raw === 0) return null;
-    const str = String(raw);
-    return { target: str, displayLabel: str };
-  }
-  if (typeof raw === "string") {
-    const trimmed = raw.trim().replace(/^@/, "");
-    if (!trimmed || trimmed === "0" || trimmed.toLowerCase() === "null" || trimmed.toLowerCase() === "none") {
-      return null;
-    }
-    return { target: trimmed, displayLabel: trimmed };
-  }
-  if (typeof raw === "object") {
-    const candidate = raw.username ?? raw.id ?? raw.channel ?? raw.name;
-    if (candidate === null || candidate === undefined || candidate === "" || candidate === 0) {
-      return null;
-    }
-    const target = String(candidate).trim().replace(/^@/, "");
-    if (!target || target === "0") return null;
-    const displayLabel = String(raw.title || raw.username || target).trim();
-    return { target, displayLabel };
+  const firstParent = explorerLinkedRelations.value.parentChannels[0];
+  if (firstParent) {
+    return {
+      target: firstParent.target,
+      displayLabel: firstParent.displayTitle,
+    };
   }
   return null;
 });
 
-const exploreLinkedChannel = () => {
-  if (!explorerLinkedChannel.value) return;
-  const target = explorerLinkedChannel.value.target;
-  if (!target) return;
-  channelName.value = target;
+const fetchExplorerLinkedGroups = async (
+  targetName: string,
+  meta: Record<string, any> | null,
+  signal?: AbortSignal,
+  preflightPromise?: Promise<LinkedGroupResolveResponse | null> | null,
+  preflightTarget?: string
+) => {
+  const reqId = ++linkedGroupLookupRequestId;
+  const candidates = buildLinkedGroupCandidates(targetName, meta);
+  if (candidates.length === 0) {
+    explorerLinkedGroupResolve.value = null;
+    isResolvingLinkedGroups.value = false;
+    return;
+  }
+
+  isResolvingLinkedGroups.value = true;
+  try {
+    let resolved: LinkedGroupResolveResponse | null = null;
+    const preflightNorm = preflightTarget ? normalizeComparableChatKey(preflightTarget) : "";
+    const remainingCandidates = [...candidates];
+
+    if (preflightPromise && preflightNorm) {
+      const idx = remainingCandidates.findIndex(
+        (c) => normalizeComparableChatKey(c) === preflightNorm
+      );
+      if (idx !== -1) {
+        remainingCandidates.splice(idx, 1);
+        resolved = await preflightPromise;
+        if (reqId !== linkedGroupLookupRequestId || signal?.aborted) return;
+      }
+    }
+
+    if (!resolved && remainingCandidates.length > 0) {
+      resolved = await resolveLinkedGroupCandidates(remainingCandidates, { signal });
+      if (reqId !== linkedGroupLookupRequestId || signal?.aborted) return;
+    }
+
+    explorerLinkedGroupResolve.value = resolved;
+  } catch (err: any) {
+    if (err?.name !== "AbortError" && reqId === linkedGroupLookupRequestId) {
+      explorerLinkedGroupResolve.value = null;
+    }
+  } finally {
+    if (reqId === linkedGroupLookupRequestId) {
+      isResolvingLinkedGroups.value = false;
+    }
+  }
+};
+
+const exploreLinkedTarget = (target: string) => {
+  const cleaned = String(target || "").trim().replace(/^@+/, "");
+  if (!cleaned) return;
+  channelName.value = cleaned;
   searchChannel();
+};
+
+const exploreLinkedChannel = () => {
+  const target =
+    explorerLinkedRelations.value.parentChannels[0]?.target ||
+    explorerLinkedRelations.value.linkedGroup?.target;
+  if (!target) return;
+  exploreLinkedTarget(target);
 };
 
 const isScrapingDisabled = ref(false);
@@ -17361,6 +17416,9 @@ const searchChannel = async () => {
   channelLanguage.value = null;
   isFetchingChannelLanguage.value = false;
   languageLookupRequestId++;
+  explorerLinkedGroupResolve.value = null;
+  isResolvingLinkedGroups.value = false;
+  linkedGroupLookupRequestId++;
   
   let name = parsedInput.name;
   const binit = parsedInput.binit;
@@ -17425,6 +17483,9 @@ const searchChannel = async () => {
     const initialResolvePromise = fetchResolveSafe(initialName);
     const initialProfilePromise = fetchProfileSafe(initialName);
     const initialPostsPromise = fetchPostsSafe(initialName, true);
+    const initialLinkedGroupPromise = resolveLinkedGroup(initialName, {
+      signal: abortSignal,
+    }).catch(() => null);
 
     let metaRes = await metaPromise;
     if (currentReqId !== explorerRequestId) return;
@@ -17568,6 +17629,15 @@ const searchChannel = async () => {
         metaData.cdnRegion = TelegramCDNRegions[metaData.cdnNumber as keyof typeof TelegramCDNRegions];
     }
     metadata.value = metaData;
+
+    // Resolve linked discussion group / parent broadcast channel asynchronously (non-blocking)
+    void fetchExplorerLinkedGroups(
+      name,
+      metaData,
+      abortSignal,
+      initialLinkedGroupPromise,
+      initialName
+    );
 
     // Bind forwards/fto asynchronously as soon as profile response settles (without blocking posts rendering)
     void activeProfilePromise
@@ -22941,32 +23011,165 @@ onUnmounted(() => {
                     <span>@{{ metadata.username || metadata.name || currentChannelName }}</span>
                   </p>
 
-                  <!-- Linked Chat Group Flag / Quick Explore (Private Channels with linked_channel) -->
-                  <div v-if="explorerLinkedChannel" class="mb-3.5">
-                    <button
-                      type="button"
-                      @click="exploreLinkedChannel"
-                      class="group w-full flex items-center justify-between gap-2.5 px-3.5 py-2 rounded-xl bg-gradient-to-r from-indigo-50/95 via-violet-50/80 to-indigo-50/70 hover:from-indigo-100 hover:to-violet-100/90 dark:from-indigo-950/55 dark:via-violet-950/40 dark:to-indigo-950/45 dark:hover:from-indigo-900/65 dark:hover:to-violet-900/55 border border-indigo-200/90 dark:border-indigo-700/60 text-left transition-all duration-200 cursor-pointer shadow-3xs hover:shadow-xs"
-                      :title="t('explorer.exploreLinkedChatGroup', { channel: explorerLinkedChannel.displayLabel })"
+                  <!-- Unified Linked Chat Group Lookup & Reverse Lookup (API + Metadata Merged) -->
+                  <div
+                    v-if="explorerLinkedRelations.hasAny || isResolvingLinkedGroups"
+                    class="mb-3.5 space-y-2"
+                  >
+                    <!-- Forward Lookup: Channel -> Linked Discussion Group -->
+                    <div
+                      v-if="explorerLinkedRelations.linkedGroup"
+                      class="rounded-xl bg-teal-50/75 dark:bg-teal-950/35 border border-teal-200/85 dark:border-teal-800/65 overflow-hidden transition-colors"
                     >
-                      <div class="flex items-center gap-2.5 min-w-0">
-                        <div class="w-7 h-7 rounded-lg bg-indigo-100 dark:bg-indigo-900/70 border border-indigo-200/80 dark:border-indigo-700/60 flex items-center justify-center shrink-0 text-indigo-600 dark:text-indigo-300 group-hover:scale-105 transition-transform">
-                          <MessageSquare class="h-3.5 w-3.5" />
-                        </div>
-                        <div class="min-w-0">
-                          <div class="text-[10px] font-black uppercase tracking-wider text-indigo-600 dark:text-indigo-400 leading-tight">
-                            {{ t('explorer.linkedChatGroup') }}
+                      <div class="flex items-stretch">
+                        <button
+                          type="button"
+                          @click="exploreLinkedTarget(explorerLinkedRelations.linkedGroup.target)"
+                          class="group flex-1 min-w-0 flex items-center justify-between gap-2.5 px-3 py-2.5 text-left hover:bg-teal-100/65 dark:hover:bg-teal-900/45 transition-colors cursor-pointer"
+                          :title="t('explorer.exploreLinkedDiscussionGroup', { group: explorerLinkedRelations.linkedGroup.displayTitle })"
+                        >
+                          <div class="flex items-center gap-2.5 min-w-0">
+                            <div class="w-8 h-8 rounded-lg bg-teal-100/90 dark:bg-teal-900/70 border border-teal-200/80 dark:border-teal-700/60 flex items-center justify-center shrink-0 text-teal-700 dark:text-teal-300">
+                              <MessageSquare class="h-4 w-4" />
+                            </div>
+                            <div class="min-w-0">
+                              <div class="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-teal-700 dark:text-teal-400 leading-tight">
+                                <span class="truncate">{{ t('explorer.linkedDiscussionGroup') }}</span>
+                                <span
+                                  v-if="!explorerLinkedRelations.linkedGroup.isPublic"
+                                  class="inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400 shrink-0"
+                                >
+                                  <span aria-hidden="true">·</span>
+                                  <Lock class="h-2.5 w-2.5" />
+                                  <span>{{ t('explorer.private') }}</span>
+                                </span>
+                              </div>
+                              <div class="text-xs font-bold text-gray-900 dark:text-gray-100 truncate leading-snug mt-0.5">
+                                {{ explorerLinkedRelations.linkedGroup.displayTitle }}
+                              </div>
+                              <div class="flex items-center gap-1.5 text-[11px] text-gray-500 dark:text-gray-400 leading-tight mt-0.5 min-w-0">
+                                <span
+                                  v-if="explorerLinkedRelations.linkedGroup.handleLabel !== explorerLinkedRelations.linkedGroup.displayTitle"
+                                  class="font-mono tabular-nums truncate"
+                                >
+                                  {{ explorerLinkedRelations.linkedGroup.handleLabel }}
+                                </span>
+                                <span
+                                  v-else-if="explorerLinkedRelations.linkedGroup.groupTelegramId && explorerLinkedRelations.linkedGroup.isPublic"
+                                  class="font-mono tabular-nums truncate"
+                                >
+                                  {{ explorerLinkedRelations.linkedGroup.groupTelegramId }}
+                                </span>
+                                <span
+                                  v-if="explorerLinkedRelations.linkedGroup.scrapedStatus === 'scraped'"
+                                  class="text-emerald-600 dark:text-emerald-400 font-medium shrink-0"
+                                >
+                                  <template v-if="explorerLinkedRelations.linkedGroup.handleLabel !== explorerLinkedRelations.linkedGroup.displayTitle || (explorerLinkedRelations.linkedGroup.groupTelegramId && explorerLinkedRelations.linkedGroup.isPublic)">· </template>{{ t('explorer.linkedGroupIndexed') }}
+                                </span>
+                                <span
+                                  v-else-if="explorerLinkedRelations.linkedGroup.scrapedStatus === 'not_found'"
+                                  class="text-gray-400 dark:text-gray-500 shrink-0"
+                                >
+                                  <template v-if="explorerLinkedRelations.linkedGroup.handleLabel !== explorerLinkedRelations.linkedGroup.displayTitle || (explorerLinkedRelations.linkedGroup.groupTelegramId && explorerLinkedRelations.linkedGroup.isPublic)">· </template>{{ t('explorer.linkedGroupNotIndexed') }}
+                                </span>
+                              </div>
+                            </div>
                           </div>
-                          <div class="text-xs font-bold font-mono text-gray-800 dark:text-gray-100 truncate leading-snug mt-0.5">
-                            {{ explorerLinkedChannel.displayLabel }}
+                          <div class="flex items-center gap-0.5 shrink-0 text-[11px] font-bold text-teal-700 dark:text-teal-300 group-hover:text-teal-800 dark:group-hover:text-teal-200">
+                            <span>{{ t('explorer.exploreLinkedAction') }}</span>
+                            <ChevronRight class="h-3.5 w-3.5 transition-transform duration-200 group-hover:translate-x-0.5" />
                           </div>
+                        </button>
+                        <a
+                          v-if="explorerLinkedRelations.linkedGroup.telegramUrl"
+                          :href="explorerLinkedRelations.linkedGroup.telegramUrl"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          @click.stop
+                          class="px-2.5 flex items-center justify-center border-l border-teal-200/70 dark:border-teal-800/60 text-teal-600 dark:text-teal-400 hover:bg-teal-100/80 dark:hover:bg-teal-900/60 hover:text-teal-800 dark:hover:text-teal-200 transition-colors shrink-0"
+                          :title="t('explorer.openLinkedInTelegram')"
+                          :aria-label="t('explorer.openLinkedInTelegram')"
+                        >
+                          <ExternalLink class="h-3.5 w-3.5" />
+                        </a>
+                      </div>
+                    </div>
+
+                    <!-- Reverse Lookup: Discussion Group -> Parent Broadcast Channel(s) (Merged with metadata.linked_channel) -->
+                    <div
+                      v-if="explorerLinkedRelations.parentChannels.length > 0"
+                      class="rounded-xl bg-indigo-50/80 dark:bg-indigo-950/40 border border-indigo-200/85 dark:border-indigo-800/65 overflow-hidden transition-colors"
+                    >
+                      <div
+                        v-if="explorerLinkedRelations.parentChannels.length > 1"
+                        class="px-3 py-1.5 border-b border-indigo-200/70 dark:border-indigo-800/60 bg-indigo-100/50 dark:bg-indigo-900/35 text-[10px] font-bold uppercase tracking-wider text-indigo-700 dark:text-indigo-300 flex items-center justify-between"
+                      >
+                        <span>{{ t('explorer.linkedChatGroup') }}</span>
+                        <span class="font-mono tabular-nums">{{ explorerLinkedRelations.parentChannels.length }}</span>
+                      </div>
+                      <div class="divide-y divide-indigo-200/65 dark:divide-indigo-800/55">
+                        <div
+                          v-for="parent in explorerLinkedRelations.parentChannels"
+                          :key="parent.target"
+                          class="flex items-stretch"
+                        >
+                          <button
+                            type="button"
+                            @click="exploreLinkedTarget(parent.target)"
+                            class="group flex-1 min-w-0 flex items-center justify-between gap-2.5 px-3 py-2.5 text-left hover:bg-indigo-100/70 dark:hover:bg-indigo-900/50 transition-colors cursor-pointer"
+                            :title="t('explorer.exploreLinkedChatGroup', { channel: parent.displayTitle })"
+                          >
+                            <div class="flex items-center gap-2.5 min-w-0">
+                              <div class="w-8 h-8 rounded-lg bg-indigo-100/90 dark:bg-indigo-900/70 border border-indigo-200/80 dark:border-indigo-700/60 flex items-center justify-center shrink-0 text-indigo-600 dark:text-indigo-300">
+                                <Radio class="h-4 w-4" />
+                              </div>
+                              <div class="min-w-0">
+                                <div
+                                  v-if="explorerLinkedRelations.parentChannels.length === 1"
+                                  class="text-[10px] font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 leading-tight truncate"
+                                >
+                                  {{ t('explorer.linkedChatGroup') }}
+                                </div>
+                                <div class="text-xs font-bold text-gray-900 dark:text-gray-100 truncate leading-snug mt-0.5">
+                                  {{ parent.displayTitle }}
+                                </div>
+                                <div
+                                  v-if="parent.handleLabel !== parent.displayTitle"
+                                  class="text-[11px] font-mono tabular-nums text-gray-500 dark:text-gray-400 truncate leading-tight mt-0.5"
+                                >
+                                  {{ parent.handleLabel }}
+                                </div>
+                              </div>
+                            </div>
+                            <div class="flex items-center gap-0.5 shrink-0 text-[11px] font-bold text-indigo-600 dark:text-indigo-300 group-hover:text-indigo-700 dark:group-hover:text-indigo-200">
+                              <span>{{ t('explorer.exploreLinkedAction') }}</span>
+                              <ChevronRight class="h-3.5 w-3.5 transition-transform duration-200 group-hover:translate-x-0.5" />
+                            </div>
+                          </button>
+                          <a
+                            v-if="parent.telegramUrl"
+                            :href="parent.telegramUrl"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            @click.stop
+                            class="px-2.5 flex items-center justify-center border-l border-indigo-200/70 dark:border-indigo-800/60 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-100/80 dark:hover:bg-indigo-900/60 hover:text-indigo-800 dark:hover:text-indigo-200 transition-colors shrink-0"
+                            :title="t('explorer.openLinkedInTelegram')"
+                            :aria-label="t('explorer.openLinkedInTelegram')"
+                          >
+                            <ExternalLink class="h-3.5 w-3.5" />
+                          </a>
                         </div>
                       </div>
-                      <div class="flex items-center gap-1 shrink-0 text-[11px] font-bold text-indigo-600 dark:text-indigo-300 group-hover:text-indigo-700 dark:group-hover:text-indigo-200">
-                        <span>{{ t('explorer.exploreLinkedAction') }}</span>
-                        <ChevronRight class="h-3.5 w-3.5 transition-transform duration-200 group-hover:translate-x-0.5" />
-                      </div>
-                    </button>
+                    </div>
+
+                    <!-- Subtle Pending State (only while resolving and nothing already displayed from metadata) -->
+                    <div
+                      v-if="isResolvingLinkedGroups && !explorerLinkedRelations.hasAny"
+                      class="px-3 py-2 rounded-xl border border-gray-200/75 dark:border-gray-700/65 bg-gray-50/70 dark:bg-gray-900/35 flex items-center gap-2 text-[11px] font-medium text-gray-500 dark:text-gray-400"
+                    >
+                      <Loader2 class="h-3.5 w-3.5 animate-spin text-teal-500 shrink-0" />
+                      <span class="truncate">{{ t('explorer.checkingLinkedGroup') }}</span>
+                    </div>
                   </div>
 
                   <!-- Channel Classification Badge (SystemOne AI) & Channel Language Tag Div -->
