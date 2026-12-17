@@ -158,6 +158,12 @@ import {
   type MergedExplorerLinkedRelations,
 } from "./utils/remoteLinkedGroups";
 import {
+  extractPostNumericId,
+  lookupPostThreadsBatch,
+  type PostThreadRecord,
+} from "./utils/remotePostThreads";
+import PostThreadCard from "./components/explorer/PostThreadCard.vue";
+import {
   pruneOldPostsIndexedDB,
   initListenPostsIndexedDB,
   getCachedPostsIndexedDB as getCachedPostsFromIndexedDB,
@@ -15808,6 +15814,123 @@ const exploreLinkedChannel = () => {
   exploreLinkedTarget(target);
 };
 
+// Post Comments Threads lookup for Explorer channels with a linked discussion group
+const explorerPostThreads = ref<Record<string, PostThreadRecord>>({});
+const isLoadingExplorerThreads = ref(false);
+const explorerThreadsRequestedKeys = new Set<string>();
+let explorerThreadsAbortController: AbortController | null = null;
+let explorerThreadsRequestId = 0;
+
+const resetExplorerPostThreads = () => {
+  explorerThreadsRequestId++;
+  if (explorerThreadsAbortController) {
+    explorerThreadsAbortController.abort();
+    explorerThreadsAbortController = null;
+  }
+  explorerPostThreads.value = {};
+  explorerThreadsRequestedKeys.clear();
+  isLoadingExplorerThreads.value = false;
+};
+
+const explorerThreadParentChatKey = computed(() => {
+  const fromResolve = explorerLinkedGroupResolve.value?.as_channel?.channel_key;
+  if (fromResolve && String(fromResolve).trim()) return String(fromResolve).trim();
+  const fromMeta = metadata.value?.username;
+  if (fromMeta && String(fromMeta).trim()) return String(fromMeta).trim();
+  return String(currentChannelName.value || "").trim();
+});
+
+const explorerThreadFallbackGroupUsername = computed(() => {
+  const lg = explorerLinkedRelations.value.linkedGroup;
+  if (!lg || !lg.isPublic) return "";
+  return String(lg.target || "").trim().replace(/^@+/, "");
+});
+
+const syncExplorerPostThreads = async () => {
+  if (!explorerLinkedRelations.value.linkedGroup) return;
+  const chatKey = explorerThreadParentChatKey.value;
+  if (!chatKey || posts.value.length === 0) return;
+
+  const chatPrefix = chatKey.toLowerCase();
+  const pendingItems: Array<{ postKey: string; postId: number }> = [];
+  const pendingIds: number[] = [];
+  const seenPendingIds = new Set<number>();
+
+  for (const post of posts.value) {
+    if (!post?.key) continue;
+    const reqKey = `${chatPrefix}:${post.key}`;
+    if (explorerThreadsRequestedKeys.has(reqKey)) continue;
+    const postId = extractPostNumericId(post);
+    if (!postId) continue;
+
+    explorerThreadsRequestedKeys.add(reqKey);
+    pendingItems.push({ postKey: post.key, postId });
+    if (!seenPendingIds.has(postId)) {
+      seenPendingIds.add(postId);
+      pendingIds.push(postId);
+    }
+  }
+
+  if (pendingIds.length === 0) return;
+
+  const reqId = ++explorerThreadsRequestId;
+  if (!explorerThreadsAbortController) {
+    explorerThreadsAbortController = new AbortController();
+  }
+  const signal = explorerThreadsAbortController.signal;
+  isLoadingExplorerThreads.value = true;
+
+  try {
+    const foundMap = await lookupPostThreadsBatch(chatKey, pendingIds, { signal });
+    if (signal.aborted || chatKey.toLowerCase() !== explorerThreadParentChatKey.value.toLowerCase()) {
+      return;
+    }
+
+    if (foundMap.size > 0) {
+      const next = { ...explorerPostThreads.value };
+      let changed = false;
+      for (const item of pendingItems) {
+        const thread = foundMap.get(item.postId);
+        if (thread) {
+          next[item.postKey] = thread;
+          changed = true;
+        }
+      }
+      if (changed) {
+        explorerPostThreads.value = next;
+      }
+    }
+  } finally {
+    if (reqId === explorerThreadsRequestId) {
+      isLoadingExplorerThreads.value = false;
+    }
+  }
+};
+
+const explorerPostsLookupSignature = computed(() => {
+  const list = posts.value;
+  if (list.length === 0) return "0";
+  return `${list.length}:${list[0]?.key || ""}:${list[list.length - 1]?.key || ""}`;
+});
+
+watch(
+  [
+    () => Boolean(explorerLinkedRelations.value.linkedGroup),
+    explorerThreadParentChatKey,
+    explorerPostsLookupSignature,
+  ],
+  ([hasLinkedGroup, chatKey]) => {
+    if (!hasLinkedGroup || !chatKey || posts.value.length === 0) return;
+    void syncExplorerPostThreads();
+  },
+  { flush: "post" }
+);
+
+const exploreLinkedTargetFromModal = (target: string) => {
+  selectedPost.value = null;
+  exploreLinkedTarget(target);
+};
+
 const isScrapingDisabled = ref(false);
 const isRepeatScheduleMode = ref(false);
 let longPressTimer: ReturnType<typeof setTimeout> | null = null;
@@ -17419,6 +17542,7 @@ const searchChannel = async () => {
   explorerLinkedGroupResolve.value = null;
   isResolvingLinkedGroups.value = false;
   linkedGroupLookupRequestId++;
+  resetExplorerPostThreads();
   
   let name = parsedInput.name;
   const binit = parsedInput.binit;
@@ -25052,6 +25176,14 @@ onUnmounted(() => {
                           >
                         </div>
                       </div>
+                      <!-- Linked Group Comments Thread -->
+                      <PostThreadCard
+                        v-if="explorerPostThreads[post.key]"
+                        :thread="explorerPostThreads[post.key]"
+                        :fallback-group-username="explorerThreadFallbackGroupUsername"
+                        @open-lightbox="openLightbox"
+                        @explore-target="exploreLinkedTarget"
+                      />
                       <!-- Raw Post Debug -->
                       <details
                         class="bg-gray-50/50 dark:bg-gray-900/30 rounded-xl border border-gray-200/50 dark:border-gray-700/50 p-4 text-xs transition-colors hover:bg-gray-50 dark:hover:bg-gray-900/50"
@@ -27278,6 +27410,15 @@ onUnmounted(() => {
                       </span>
                     </div>
                   </div>
+
+                  <!-- Linked Group Comments Thread -->
+                  <PostThreadCard
+                    v-if="selectedPost.key && explorerPostThreads[selectedPost.key]"
+                    :thread="explorerPostThreads[selectedPost.key]"
+                    :fallback-group-username="explorerThreadFallbackGroupUsername"
+                    @open-lightbox="openLightbox"
+                    @explore-target="exploreLinkedTargetFromModal"
+                  />
 
                   <!-- Collapsible Raw Post Debug -->
                   <details
