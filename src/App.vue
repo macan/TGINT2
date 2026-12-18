@@ -162,6 +162,13 @@ import {
   lookupPostThreadsBatch,
   type PostThreadRecord,
 } from "./utils/remotePostThreads";
+import {
+  buildRewindLookupCandidates,
+  classifyRewindStatus,
+  hasActionableRewindAnchor,
+  lookupChannelRewindCandidates,
+  type ChannelRewindRecord,
+} from "./utils/remoteRewinds";
 import PostThreadCard from "./components/explorer/PostThreadCard.vue";
 import {
   pruneOldPostsIndexedDB,
@@ -12414,7 +12421,14 @@ let loadMorePostsAbortController: AbortController | null = null;
 let pollLatestPostsAbortController: AbortController | null = null;
 
 const pollLatestPosts = async () => {
-  if (!currentChannelName.value || activeTab.value !== 'explorer') return;
+  if (
+    !currentChannelName.value ||
+    activeTab.value !== 'explorer' ||
+    isExplorerRewindMode.value ||
+    isExplorerAutoPollDisabledForChannel.value
+  ) {
+    return;
+  }
   const pollChannel = currentChannelName.value;
   const pollReqId = explorerRequestId;
 
@@ -12435,7 +12449,9 @@ const pollLatestPosts = async () => {
     if (
       pollChannel !== currentChannelName.value ||
       pollReqId !== explorerRequestId ||
-      activeTab.value !== 'explorer'
+      activeTab.value !== 'explorer' ||
+      isExplorerRewindMode.value ||
+      isExplorerAutoPollDisabledForChannel.value
     ) {
       return;
     }
@@ -12525,7 +12541,14 @@ const pollLatestPosts = async () => {
 let pollingTimer: any = null;
 watch(activeTab, (newTab) => {
   if (newTab === 'explorer') {
+    if (pollingTimer) clearInterval(pollingTimer);
     pollingTimer = setInterval(pollLatestPosts, 30000);
+    if (
+      currentChannelName.value &&
+      explorerRewindCheckedChannel.value.toLowerCase() !== currentChannelName.value.toLowerCase()
+    ) {
+      void fetchExplorerRewindStatus(currentChannelName.value, metadata.value);
+    }
   } else {
     if (pollingTimer) clearInterval(pollingTimer);
     if (pollLatestPostsAbortController) {
@@ -15931,6 +15954,195 @@ const exploreLinkedTargetFromModal = (target: string) => {
   exploreLinkedTarget(target);
 };
 
+// Channel Post-ID Rewind Detection & Per-Channel Rewind Feed Mode
+const explorerRewindRecord = ref<ChannelRewindRecord | null>(null);
+const isCheckingExplorerRewind = ref(false);
+const isExplorerRewindMode = ref(false);
+const isExplorerAutoPollDisabledForChannel = ref(false);
+const isSwitchingRewindMode = ref(false);
+const explorerRewindCheckedChannel = ref("");
+let explorerRewindLookupRequestId = 0;
+let explorerRewindFeedAbortController: AbortController | null = null;
+
+const explorerRewindStatusInfo = computed(() =>
+  classifyRewindStatus(explorerRewindRecord.value)
+);
+
+const explorerRewindStatusLabel = computed(() => {
+  const { statusKey, rawStatus } = explorerRewindStatusInfo.value;
+  if (statusKey === "rewind_confirmed") return t("explorer.rewind.statusConfirmed");
+  if (statusKey === "rewind_suspected") return t("explorer.rewind.statusSuspected");
+  if (statusKey === "tail_deleted") return t("explorer.rewind.statusTailDeleted");
+  if (statusKey === "minor_drop") return t("explorer.rewind.statusMinorDrop");
+  return rawStatus
+    .split(/[_\s-]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+});
+
+const resetExplorerRewindState = () => {
+  explorerRewindLookupRequestId++;
+  if (explorerRewindFeedAbortController) {
+    explorerRewindFeedAbortController.abort();
+    explorerRewindFeedAbortController = null;
+  }
+  explorerRewindRecord.value = null;
+  isCheckingExplorerRewind.value = false;
+  isExplorerRewindMode.value = false;
+  isExplorerAutoPollDisabledForChannel.value = false;
+  isSwitchingRewindMode.value = false;
+  explorerRewindCheckedChannel.value = "";
+};
+
+const fetchExplorerRewindStatus = async (
+  targetName: string,
+  meta: Record<string, any> | null,
+  signal?: AbortSignal,
+  preflightPromise?: Promise<ChannelRewindRecord | null> | null,
+  preflightTarget?: string
+) => {
+  const reqId = ++explorerRewindLookupRequestId;
+  const candidates = buildRewindLookupCandidates(targetName, meta);
+  explorerRewindCheckedChannel.value = targetName || "";
+  if (candidates.length === 0) {
+    explorerRewindRecord.value = null;
+    isCheckingExplorerRewind.value = false;
+    return;
+  }
+
+  isCheckingExplorerRewind.value = true;
+  try {
+    let record: ChannelRewindRecord | null = null;
+    const preflightCandidates = preflightTarget ? buildRewindLookupCandidates(preflightTarget) : [];
+    const preflightSet = new Set(preflightCandidates.map((c) => c.toLowerCase()));
+    const remaining = candidates.filter((c) => !preflightSet.has(c.toLowerCase()));
+
+    if (preflightPromise && preflightCandidates.length > 0) {
+      record = await preflightPromise;
+      if (reqId !== explorerRewindLookupRequestId || signal?.aborted) return;
+    }
+
+    if (!record && remaining.length > 0) {
+      record = await lookupChannelRewindCandidates(remaining, { signal });
+      if (reqId !== explorerRewindLookupRequestId || signal?.aborted) return;
+    } else if (!record && !preflightPromise) {
+      record = await lookupChannelRewindCandidates(candidates, { signal });
+      if (reqId !== explorerRewindLookupRequestId || signal?.aborted) return;
+    }
+
+    explorerRewindRecord.value = record;
+  } catch (err: any) {
+    if (err?.name !== "AbortError" && reqId === explorerRewindLookupRequestId) {
+      explorerRewindRecord.value = null;
+    }
+  } finally {
+    if (reqId === explorerRewindLookupRequestId) {
+      isCheckingExplorerRewind.value = false;
+    }
+  }
+};
+
+const toggleExplorerRewindMode = async () => {
+  const record = explorerRewindRecord.value;
+  const targetChannel = currentChannelName.value;
+  if (!record || !targetChannel || isSwitchingRewindMode.value) return;
+  if (!hasActionableRewindAnchor(record)) return;
+
+  const nextRewindMode = !isExplorerRewindMode.value;
+  const liveMaxPostId = Number(record.live_max_post_id);
+
+  // Cancel any in-flight polling, load-more, or previous rewind switch request
+  if (pollLatestPostsAbortController) {
+    pollLatestPostsAbortController.abort();
+    pollLatestPostsAbortController = null;
+  }
+  if (loadMorePostsAbortController) {
+    loadMorePostsAbortController.abort();
+    loadMorePostsAbortController = null;
+  }
+  if (explorerRewindFeedAbortController) {
+    explorerRewindFeedAbortController.abort();
+  }
+
+  const controller = new AbortController();
+  explorerRewindFeedAbortController = controller;
+  const currentReqId = ++explorerRequestId;
+
+  isExplorerRewindMode.value = nextRewindMode;
+  isExplorerAutoPollDisabledForChannel.value = nextRewindMode;
+  isSwitchingRewindMode.value = true;
+  isLoadingMore.value = false;
+
+  // Reset post feed state for this channel before refetching
+  posts.value = [];
+  selectedUsernamesExplorer.value = [];
+  postsRenderLimit.value = 50;
+  hasMorePosts.value = true;
+  resetExplorerPostThreads();
+
+  const feedUrl = nextRewindMode
+    ? `https://i.gogingko.net/api/v1/last/${encodeURIComponent(targetChannel)}?n=25&b=${liveMaxPostId}`
+    : `https://i.gogingko.net/api/v1/last/${encodeURIComponent(targetChannel)}?n=25`;
+
+  try {
+    const res = await fetch(feedUrl, {
+      headers: {
+        "x-gos-rawcontent": "1",
+      },
+      signal: controller.signal,
+    });
+    if (
+      controller.signal.aborted ||
+      currentReqId !== explorerRequestId ||
+      targetChannel !== currentChannelName.value
+    ) {
+      return;
+    }
+
+    if (res.ok) {
+      const postsData = await res.json();
+      if (
+        controller.signal.aborted ||
+        currentReqId !== explorerRequestId ||
+        targetChannel !== currentChannelName.value
+      ) {
+        return;
+      }
+
+      const parsedPosts = Array.isArray(postsData)
+        ? postsData
+        : postsData?.data || postsData?.posts || postsData?.items || [];
+
+      const cleanExpected = targetChannel.replace(/^-100/, "").toLowerCase();
+      const verifiedFeedPosts = parsedPosts.filter((p: any) => {
+        const key = String(p?.key || p?.id || "");
+        if (key.includes(".")) {
+          return key.split(".")[0].toLowerCase().replace(/^-100/, "") === cleanExpected;
+        }
+        return true;
+      });
+
+      posts.value = verifiedFeedPosts;
+      hasMorePosts.value = verifiedFeedPosts.length > 0;
+    } else {
+      hasMorePosts.value = false;
+    }
+  } catch (err: any) {
+    if (err?.name !== "AbortError") {
+      console.error("Failed to switch rewind feed mode:", err);
+      hasMorePosts.value = false;
+    }
+  } finally {
+    if (explorerRewindFeedAbortController === controller) {
+      explorerRewindFeedAbortController = null;
+    }
+    if (currentReqId === explorerRequestId) {
+      isSwitchingRewindMode.value = false;
+    }
+  }
+};
+
 const isScrapingDisabled = ref(false);
 const isRepeatScheduleMode = ref(false);
 let longPressTimer: ReturnType<typeof setTimeout> | null = null;
@@ -17543,6 +17755,7 @@ const searchChannel = async () => {
   isResolvingLinkedGroups.value = false;
   linkedGroupLookupRequestId++;
   resetExplorerPostThreads();
+  resetExplorerRewindState();
   
   let name = parsedInput.name;
   const binit = parsedInput.binit;
@@ -17610,6 +17823,10 @@ const searchChannel = async () => {
     const initialLinkedGroupPromise = resolveLinkedGroup(initialName, {
       signal: abortSignal,
     }).catch(() => null);
+    const initialRewindPromise = lookupChannelRewindCandidates(
+      buildRewindLookupCandidates(initialName),
+      { signal: abortSignal }
+    ).catch(() => null);
 
     let metaRes = await metaPromise;
     if (currentReqId !== explorerRequestId) return;
@@ -17760,6 +17977,15 @@ const searchChannel = async () => {
       metaData,
       abortSignal,
       initialLinkedGroupPromise,
+      initialName
+    );
+
+    // Lookup channel post-ID rewind status asynchronously (non-blocking; keeps normal feed)
+    void fetchExplorerRewindStatus(
+      name,
+      metaData,
+      abortSignal,
+      initialRewindPromise,
       initialName
     );
 
@@ -20712,7 +20938,7 @@ onUnmounted(() => {
 
 <template>
   <div
-    class="min-h-screen bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-gray-100 transition-colors duration-200"
+    class="min-h-screen overflow-x-clip bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-gray-100 transition-colors duration-200"
   >
     <!-- Share Card Standalone Page -->
     <div v-if="isShareCardView && shareCardPost" class="w-full max-w-2xl md:max-w-3xl lg:max-w-4xl xl:max-w-5xl mx-auto py-12 px-4 sm:px-6">
@@ -23071,7 +23297,7 @@ onUnmounted(() => {
           <!-- Profile Sidebar -->
           <div
             v-show="isProfileVisible"
-            class="lg:col-span-4 xl:col-span-3 space-y-6 transition-all duration-500 origin-left"
+            class="lg:col-span-4 xl:col-span-3 min-w-0 space-y-6 transition-all duration-500 origin-left"
           >
             <div
               class="bg-white dark:bg-gray-800 rounded-3xl shadow-sm border border-gray-200/60 dark:border-gray-700/60 overflow-hidden relative group"
@@ -23293,6 +23519,114 @@ onUnmounted(() => {
                     >
                       <Loader2 class="h-3.5 w-3.5 animate-spin text-teal-500 shrink-0" />
                       <span class="truncate">{{ t('explorer.checkingLinkedGroup') }}</span>
+                    </div>
+                  </div>
+
+                  <!-- Post-ID Rewind Detection & Per-Channel Rewind Mode Switch -->
+                  <div
+                    v-if="explorerRewindRecord"
+                    class="mb-3.5 rounded-xl border px-3 py-2.5 transition-colors"
+                    :class="
+                      explorerRewindStatusInfo.severity === 'high'
+                        ? 'bg-rose-50/75 dark:bg-rose-950/30 border-rose-200/85 dark:border-rose-800/60'
+                        : explorerRewindStatusInfo.severity === 'medium'
+                          ? 'bg-amber-50/75 dark:bg-amber-950/30 border-amber-200/85 dark:border-amber-800/60'
+                          : 'bg-slate-50/85 dark:bg-slate-900/45 border-slate-200/85 dark:border-slate-700/70'
+                    "
+                    :title="explorerRewindRecord.reason || undefined"
+                  >
+                    <div class="flex flex-wrap items-start justify-between gap-2.5">
+                      <div class="flex items-start gap-2.5 min-w-0">
+                        <div
+                          class="w-7 h-7 rounded-lg border flex items-center justify-center shrink-0 mt-0.5"
+                          :class="
+                            explorerRewindStatusInfo.severity === 'high'
+                              ? 'bg-rose-100/85 dark:bg-rose-900/50 border-rose-200/80 dark:border-rose-800/60 text-rose-700 dark:text-rose-300'
+                              : explorerRewindStatusInfo.severity === 'medium'
+                                ? 'bg-amber-100/85 dark:bg-amber-900/50 border-amber-200/80 dark:border-amber-800/60 text-amber-700 dark:text-amber-300'
+                                : 'bg-slate-100 dark:bg-slate-800 border-slate-200/80 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                          "
+                        >
+                          <RotateCcw class="h-3.5 w-3.5" />
+                        </div>
+
+                        <div class="min-w-0">
+                          <div
+                            class="text-xs font-semibold leading-snug"
+                            :class="
+                              explorerRewindStatusInfo.severity === 'high'
+                                ? 'text-rose-800 dark:text-rose-200'
+                                : explorerRewindStatusInfo.severity === 'medium'
+                                  ? 'text-amber-800 dark:text-amber-200'
+                                  : 'text-slate-800 dark:text-slate-200'
+                            "
+                          >
+                            {{ explorerRewindStatusLabel }}
+                          </div>
+
+                          <div class="mt-0.5 flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                            <span v-if="explorerRewindRecord.live_max_post_id != null">
+                              {{ t('explorer.rewind.liveMaxShort') }} #{{ Number(explorerRewindRecord.live_max_post_id).toLocaleString() }}
+                            </span>
+                            <span
+                              v-if="explorerRewindRecord.live_max_post_id != null && explorerRewindRecord.saved_max_post_id != null"
+                              aria-hidden="true"
+                              class="text-slate-400 dark:text-slate-600"
+                            >·</span>
+                            <span v-if="explorerRewindRecord.saved_max_post_id != null">
+                              {{ t('explorer.rewind.savedMaxShort') }} #{{ Number(explorerRewindRecord.saved_max_post_id).toLocaleString() }}
+                            </span>
+                            <span
+                              v-if="explorerRewindRecord.post_id_drop != null && Number(explorerRewindRecord.post_id_drop) > 0"
+                              class="text-slate-500 dark:text-slate-400"
+                            >
+                              (−{{ Number(explorerRewindRecord.post_id_drop).toLocaleString() }})
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        v-if="hasActionableRewindAnchor(explorerRewindRecord)"
+                        type="button"
+                        role="switch"
+                        :aria-checked="isExplorerRewindMode"
+                        :disabled="isSwitchingRewindMode"
+                        @click="toggleExplorerRewindMode"
+                        class="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors shrink-0 whitespace-nowrap cursor-pointer disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500/60"
+                        :class="
+                          isExplorerRewindMode
+                            ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100'
+                            : 'bg-white/90 dark:bg-slate-900/75 text-slate-700 dark:text-slate-200 border-slate-200/90 dark:border-slate-700 hover:bg-white dark:hover:bg-slate-800'
+                        "
+                        :title="t('explorer.rewind.switchTooltip', { id: explorerRewindRecord.live_max_post_id })"
+                      >
+                        <Loader2 v-if="isSwitchingRewindMode" class="h-3 w-3 animate-spin shrink-0" />
+                        <span>{{ t('explorer.rewind.modeLabel') }}</span>
+                        <span
+                          class="relative inline-flex h-4 w-7 items-center rounded-full transition-colors shrink-0"
+                          :class="
+                            isExplorerRewindMode
+                              ? 'bg-teal-500 dark:bg-teal-600'
+                              : 'bg-slate-300 dark:bg-slate-700'
+                          "
+                          aria-hidden="true"
+                        >
+                          <span
+                            class="inline-block h-3 w-3 rounded-full bg-white shadow-xs transition-transform duration-150"
+                            :class="isExplorerRewindMode ? 'translate-x-3.5' : 'translate-x-0.5'"
+                          />
+                        </span>
+                      </button>
+                    </div>
+
+                    <div
+                      v-if="isExplorerRewindMode && explorerRewindRecord.live_max_post_id != null"
+                      class="mt-2 pt-2 border-t border-black/5 dark:border-white/10 flex items-center justify-between gap-2 flex-wrap text-[11px] text-slate-600 dark:text-slate-300"
+                    >
+                      <span class="font-mono tabular-nums">
+                        {{ t('explorer.rewind.activeBanner', { id: explorerRewindRecord.live_max_post_id }) }}
+                      </span>
                     </div>
                   </div>
 
@@ -24235,7 +24569,7 @@ onUnmounted(() => {
                 </h3>
 
                 <div
-                  class="flex bg-gray-100 dark:bg-gray-900/50 p-1 rounded-xl border border-gray-200 dark:border-gray-700 self-start sm:self-auto shrink-0"
+                  class="flex bg-gray-100 dark:bg-gray-900/50 p-1 rounded-xl border border-gray-200 dark:border-gray-700 self-start sm:self-auto shrink-0 max-w-full overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
                 >
                   <button
                     @click="viewMode = 'list'"
@@ -24317,10 +24651,39 @@ onUnmounted(() => {
               </div>
 
               <div
-                v-if="posts.length === 0"
-                class="bg-white dark:bg-gray-800 rounded-2xl shadow-sm border border-gray-200 dark:border-gray-700 p-8 text-center text-gray-500 dark:text-gray-400"
+                v-if="isSwitchingRewindMode"
+                class="bg-white dark:bg-gray-800 rounded-2xl border border-gray-200 dark:border-gray-700 p-8 text-center text-gray-500 dark:text-gray-400 flex flex-col items-center justify-center gap-2.5"
               >
-                {{ t('explorer.noPostsFound') }}
+                <Loader2 class="h-5 w-5 animate-spin text-teal-600 dark:text-teal-400" />
+                <span class="text-xs font-medium">
+                  {{
+                    isExplorerRewindMode && explorerRewindRecord?.live_max_post_id != null
+                      ? t('explorer.rewind.loadingRewindFeed', { id: explorerRewindRecord.live_max_post_id })
+                      : t('explorer.rewind.loadingStandardFeed')
+                  }}
+                </span>
+              </div>
+
+              <div
+                v-else-if="posts.length === 0"
+                class="bg-white dark:bg-gray-800 rounded-2xl shadow-sm border border-gray-200 dark:border-gray-700 p-8 text-center text-gray-500 dark:text-gray-400 space-y-3"
+              >
+                <p>
+                  {{
+                    isExplorerRewindMode && explorerRewindRecord?.live_max_post_id != null
+                      ? t('explorer.rewind.noPostsInRewindMode', { id: explorerRewindRecord.live_max_post_id })
+                      : t('explorer.noPostsFound')
+                  }}
+                </p>
+                <button
+                  v-if="isExplorerRewindMode"
+                  type="button"
+                  @click="toggleExplorerRewindMode"
+                  class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/60 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                >
+                  <RotateCcw class="h-3.5 w-3.5" />
+                  <span>{{ t('explorer.rewind.returnToNormalFeed') }}</span>
+                </button>
               </div>
 
               <div v-else>
@@ -24570,7 +24933,14 @@ onUnmounted(() => {
                       @click="scrollToPost(item.post.key)"
                     >
                       <div
-                        class="absolute -top-8 left-1/2 -translate-x-1/2 px-2 py-1 bg-gray-900 text-white text-[10px] rounded opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap pointer-events-none z-30 shadow-md"
+                        class="hidden group-hover:block absolute -top-8 px-2 py-1 bg-gray-900 text-white text-[10px] rounded whitespace-nowrap pointer-events-none z-30 shadow-md"
+                        :class="
+                          item.position > 82
+                            ? 'right-0'
+                            : item.position < 18
+                              ? 'left-0'
+                              : 'left-1/2 -translate-x-1/2'
+                        "
                       >
                         {{
                           item.dateLabel || (item.post?.data?.date ? format(new Date(item.post.data.date), "MMM d, HH:mm") : '')
