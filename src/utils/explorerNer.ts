@@ -14,6 +14,12 @@ import {
   type WorkerMlSpan,
 } from "./nerMlClient";
 import { EXPLORER_NER_ML_CJK_VERSION, hasCjkCharacters } from "./nerCjkUtils";
+import {
+  buildCjkWordBoundaryIndex,
+  isAlignedToCjkWordBoundaries,
+  stripCjkLeadNoiseExtended,
+  validateAndCleanCjkEntitySpan,
+} from "./nerCjkSanitizer";
 
 export type NerClassId =
   | "person"
@@ -159,8 +165,8 @@ export const RELATION_CLASS_MAP = new Map<RelationClassId, RelationClassMeta>(
   RELATION_CLASSES.map((r) => [r.id, r])
 );
 
-export const EXPLORER_NER_EXTRACTOR_VERSION = 2;
-export const EXPLORER_NER_LOCAL_VERSION = 2;
+export const EXPLORER_NER_EXTRACTOR_VERSION = 3;
+export const EXPLORER_NER_LOCAL_VERSION = 3;
 export { EXPLORER_NER_ML_CJK_VERSION };
 
 export function isRecordUpgradeableToCurrentMl(
@@ -845,8 +851,13 @@ const RX_ADDR_EN =
 const RX_ADDR_CJK_TRANSLATED =
   /(?:唐寧街(?:\d+號)?|唐宁街(?:\d+号)?|賓夕法尼亞大道(?:\d+號)?|宾夕法尼亚大道(?:\d+号)?|香榭麗舍(?:大道|大街)|香榭丽舍(?:大道|大街)|第五大道|第五街|華爾街(?:\d+號)?|华尔街(?:\d+号)?|百老匯(?:大道)?|艦隊街|牛津街|攝政街|皮卡迪利(?:廣場|圓環)|特拉法加(?:廣場|廣塲)|愛麗舍宮|愛麗榭宮|白金漢宮|白金汉宫|肯辛頓宮|溫莎(?:城堡|堡)|西敏宮|威斯敏斯特(?:宮|教堂)|國會(?:山莊|山|大廈|大樓)|国会山|白宮|白宫|五角(?:大廈|大樓)|五角大楼|克里姆林宮|克里姆林宫|克宮|克宫|紅場|红场|盧比揚卡|中南海|人民大會堂|人民大会堂|天安門廣場|天安门广场|故宮博物院|青瓦台|龍山總統府|首相官邸|聯合國總部|联合国总部|世貿中心|時代(?:廣場|廣塲)|希斯(?:路|羅)機場|希思罗机场|蓋特威克機場|格域機場|史坦斯特機場|甘迺迪機場|肯尼迪机场|紐(?:華|瓦)克機場|戴高樂機場|法蘭克福機場|史基(?:浦|蒲)機場|羽田機場|成田機場|關西機場|仁川(?:國際)?機場|樟宜機場|赤鱲角機場|香港國際機場|桃園(?:國際)?機場|松山機場|大興(?:國際)?機場|首都(?:國際)?機場|啟德郵輪碼頭|啟德體育園|西九龍(?:高鐵)?站|高鐵西九龍站|紅磡(?:車|港鐵)?站|金鐘添馬公園|添馬艦|香港政府總部|政府總部|政府总部|禮賓府|中聯辦|中联办|國安公署|駐港部隊大廈|終審法院|高等法院|西九龍裁判法院|東區裁判法院|荔枝角收押所|赤柱監獄|壁屋監獄|羅湖口岸|落馬洲(?:支線)?口岸|皇崗口岸|深圳灣口岸|蓮塘口岸|港珠澳大橋口岸|太古廣場|國際金融中心|環球貿易廣場|朗豪坊|海港城|又一城|置地廣場|合和中心|長江集團中心|中銀大廈|匯豐總行大廈|香港會展中心|灣仔會展|彌敦道|皇后大道(?:中|東|西)?|軒尼詩道|干諾道(?:中|西)?|德輔道(?:中|西)?|遮打道|亞皆老街|西洋菜(?:南|北)?街|波斯富街|羅素街|廣東道|上海街|駱克道)/g;
 
-const RX_ADDR_CJK_STRUCTURED =
-  /(?:[\u4e00-\u9fff]{2,6}(?:區|区|市|縣|县))?(?:[東西南北中]?[\u4e00-\u9fff]{2,8}(?:大道[東西南北中]?|馬路|马路|海旁|斜路|公路|街|道[東西南北中]?|路(?:[一二三四五六七八九十]+段)?|巷|弄|里|坊|徑))\s*(?:\d+(?:至\d+)?[A-Za-z]?[號号]|[一二三四五六七八九十百千]+[號号])(?:\s*\d+[樓層层F字樓楼座室鋪舖])?|[\u4e00-\u9fffA-Za-z0-9]{2,12}(?:\d+[號号])?(?:商業大廈|商业大厦|工業大廈|工业大厦|工廈|商場|商场|廣場|廣塲|广场|大廈|大厦|大樓|大楼|機場|机场|火車站|火车站|高鐵站|高铁站|地鐵站|地铁站|港鐵站|碼頭|码头|口岸|海軍基地|空軍基地|軍事基地|基地|大使館|大使馆|總領事館|总领事馆|領事館|领事馆|法院|裁判法院|監獄|监狱|收押所|警署|警察總部|警察总部|政府總部|政府总部)/g;
+const RX_CJK_CLAUSE_WORD_STOP =
+  "(?:此次|本次|這次|这次|這個|这个|那個|那个|這些|这些|那些|只會|只会|不會|不会|不能|無法|无法|沒有|没有|不是|已經|已经|正在|將會|将会|可以|可能|需要|必須|必须|應該|应该|屬於|属于|進行|进行|帶來|带来|造成|導致|导致|影響|影响|維護|维护|升級|升级|處理|处理|預計|预计|僅對|仅对|只對|只对|因為|因为|所以|如果|但是|雖然|虽然|而且|並且|并且|或者|以及|關於|关于|對於|对于|針對|针对|由於|由于|為了|为了|通過|通过|根據|根据|按照|隨著|随着|我們|我们|你們|你们|他們|他们|大家|各位|用戶|用户|客戶|客户|部分|所有|一些|任何|宣布|宣佈|召開|召开|舉行|举行|舉辦|举办|參加|参加|出席|發起|发起|落實|落实|簽署|签署|公布|發布|发布|頒布|颁布|實施|实施|推動|推动|制定|修訂|修订|違反|违反|執行|执行|前往|抵達|抵达|來到|来到|位於|位于|[在於于從从向往赴抵到對对為为給给讓让使並并将將把被是由與与和及的了着著过過仅僅只就都也还還已此本该該其某各每])";
+
+const RX_ADDR_CJK_STRUCTURED = new RegExp(
+  `(?:[\\u4e00-\\u9fff]{2,6}(?:區|区|市|縣|县))?(?:[東西南北中]?[\\u4e00-\\u9fff]{2,8}(?:大道[東西南北中]?|馬路|马路|海旁|斜路|公路|街|道[東西南北中]?|路(?:[一二三四五六七八九十]+段)?|巷|弄|里|坊|徑))\\s*(?:\\d+(?:至\\d+)?[A-Za-z]?[號号]|[一二三四五六七八九十百千]+[號号])(?:\\s*\\d+[樓層层F字樓楼座室鋪舖])?|(?:(?!${RX_CJK_CLAUSE_WORD_STOP})[\\u4e00-\\u9fffA-Za-z0-9]){2,10}(?:\\d+[號号])?(?:商業大廈|商业大厦|工業大廈|工业大厦|工廈|商場|商场|廣場|廣塲|广场|大廈|大厦|大樓|大楼|機場|机场|火車站|火车站|高鐵站|高铁站|地鐵站|地铁站|港鐵站|碼頭|码头|口岸|海軍基地|空軍基地|軍事基地|基地|大使館|大使馆|總領事館|总领事馆|領事館|领事馆|法院|裁判法院|監獄|监狱|收押所|警署|警察總部|警察总部|政府總部|政府总部)`,
+  "g"
+);
 
 const RX_ADDR_CJK_BLACKLIST =
   /^(?:這條|这條|这条|呢條|嗰條|一條|一条|整條|全條|大街|小巷|過馬|出街|逛街|行街|上路|問路|心路|活路|退路|後路|生路|死路|正路|歪路|大路|小路|中心|廣場舞|全場|現場|现场|商場內|大廈內|大樓內)/;
@@ -877,8 +888,12 @@ const RX_ORG_PARTY_EN =
 const RX_ORG_ACRO =
   /\b(?:NATO|WHO|IMF|WTO|UN|UNESCO|UNHCR|UNICEF|FBI|CIA|NSA|SEC|DOJ|DOD|FED|ECB|OPEC|BRICS|ASEAN|APEC|NASA|SpaceX|OpenAI|Anthropic|Google|DeepMind|Mistral|xAI|Apple|Microsoft|Meta|Nvidia|NVIDIA|Tesla|Amazon|TSMC|ASML|Intel|AMD|ARM|ByteDance|Tencent|Alibaba|Huawei|Samsung|Sony|HKEX|NYSE|NASDAQ|Binance|Coinbase|ICAC|Reuters|Bloomberg|BBC|CNN|AP|AFP|SCMP|Xinhua|TASS)\b/g;
 
-const RX_ORG_CJK =
-  /(?:中國人民解放軍|中国人民解放军|人民解放軍|人民解放军|中國共產黨|中国共产党|中共|中國國民黨|中国国民党|國民黨|国民党|民主進步黨|民主进步党|民進黨|民进党|台灣民眾黨|民众党|時代力量|民主建港協進聯盟|民建聯|香港工會聯合會|工聯會|新民黨|經民聯|公民黨|自由黨|民主黨|民主党|社民連|實政圓桌|自民黨|自民党|立憲民主黨|公明黨|維新會|共和黨|共和党|工黨|工党|保守黨|保守党|綠黨|绿党|統一俄羅斯黨|人民行動黨|執政黨|执政党|在野黨|反对派联盟|反對派聯盟|革命衛隊|革命卫队|國民警衛隊|国民警卫队|自衛隊|自卫队|維和部隊|特種部隊|特种部队|海軍陸戰隊|國防軍|武警部隊|武警|海警局|海警|廉政公署|警務處|國安處|入境處|海關|懲教署|金管局|證監會|证监会|港交所|聯準會|美联储|美聯儲|央視|央视|新華社|新华社|路透社|彭博社|美聯社|美联社|法新社|南華早報|南华早报|明報|星島日報|香港電台|無線電視|國軍|美軍|美军|俄軍|俄军|烏軍|乌军|以軍|以军|日軍|韓軍|英軍|法軍|北約部隊|聯軍)|[\u4e00-\u9fffA-Za-z0-9第]{2,10}(?:公司|集團|集团|控股|銀行|银行|交易所|部|委員會|委员会|管理局|局|署|院|廳|法院|最高法院|警署|警方|檢察院|检察院|檢方|检方|大學|大学|學院|学院|研究所|學會|协会|協會|聯合會|联合会|基金會|基金会|政黨|政党|黨團|戰區|战区|軍區|军区|艦隊|舰队|軍團|兵團|航空兵|裝甲師|步兵師|機械化旅|摩步旅|空降旅|砲兵旅|特戰旅|陸戰旅|防衛省|總參謀部|军情局|軍情局|安全局|情報局|中央銀行|中央银行|通訊社|通讯社|電視台|电视台|日報|日报|時報|时报|周刊)/g;
+const RX_ORG_CJK = new RegExp(
+  `(?:中國人民解放軍|中国人民解放军|人民解放軍|人民解放军|中國共產黨|中国共产党|中共|中國國民黨|中国国民党|國民黨|国民党|民主進步黨|民主进步党|民進黨|民进党|台灣民眾黨|民众党|時代力量|民主建港協進聯盟|民建聯|香港工會聯合會|工聯會|新民黨|經民聯|公民黨|自由黨|民主黨|民主党|社民連|實政圓桌|自民黨|自民党|立憲民主黨|公明黨|維新會|共和黨|共和党|工黨|工党|保守黨|保守党|綠黨|绿党|統一俄羅斯黨|人民行動黨|執政黨|执政党|在野黨|反对派联盟|反對派聯盟|革命衛隊|革命卫队|國民警衛隊|国民警卫队|自衛隊|自卫队|維和部隊|特種部隊|特种部队|海軍陸戰隊|國防軍|武警部隊|武警|海警局|海警|廉政公署|警務處|國安處|入境處|海關|懲教署|金管局|證監會|证监会|港交所|聯準會|美联储|美聯儲|央視|央视|新華社|新华社|路透社|彭博社|美聯社|美联社|法新社|南華早報|南华早报|明報|星島日報|香港電台|無線電視|國軍|美軍|美军|俄軍|俄军|烏軍|乌军|以軍|以军|日軍|韓軍|英軍|法軍|北約部隊|聯軍|國務院|国务院|立法院|行政院|司法院|監察院|监察院|參議院|参议院|眾議院|众议院|下議院|下议院|上議院|上议院|中科院|中國科學院|中国科学院|中情局|聯調局|联调局|國安局|国安局|移民局|稅務局|税务局|民航局|氣象局|气象局|消防署|警視廳|警视厅|衛健委|卫健委|發改委|发改委)` +
+    `|(?:(?:(?!${RX_CJK_CLAUSE_WORD_STOP})[\\u4e00-\\u9fff]){0,4}(?:外交|國防|国防|財政|财政|商務|商务|司法|內政|内政|教育|衛生|卫生|交通|能源|農業|农业|科技|工業|工业|民政|公安|國安|国安|安全|情報|情报|軍情|军情|海關|海关|稅務|税务|移民|入境|警務|警务|消防|民航|氣象|气象|統計|统计|審計|审计|郵政|邮政|專利|专利|市場監管|市场监管|生態環境|生态环境|自然資源|自然资源|應急管理|应急管理|文化旅遊|文化旅游|中央宣傳|中央宣传|統戰|统战|總參謀|总参谋|參謀|参谋|國務|国务|最高人民|科學|科学|工程|社會科學|社会科学)(?:部|局|署|院|廳|厅)(?![分署门門长長件位落队隊下首曲部面势勢限子士名]))` +
+    `|(?:(?!${RX_CJK_CLAUSE_WORD_STOP})[\\u4e00-\\u9fffA-Za-z0-9第]){2,8}(?:有限公司|股份有限公司|科技公司|公司|集團|集团|控股|銀行|银行|交易所|委員會|委员会|管理局|監管局|监管局|檢察院|检察院|最高法院|高等法院|地方法院|人民法院|裁判法院|警署|警察局|公安局|警方|檢方|检方|大學|大学|學院|学院|研究所|研究院|學會|协会|協會|聯合會|联合会|基金會|基金会|政黨|政党|黨團|戰區|战区|軍區|军区|艦隊|舰队|軍團|兵團|航空兵|裝甲師|步兵師|機械化旅|摩步旅|空降旅|砲兵旅|特戰旅|陸戰旅|防衛省|總參謀部|军情局|軍情局|安全局|情報局|中央銀行|中央银行|通訊社|通讯社|電視台|电视台|日報|日报|時報|时报|周刊)`,
+  "g"
+);
 
 const RX_ORG_RU =
   /(?<![А-Яа-яЁёA-Za-z0-9_])(?:ВСУ|ВС РФ|ЧВК Вагнер|Росгвардия|ГРУ|ФСБ|СБУ|ГУР|МО РФ|СВР|Единая Россия|КПРФ|ЛДПР|Яблоко|ЦБ РФ|МИД РФ|(?:\d+-я\s+)?[А-ЯЁA-Z][а-яёА-ЯЁa-zA-Z-]{2,24}\s+(?:бригада|дивизия|армия|флот|полк|батальон|партия|министерство|комитет))(?![А-Яа-яЁёA-Za-z0-9_])/g;
@@ -915,19 +930,8 @@ const CJK_PERSON_STOP = new Set([
   "中方", "英方", "日方", "韓方", "俄方", "以方", "民眾", "市民", "網友", "網民",
 ]);
 
-const RX_CJK_LEAD_NOISE =
-  /^(?:香港方面|台灣方面|台湾方面|台北方面|北京方面|美方|中方|俄方|烏方|乌方|代表團|代表团|當局|当局|警方|軍方|军方|以及|關於|关于|針對|针对|來自|来自|代表|隨後|随后|目前|今天|今日|昨天|昨日|明天|並於|并于|並在|并在|並向|并向|並赴|并赴|位於|位于|坐落於?|前往|抵達|抵达|來到|来到|返回|重返|撤離|撤离|駐守|驻守|召開|召开|舉行|举行|參加|参加|發起|发起|實施|实施|違反|违反|討論|讨论|簽署|签署|通過|通过|公布|發布|发布|宣布|宣佈|落實|落实|頒布|颁布|提出|推動|推动|制定|修訂|修订|執行|执行|發表|发表|於|于|在|到|抵|赴|往|經|经|從|从|由|向|及|和|與|与|跟|同|或|並|并|把|被|將|将|是|有)+/;
-const RX_CJK_MID_PREP_BLEED =
-  /^[\u4e00-\u9fff]{1,2}(?:前往|抵達|抵达|來到|来到|駐守|驻守|位於|位于|坐落於?|到達|到达|回到|赴往|宣布|宣佈|落實|落实|通過|通过|簽署|签署|公布|發布|发布)/;
-
 function stripCjkLeadNoise(raw: string): string {
-  let prev = "";
-  let cur = raw.trim().replace(RX_CJK_MID_PREP_BLEED, "");
-  while (cur !== prev) {
-    prev = cur;
-    cur = cur.replace(RX_CJK_LEAD_NOISE, "").trim();
-  }
-  return cur;
+  return stripCjkLeadNoiseExtended(raw);
 }
 
 // Events & Incidents (multi-word summit/event phrases matched BEFORE bare G7/G20 acronyms)
@@ -1091,6 +1095,7 @@ export function extractNerSinglePostLocal(
   for (const sentence of sentences) {
     const sentEntities: ExtractedPostEntity[] = [];
     const sentEntityKeys = new Set<string>();
+    const sentBoundaryIndex = buildCjkWordBoundaryIndex(sentence);
 
     const addSentEntity = (
       name: string,
@@ -1208,8 +1213,16 @@ export function extractNerSinglePostLocal(
     const structuredCjkAddrs: string[] = [];
     RX_ADDR_CJK_STRUCTURED.lastIndex = 0;
     for (const m of sentence.matchAll(RX_ADDR_CJK_STRUCTURED)) {
-      const val = stripCjkLeadNoise(m[0]);
-      if (val.length < 3 || RX_ADDR_CJK_BLACKLIST.test(val)) continue;
+      const val = validateAndCleanCjkEntitySpan(m[0], "address", sentence);
+      if (!val || val.length < 3 || RX_ADDR_CJK_BLACKLIST.test(val)) continue;
+      if (m.index != null) {
+        const rel = m[0].indexOf(val);
+        const adjStart = m.index + Math.max(0, rel);
+        const adjEnd = adjStart + val.length;
+        if (!isAlignedToCjkWordBoundaries(sentBoundaryIndex, adjStart, adjEnd)) {
+          continue;
+        }
+      }
       // Skip if structured match merely prepends noise to an already-recognized translated address with no trailing street number
       const isLeftBleedOverTranslated = translatedCjkAddrs.some(
         (tr) => val.length > tr.length && val.endsWith(tr)
@@ -1284,8 +1297,17 @@ export function extractNerSinglePostLocal(
     }
     RX_ORG_CJK.lastIndex = 0;
     for (const m of sentence.matchAll(RX_ORG_CJK)) {
-      const val = stripCjkLeadNoise(m[0]);
-      if (val.length >= 2) addSentEntity(val, val, "organization");
+      const val = validateAndCleanCjkEntitySpan(m[0], "organization", sentence);
+      if (!val || val.length < 2) continue;
+      if (m.index != null) {
+        const rel = m[0].indexOf(val);
+        const adjStart = m.index + Math.max(0, rel);
+        const adjEnd = adjStart + val.length;
+        if (!isAlignedToCjkWordBoundaries(sentBoundaryIndex, adjStart, adjEnd)) {
+          continue;
+        }
+      }
+      addSentEntity(val, val, "organization");
     }
     RX_ORG_RU.lastIndex = 0;
     for (const m of sentence.matchAll(RX_ORG_RU)) {
@@ -1320,14 +1342,16 @@ export function extractNerSinglePostLocal(
         .replace(/(?:前往|抵達|來到|表示|指出|強調|透露|宣布|宣佈|簽署|會見|訪問|出席|回應|認為|呼籲|[今昨明將並在於與及說稱會被的向到赴前])$/, "")
         .replace(/[今昨明將並在於與及說稱表示會被的向到前]+$/g, "");
       addSentEntity(roleStr, roleStr, "job_position");
+      const validPerson = validateAndCleanCjkEntitySpan(candName, "person", sentence);
       if (
-        candName.length >= 2 &&
-        !CJK_PERSON_STOP.has(candName) &&
-        !/[的是在與和及並將稱表示說會被]/.test(candName)
+        validPerson &&
+        validPerson.length >= 2 &&
+        !CJK_PERSON_STOP.has(validPerson) &&
+        !/[的是在與和及並將稱表示說會被]/.test(validPerson)
       ) {
-        addSentEntity(candName, candName, "person");
+        addSentEntity(validPerson, validPerson, "person");
         pushRelation(
-          { name: candName, nerClass: "person" },
+          { name: validPerson, nerClass: "person" },
           "holds_role",
           { name: roleStr, nerClass: "job_position" },
           sentence,
@@ -1368,8 +1392,9 @@ export function extractNerSinglePostLocal(
 
     RX_CJK_PERSON_CUE.lastIndex = 0;
     for (const m of sentence.matchAll(RX_CJK_PERSON_CUE)) {
-      const cand = m[1].trim();
+      const cand = validateAndCleanCjkEntitySpan(m[1], "person", sentence);
       if (
+        cand &&
         cand.length >= 2 &&
         !CJK_PERSON_STOP.has(cand) &&
         !sentEntities.some((e) => e.canonical.includes(cand))
@@ -1385,8 +1410,8 @@ export function extractNerSinglePostLocal(
     }
     RX_EVENT_CJK.lastIndex = 0;
     for (const m of sentence.matchAll(RX_EVENT_CJK)) {
-      const val = stripCjkLeadNoise(m[1] || m[0]);
-      if (val.length >= 3) addSentEntity(val, val, "event");
+      const val = validateAndCleanCjkEntitySpan(m[1] || m[0], "event", sentence);
+      if (val && val.length >= 3) addSentEntity(val, val, "event");
     }
 
     // 10. Products / Assets / Laws
@@ -1396,8 +1421,12 @@ export function extractNerSinglePostLocal(
     }
     RX_ASSET_LAW_CJK.lastIndex = 0;
     for (const m of sentence.matchAll(RX_ASSET_LAW_CJK)) {
-      const val = stripCjkLeadNoise((m[1] || m[0]).replace(/[《》]/g, ""));
-      if (val.length >= 3) {
+      const val = validateAndCleanCjkEntitySpan(
+        (m[1] || m[0]).replace(/[《》]/g, ""),
+        "asset_law",
+        sentence
+      );
+      if (val && val.length >= 3) {
         addSentEntity(val, val, "asset_law");
       }
     }
@@ -1571,7 +1600,8 @@ const RX_CJK_PERSON_TITLE_PREFIX =
 
 function canonicalizeMlSpan(
   spanText: string,
-  nerClass: NerClassId
+  nerClass: NerClassId,
+  contextSentence?: string
 ): { name: string; canonical: string; nerClass: NerClassId } | null {
   let clean = spanText
     .trim()
@@ -1582,19 +1612,19 @@ function canonicalizeMlSpan(
   if (!clean || clean.length < 2 || clean.length > 85) return null;
   if (/^(?:https?:\/\/|@)/i.test(clean)) return null;
 
-  if (nerClass === "address") {
-    clean = stripCjkLeadNoise(clean);
-    if (clean.length < 2 || RX_ADDR_CJK_BLACKLIST.test(clean)) return null;
-  } else if (nerClass === "organization" || nerClass === "event" || nerClass === "asset_law") {
-    clean = stripCjkLeadNoise(clean);
-    if (clean.length < 2) return null;
-  } else if (nerClass === "person") {
+  if (nerClass === "person") {
     const strippedRole = clean.match(RX_CJK_PERSON_TITLE_PREFIX);
     if (strippedRole && strippedRole[1]) {
       clean = strippedRole[1];
     }
     if (CJK_PERSON_STOP.has(clean) || LAT_STOPWORDS.has(clean)) return null;
   }
+
+  const validated = validateAndCleanCjkEntitySpan(clean, nerClass, contextSentence);
+  if (!validated) return null;
+  clean = validated;
+
+  if (nerClass === "address" && RX_ADDR_CJK_BLACKLIST.test(clean)) return null;
 
   const lower = clean.toLowerCase();
   const nationCanon =
@@ -1685,6 +1715,7 @@ export function extractNerSinglePostHybrid(
     const sentence = sent.text;
     const sentEntities: ExtractedPostEntity[] = [];
     const sentEntityKeys = new Set<string>();
+    const sentBoundaryIndex = buildCjkWordBoundaryIndex(sentence);
     const protectedRanges: Array<{ start: number; end: number }> = [];
 
     const addSentEntity = (
@@ -1813,8 +1844,16 @@ export function extractNerSinglePostHybrid(
     const structuredCjkAddrs: string[] = [];
     RX_ADDR_CJK_STRUCTURED.lastIndex = 0;
     for (const m of sentence.matchAll(RX_ADDR_CJK_STRUCTURED)) {
-      const val = stripCjkLeadNoise(m[0]);
-      if (val.length < 3 || RX_ADDR_CJK_BLACKLIST.test(val)) continue;
+      const val = validateAndCleanCjkEntitySpan(m[0], "address", sentence);
+      if (!val || val.length < 3 || RX_ADDR_CJK_BLACKLIST.test(val)) continue;
+      if (m.index != null) {
+        const rel = m[0].indexOf(val);
+        const adjStart = m.index + Math.max(0, rel);
+        const adjEnd = adjStart + val.length;
+        if (!isAlignedToCjkWordBoundaries(sentBoundaryIndex, adjStart, adjEnd)) {
+          continue;
+        }
+      }
       if (translatedCjkAddrs.some((tr) => val.length > tr.length && val.endsWith(tr))) continue;
       if (m.index != null) {
         protectedRanges.push({
@@ -1898,7 +1937,18 @@ export function extractNerSinglePostHybrid(
         continue;
       }
 
-      const norm = canonicalizeMlSpan(ms.spanText, coerceNerClass(ms.nerClass));
+      const relStart = ms.start - sent.startOffset;
+      const relEnd = ms.end - sent.startOffset;
+      if (
+        relStart >= 0 &&
+        relEnd > relStart &&
+        relEnd <= sentence.length &&
+        !isAlignedToCjkWordBoundaries(sentBoundaryIndex, relStart, relEnd)
+      ) {
+        continue;
+      }
+
+      const norm = canonicalizeMlSpan(ms.spanText, coerceNerClass(ms.nerClass), sentence);
       if (!norm) continue;
       addSentEntity(norm.name, norm.canonical, norm.nerClass);
       mlCoveredRanges.push({ start: ms.start, end: ms.end });
@@ -1931,14 +1981,16 @@ export function extractNerSinglePostHybrid(
         .replace(/(?:前往|抵達|抵达|來到|来到|表示|指出|強調|强调|透露|宣布|宣佈|簽署|签署|會見|会见|訪問|访问|出席|回應|回应|認為|认为|呼籲|呼吁|[今昨明將并在於與及說稱會被的向到赴前])$/, "")
         .replace(/[今昨明將并在於與及說稱會被的向到前]+$/g, "");
       addSentEntity(roleStr, roleStr, "job_position");
+      const validPerson = validateAndCleanCjkEntitySpan(candName, "person", sentence);
       if (
-        candName.length >= 2 &&
-        !CJK_PERSON_STOP.has(candName) &&
-        !/[的是在與和及並將稱表示說會被与并称说会]/.test(candName)
+        validPerson &&
+        validPerson.length >= 2 &&
+        !CJK_PERSON_STOP.has(validPerson) &&
+        !/[的是在與和及並將稱表示說會被与并称说会]/.test(validPerson)
       ) {
-        addSentEntity(candName, candName, "person");
+        addSentEntity(validPerson, validPerson, "person");
         pushRelation(
-          { name: candName, nerClass: "person" },
+          { name: validPerson, nerClass: "person" },
           "holds_role",
           { name: roleStr, nerClass: "job_position" },
           sentence,
@@ -1952,8 +2004,12 @@ export function extractNerSinglePostHybrid(
     }
     RX_ASSET_LAW_CJK.lastIndex = 0;
     for (const m of sentence.matchAll(RX_ASSET_LAW_CJK)) {
-      const val = stripCjkLeadNoise((m[1] || m[0]).replace(/[《》]/g, ""));
-      if (val.length >= 3) addSentEntity(val, val, "asset_law");
+      const val = validateAndCleanCjkEntitySpan(
+        (m[1] || m[0]).replace(/[《》]/g, ""),
+        "asset_law",
+        sentence
+      );
+      if (val && val.length >= 3) addSentEntity(val, val, "asset_law");
     }
 
     // D. Sentence-level relation linking over fused entities

@@ -7,6 +7,12 @@
  *      for `Xenova/bert-base-chinese-ner`
  */
 
+import {
+  buildCjkWordBoundaryIndex,
+  isAlignedToCjkWordBoundaries,
+  validateAndCleanCjkEntitySpan,
+} from "./nerCjkSanitizer";
+
 export type CjkWorkerNerClassId =
   | "person"
   | "organization"
@@ -28,7 +34,7 @@ export interface DecodedBertSpan {
   score: number;
 }
 
-export const EXPLORER_NER_ML_CJK_VERSION = 3;
+export const EXPLORER_NER_ML_CJK_VERSION = 4;
 
 // Verified id2label table from `Xenova/bert-base-chinese-ner` (ckiplab/bert-base-chinese-ner, 73 BIESO labels)
 export const CJK_BERT_ID2LABEL: Record<number, string> = {
@@ -548,7 +554,10 @@ function mapOntoTypeToNerClass(
 }
 
 export interface DecodeBiesoOptions {
+  /** Text passed to BERT tokenizer (may be 1:1 Simplified->Traditional converted). */
   text: string;
+  /** Original verbatim text of equal length to slice final spanText from. */
+  originalText?: string;
   tokens: string[];
   attentionMask: ArrayLike<number | bigint>;
   logitsData: ArrayLike<number>;
@@ -582,6 +591,8 @@ function softmaxTop1(
   return { labelId: bestId, prob };
 }
 
+const RX_BIESO_BREAK_PUNCT = /^[，,。！？!?；;：:\n\r]$/;
+
 /**
  * Decodes `[batch, seq_len, num_labels]` logits from `Xenova/bert-base-chinese-ner`
  * into merged verbatim spans mapped onto our 10 unified NER classes.
@@ -589,6 +600,7 @@ function softmaxTop1(
 export function decodeBiesoTokenLogits(opts: DecodeBiesoOptions): DecodedBertSpan[] {
   const {
     text,
+    originalText,
     tokens,
     attentionMask,
     logitsData,
@@ -596,16 +608,21 @@ export function decodeBiesoTokenLogits(opts: DecodeBiesoOptions): DecodedBertSpa
     seqLen,
     numLabels,
     id2label = CJK_BERT_ID2LABEL,
-    confidenceThreshold = 0.48,
+    confidenceThreshold = 0.55,
     classifyGpe,
   } = opts;
 
+  const sourceText =
+    originalText && originalText.length === text.length ? originalText : text;
   const tokenOffsets = alignWordPieceTokensToText(text, tokens);
+  const boundaryIndex = buildCjkWordBoundaryIndex(sourceText);
+
   const rawSpans: Array<{
     ontoType: string;
     start: number;
     end: number;
     scores: number[];
+    closed: boolean;
   }> = [];
 
   let active: {
@@ -615,9 +632,9 @@ export function decodeBiesoTokenLogits(opts: DecodeBiesoOptions): DecodedBertSpa
     scores: number[];
   } | null = null;
 
-  const flushActive = () => {
+  const flushActive = (closed = false) => {
     if (active) {
-      rawSpans.push(active);
+      rawSpans.push({ ...active, closed });
       active = null;
     }
   };
@@ -626,15 +643,23 @@ export function decodeBiesoTokenLogits(opts: DecodeBiesoOptions): DecodedBertSpa
   for (let t = 0; t < validLen; t++) {
     const maskVal = Number(attentionMask[t] ?? 0);
     if (maskVal === 0) {
-      flushActive();
+      flushActive(false);
       continue;
     }
     const tokOffset = tokenOffsets[t];
     if (!tokOffset) {
       // Special tokens like [CLS], [SEP] break spans
       if (BERT_SPECIAL_TOKENS.has(tokens[t])) {
-        flushActive();
+        flushActive(false);
       }
+      continue;
+    }
+
+    const [charStart, charEnd] = tokOffset;
+    const tokSlice = text.slice(charStart, charEnd);
+    // Never let an entity span bleed across clause/sentence punctuation or newlines
+    if (RX_BIESO_BREAK_PUNCT.test(tokSlice)) {
+      flushActive(false);
       continue;
     }
 
@@ -643,24 +668,24 @@ export function decodeBiesoTokenLogits(opts: DecodeBiesoOptions): DecodedBertSpa
     const tag = id2label[labelId] || "O";
 
     if (tag === "O" || tag.length < 3 || tag[1] !== "-") {
-      flushActive();
+      flushActive(false);
       continue;
     }
 
     const prefix = tag[0]; // B | I | E | S
     const ontoType = tag.slice(2);
-    const [charStart, charEnd] = tokOffset;
 
     if (prefix === "S") {
-      flushActive();
+      flushActive(false);
       rawSpans.push({
         ontoType,
         start: charStart,
         end: charEnd,
         scores: [prob],
+        closed: true,
       });
     } else if (prefix === "B") {
-      flushActive();
+      flushActive(false);
       active = {
         ontoType,
         start: charStart,
@@ -672,51 +697,62 @@ export function decodeBiesoTokenLogits(opts: DecodeBiesoOptions): DecodedBertSpa
         active.end = Math.max(active.end, charEnd);
         active.scores.push(prob);
       } else {
-        flushActive();
-        active = {
-          ontoType,
-          start: charStart,
-          end: charEnd,
-          scores: [prob],
-        };
+        // Drop orphan I-* tokens that have no preceding B-* to prevent mid-clause hallucinations
+        flushActive(false);
       }
     } else if (prefix === "E") {
       if (active && active.ontoType === ontoType) {
         active.end = Math.max(active.end, charEnd);
         active.scores.push(prob);
-        flushActive();
+        flushActive(true);
       } else {
-        flushActive();
-        rawSpans.push({
-          ontoType,
-          start: charStart,
-          end: charEnd,
-          scores: [prob],
-        });
+        // Drop orphan E-* tokens that have no preceding B-*
+        flushActive(false);
       }
     }
   }
-  flushActive();
+  flushActive(false);
 
   const decoded: DecodedBertSpan[] = [];
   for (const sp of rawSpans) {
-    const rawSlice = text.slice(sp.start, sp.end);
+    const rawSlice = sourceText.slice(sp.start, sp.end);
     const trimmed = rawSlice.trim();
     if (trimmed.length < 2) continue;
 
     const leadWs = rawSlice.indexOf(trimmed);
-    const start = sp.start + Math.max(0, leadWs);
-    const end = start + trimmed.length;
+    let start = sp.start + Math.max(0, leadWs);
+    let end = start + trimmed.length;
 
     const avgScore =
       sp.scores.reduce((acc, s) => acc + s, 0) / Math.max(1, sp.scores.length);
-    if (avgScore < confidenceThreshold) continue;
+    const minScore = sp.scores.reduce((acc, s) => Math.min(acc, s), 1);
+
+    // Unclosed B/I sequences require higher confidence than properly closed B..E / S spans
+    const requiredThreshold = sp.closed
+      ? confidenceThreshold
+      : Math.max(confidenceThreshold + 0.12, 0.68);
+    if (avgScore < requiredThreshold || minScore < 0.35) continue;
+
+    // Reject spans that cut across the middle of an ICU-segmented Chinese word (e.g. "...部" inside "部分")
+    if (!isAlignedToCjkWordBoundaries(boundaryIndex, start, end)) continue;
 
     const nerClass = mapOntoTypeToNerClass(sp.ontoType, trimmed, classifyGpe);
     if (!nerClass) continue;
 
+    const validated = validateAndCleanCjkEntitySpan(trimmed, nerClass, sourceText);
+    if (!validated) continue;
+
+    if (validated !== trimmed) {
+      const relIdx = trimmed.indexOf(validated);
+      if (relIdx >= 0) {
+        start += relIdx;
+        end = start + validated.length;
+        if (!isAlignedToCjkWordBoundaries(boundaryIndex, start, end)) continue;
+      }
+    }
+
     decoded.push({
-      spanText: trimmed,
+      spanText: validated,
       start,
       end,
       nerClass,

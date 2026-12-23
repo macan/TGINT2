@@ -38,6 +38,12 @@ import {
   type BatchModelHint,
   type CjkWorkerNerClassId,
 } from "../utils/nerCjkUtils";
+import {
+  buildCjkWordBoundaryIndex,
+  convertSimplifiedToTraditional1to1,
+  isAlignedToCjkWordBoundaries,
+  validateAndCleanCjkEntitySpan,
+} from "../utils/nerCjkSanitizer";
 
 export type WorkerNerClassId = CjkWorkerNerClassId;
 export type WorkerMlModelFlavor = "cjk-bert" | "gliner";
@@ -974,7 +980,11 @@ async function runCjkBertBatchWithAutoFallback(
     const session = cjkSession!;
     const ortMod = cjkOrtRuntime!;
 
-    const encoded = await tokenizer(texts, {
+    // Convert Simplified Chinese -> Traditional Chinese 1:1 (exact length preserved) so
+    // ckiplab/bert-base-chinese-ner (trained on Traditional OntoNotes 5.0) runs in-distribution,
+    // while decodeBiesoTokenLogits slices verbatim spans from the original `texts[b]`.
+    const modelTexts = texts.map((t) => convertSimplifiedToTraditional1to1(t));
+    const encoded = await tokenizer(modelTexts, {
       padding: true,
       truncation: true,
       max_length: 512,
@@ -1037,7 +1047,8 @@ async function runCjkBertBatchWithAutoFallback(
       }
       const tokens = tokenizer.model.convert_ids_to_tokens(rowIds);
       const spans = decodeBiesoTokenLogits({
-        text: texts[b],
+        text: modelTexts[b],
+        originalText: texts[b],
         tokens,
         attentionMask: rowMask,
         logitsData,
@@ -1045,7 +1056,7 @@ async function runCjkBertBatchWithAutoFallback(
         seqLen,
         numLabels,
         id2label: CJK_BERT_ID2LABEL,
-        confidenceThreshold: 0.48,
+        confidenceThreshold: 0.55,
       });
       batchDecoded.push(spans);
     }
@@ -1519,15 +1530,26 @@ async function handleInferBatch(
       for (let j = 0; j < batchJobs.length; j++) {
         const job = batchJobs[j];
         const entities = batchResults[j] || [];
+        const chunkBoundaryIndex = buildCjkWordBoundaryIndex(job.chunkText);
         for (const ent of entities) {
           const nerClass = PROMPT_TO_NER_CLASS.get(ent.label);
           if (!nerClass) continue;
           const cleanSpan = String(ent.spanText || "").trim();
           if (cleanSpan.length < 2) continue;
+          const localStart = Math.max(0, ent.start);
+          const localEnd = Math.max(localStart, ent.end);
+          if (
+            localEnd <= job.chunkText.length &&
+            !isAlignedToCjkWordBoundaries(chunkBoundaryIndex, localStart, localEnd)
+          ) {
+            continue;
+          }
+          const validated = validateAndCleanCjkEntitySpan(cleanSpan, nerClass, job.chunkText);
+          if (!validated) continue;
           perPostRawSpans[job.postIndex].push({
-            spanText: cleanSpan,
-            start: job.startOffset + Math.max(0, ent.start),
-            end: job.startOffset + Math.max(0, ent.end),
+            spanText: validated,
+            start: job.startOffset + localStart,
+            end: job.startOffset + localEnd,
             nerClass,
             rawLabel: ent.label,
             score: Number(ent.score || 0),
