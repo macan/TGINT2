@@ -13,13 +13,17 @@ import {
   type WorkerMlModelFlavor,
   type WorkerMlSpan,
 } from "./nerMlClient";
-import { EXPLORER_NER_ML_CJK_VERSION, hasCjkCharacters } from "./nerCjkUtils";
+import { EXPLORER_NER_ML_CJK_VERSION } from "./nerCjkUtils";
 import {
   buildCjkWordBoundaryIndex,
   isAlignedToCjkWordBoundaries,
   stripCjkLeadNoiseExtended,
   validateAndCleanCjkEntitySpan,
 } from "./nerCjkSanitizer";
+import {
+  isPlausibleLatinPersonName,
+  validateLatinEntitySpan,
+} from "./nerLatinSanitizer";
 
 export type NerClassId =
   | "person"
@@ -165,8 +169,8 @@ export const RELATION_CLASS_MAP = new Map<RelationClassId, RelationClassMeta>(
   RELATION_CLASSES.map((r) => [r.id, r])
 );
 
-export const EXPLORER_NER_EXTRACTOR_VERSION = 3;
-export const EXPLORER_NER_LOCAL_VERSION = 3;
+export const EXPLORER_NER_EXTRACTOR_VERSION = 4;
+export const EXPLORER_NER_LOCAL_VERSION = 4;
 export { EXPLORER_NER_ML_CJK_VERSION };
 
 export function isRecordUpgradeableToCurrentMl(
@@ -174,15 +178,12 @@ export function isRecordUpgradeableToCurrentMl(
   channelId: string,
   postText?: string
 ): boolean {
+  void postText;
   if (!rec || rec.channelId !== channelId || rec.engine !== "local" || rec.manualEdited) {
     return false;
   }
   if (rec.localTier !== "ml") return true;
-  if (
-    postText &&
-    hasCjkCharacters(postText) &&
-    (rec.mlPipelineVersion || 2) < EXPLORER_NER_ML_CJK_VERSION
-  ) {
+  if ((rec.mlPipelineVersion || 2) < EXPLORER_NER_ML_CJK_VERSION) {
     return true;
   }
   return false;
@@ -194,6 +195,7 @@ export function isNerRecordCurrent(
   preferLocalMl = false,
   postText?: string
 ): boolean {
+  void postText;
   if (!rec || rec.channelId !== channelId) return false;
   if (rec.manualEdited) return true;
   if (rec.engine === "gemini") {
@@ -202,11 +204,7 @@ export function isNerRecordCurrent(
   if (rec.extractorVersion < EXPLORER_NER_LOCAL_VERSION) return false;
   if (preferLocalMl) {
     if (rec.localTier !== "ml") return false;
-    if (
-      postText &&
-      hasCjkCharacters(postText) &&
-      (rec.mlPipelineVersion || 2) < EXPLORER_NER_ML_CJK_VERSION
-    ) {
+    if ((rec.mlPipelineVersion || 2) < EXPLORER_NER_ML_CJK_VERSION) {
       return false;
     }
   }
@@ -1318,7 +1316,9 @@ export function extractNerSinglePostLocal(
     RX_ROLE_PERSON_EN.lastIndex = 0;
     for (const m of sentence.matchAll(RX_ROLE_PERSON_EN)) {
       const role = addSentEntity(m[1].trim(), m[1].trim(), "job_position");
-      const person = addSentEntity(m[2].trim(), m[2].trim(), "person");
+      const personCand = m[2].trim();
+      if (!isPlausibleLatinPersonName(personCand, sentence)) continue;
+      const person = addSentEntity(personCand, personCand, "person");
       if (role && person) {
         pushRelation(
           { name: person.canonical, nerClass: "person" },
@@ -1370,6 +1370,9 @@ export function extractNerSinglePostLocal(
       const candidate = m[1].trim();
       const words = candidate.split(/\s+/);
       if (words.some((w) => LAT_STOPWORDS.has(w))) continue;
+      if (!isPlausibleLatinPersonName(candidate, sentence, { fromRuleRegex: true })) {
+        continue;
+      }
       const lowerCand = candidate.toLowerCase();
       const alreadyCaptured = sentEntities.some(
         (e) =>
@@ -1620,9 +1623,11 @@ function canonicalizeMlSpan(
     if (CJK_PERSON_STOP.has(clean) || LAT_STOPWORDS.has(clean)) return null;
   }
 
-  const validated = validateAndCleanCjkEntitySpan(clean, nerClass, contextSentence);
-  if (!validated) return null;
-  clean = validated;
+  const cjkValidated = validateAndCleanCjkEntitySpan(clean, nerClass, contextSentence);
+  if (!cjkValidated) return null;
+  const latinValidated = validateLatinEntitySpan(cjkValidated, nerClass, contextSentence);
+  if (!latinValidated) return null;
+  clean = latinValidated;
 
   if (nerClass === "address" && RX_ADDR_CJK_BLACKLIST.test(clean)) return null;
 
@@ -1962,7 +1967,9 @@ export function extractNerSinglePostHybrid(
     RX_ROLE_PERSON_EN.lastIndex = 0;
     for (const m of sentence.matchAll(RX_ROLE_PERSON_EN)) {
       const role = addSentEntity(m[1].trim(), m[1].trim(), "job_position");
-      const person = addSentEntity(m[2].trim(), m[2].trim(), "person");
+      const personCand = m[2].trim();
+      if (!isPlausibleLatinPersonName(personCand, sentence)) continue;
+      const person = addSentEntity(personCand, personCand, "person");
       if (role && person) {
         pushRelation(
           { name: person.canonical, nerClass: "person" },

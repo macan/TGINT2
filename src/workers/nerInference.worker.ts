@@ -44,6 +44,7 @@ import {
   isAlignedToCjkWordBoundaries,
   validateAndCleanCjkEntitySpan,
 } from "../utils/nerCjkSanitizer";
+import { validateLatinEntitySpan } from "../utils/nerLatinSanitizer";
 
 export type WorkerNerClassId = CjkWorkerNerClassId;
 export type WorkerMlModelFlavor = "cjk-bert" | "gliner";
@@ -160,6 +161,7 @@ const GLINER_OVERLAP_CHARS = 18;
 const GLINER_SUBBATCH_SIZE = 4;
 const CJK_BERT_SUBBATCH_SIZE = 8;
 const ML_CONFIDENCE_THRESHOLD = 0.42;
+const ML_PERSON_CONFIDENCE_THRESHOLD = 0.5;
 
 // Session state for both neural models
 let glinerInstance: Gliner | null = null;
@@ -1534,6 +1536,8 @@ async function handleInferBatch(
         for (const ent of entities) {
           const nerClass = PROMPT_TO_NER_CLASS.get(ent.label);
           if (!nerClass) continue;
+          const score = Number(ent.score || 0);
+          if (nerClass === "person" && score < ML_PERSON_CONFIDENCE_THRESHOLD) continue;
           const cleanSpan = String(ent.spanText || "").trim();
           if (cleanSpan.length < 2) continue;
           const localStart = Math.max(0, ent.start);
@@ -1544,7 +1548,9 @@ async function handleInferBatch(
           ) {
             continue;
           }
-          const validated = validateAndCleanCjkEntitySpan(cleanSpan, nerClass, job.chunkText);
+          const cjkValidated = validateAndCleanCjkEntitySpan(cleanSpan, nerClass, job.chunkText);
+          if (!cjkValidated) continue;
+          const validated = validateLatinEntitySpan(cjkValidated, nerClass, job.chunkText);
           if (!validated) continue;
           perPostRawSpans[job.postIndex].push({
             spanText: validated,
@@ -1552,7 +1558,7 @@ async function handleInferBatch(
             end: job.startOffset + localEnd,
             nerClass,
             rawLabel: ent.label,
-            score: Number(ent.score || 0),
+            score,
           });
         }
       }

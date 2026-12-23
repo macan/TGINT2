@@ -34,7 +34,7 @@ export interface DecodedBertSpan {
   score: number;
 }
 
-export const EXPLORER_NER_ML_CJK_VERSION = 4;
+export const EXPLORER_NER_ML_CJK_VERSION = 5;
 
 // Verified id2label table from `Xenova/bert-base-chinese-ner` (ckiplab/bert-base-chinese-ner, 73 BIESO labels)
 export const CJK_BERT_ID2LABEL: Record<number, string> = {
