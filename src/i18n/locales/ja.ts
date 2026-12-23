@@ -266,10 +266,13 @@ export default {
       loadMoreComments: "さらに {count} 件読み込む（残り {remaining} 件）",
     },
     rewind: {
+      statusOk: "投稿IDステータス正常",
+      statusOkIncomplete: "ステータス正常 · 未取得あり",
       statusConfirmed: "投稿ID巻き戻し確認済み",
       statusSuspected: "投稿ID巻き戻しの疑い",
       statusTailDeleted: "末尾投稿の削除",
       statusMinorDrop: "軽微な投稿ID減少",
+      knownMaxShort: "最大ID",
       liveMaxShort: "最新",
       savedMaxShort: "保存済",
       modeLabel: "巻き戻しモード",

@@ -281,10 +281,13 @@ export default {
       loadMoreComments: "Load {count} more ({remaining} left)",
     },
     rewind: {
+      statusOk: "Post-ID Status OK",
+      statusOkIncomplete: "Post-ID OK · Incomplete",
       statusConfirmed: "Post-ID Rewind Confirmed",
       statusSuspected: "Post-ID Rewind Suspected",
       statusTailDeleted: "Tail Posts Deleted",
       statusMinorDrop: "Minor Post-ID Drop",
+      knownMaxShort: "Max Post",
       liveMaxShort: "Live",
       savedMaxShort: "Saved",
       modeLabel: "Rewind Mode",

@@ -266,10 +266,13 @@ export default {
       loadMoreComments: "Cargar {count} más ({remaining} restantes)",
     },
     rewind: {
+      statusOk: "Estado de ID: OK",
+      statusOkIncomplete: "Estado OK · Incompleto",
       statusConfirmed: "Rebobinado de ID confirmado",
       statusSuspected: "Sospecha de rebobinado de ID",
       statusTailDeleted: "Publicaciones recientes eliminadas",
       statusMinorDrop: "Caída menor de ID",
+      knownMaxShort: "Máx. ID",
       liveMaxShort: "En vivo",
       savedMaxShort: "Archivado",
       modeLabel: "Modo Rebobinado",

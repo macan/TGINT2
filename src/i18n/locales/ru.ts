@@ -266,10 +266,13 @@ export default {
       loadMoreComments: "Загрузить ещё {count} (осталось {remaining})",
     },
     rewind: {
+      statusOk: "Статус ID постов: OK",
+      statusOkIncomplete: "Статус OK · Неполный архив",
       statusConfirmed: "Откат ID постов подтверждён",
       statusSuspected: "Подозрение на откат ID постов",
       statusTailDeleted: "Удалены последние посты",
       statusMinorDrop: "Незначительное снижение ID",
+      knownMaxShort: "Макс. ID",
       liveMaxShort: "Живой",
       savedMaxShort: "Архив",
       modeLabel: "Режим отката",

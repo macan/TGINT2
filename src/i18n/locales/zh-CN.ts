@@ -281,10 +281,13 @@ export default {
       loadMoreComments: "加载更多 {count} 条（剩余 {remaining} 条）",
     },
     rewind: {
+      statusOk: "帖子 ID 状态正常",
+      statusOkIncomplete: "状态正常 · 尚未抓全",
       statusConfirmed: "已确认帖子 ID 回卷",
       statusSuspected: "疑似帖子 ID 回卷",
       statusTailDeleted: "尾部帖子已删除",
       statusMinorDrop: "帖子 ID 小幅回落",
+      knownMaxShort: "已知最大 ID",
       liveMaxShort: "实时",
       savedMaxShort: "归档",
       modeLabel: "回卷模式",

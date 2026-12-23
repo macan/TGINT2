@@ -9,7 +9,7 @@
 
 export const REWINDS_API_ORIGIN = "https://tg-hots-mc.gogingko.net";
 
-export type ChannelRewindSeverity = "high" | "medium" | "low";
+export type ChannelRewindSeverity = "high" | "medium" | "low" | "ok";
 
 export interface ChannelRewindRecord {
   channel: string;
@@ -181,11 +181,35 @@ export function buildRewindLookupCandidates(
   return result;
 }
 
+const SUPPRESSED_REWIND_STATUSES = new Set(["unavailable", "error"]);
+
+/**
+ * Determine whether a rewind record should be displayed in the Explorer metadata
+ * profile widget.
+ * - `UNAVAILABLE` and `ERROR` are always suppressed.
+ * - `OK` is displayed only when a known positive max post ID is present.
+ */
+export function isDisplayableRewindRecord(record: ChannelRewindRecord | null | undefined): boolean {
+  if (!record) return false;
+  const raw = String(record.status || "").trim().toLowerCase();
+  if (SUPPRESSED_REWIND_STATUSES.has(raw)) return false;
+  if (raw === "ok") {
+    const liveMax = Number(record.live_max_post_id);
+    const savedMax = Number(record.saved_max_post_id);
+    return (Number.isSafeInteger(liveMax) && liveMax > 0) || (Number.isSafeInteger(savedMax) && savedMax > 0);
+  }
+  if (!raw && !record.is_rewind) return false;
+  return true;
+}
+
 /**
  * Check if a rewind record has a usable `live_max_post_id` anchor for `?b=XXXX` rewind mode.
+ * Healthy `OK` channels do not expose the rewind mode switch.
  */
 export function hasActionableRewindAnchor(record: ChannelRewindRecord | null | undefined): boolean {
-  if (!record) return false;
+  if (!isDisplayableRewindRecord(record) || !record) return false;
+  const raw = String(record.status || "").trim().toLowerCase();
+  if (raw === "ok") return false;
   const liveMax = Number(record.live_max_post_id);
   return Number.isSafeInteger(liveMax) && liveMax > 0;
 }
@@ -194,11 +218,14 @@ export function hasActionableRewindAnchor(record: ChannelRewindRecord | null | u
  * Normalize rewind status string into a known semantic tier and i18n key suffix.
  */
 export function classifyRewindStatus(record: ChannelRewindRecord | null | undefined): {
-  statusKey: "rewind_confirmed" | "rewind_suspected" | "tail_deleted" | "minor_drop" | "other";
+  statusKey: "ok" | "rewind_confirmed" | "rewind_suspected" | "tail_deleted" | "minor_drop" | "other";
   rawStatus: string;
   severity: ChannelRewindSeverity;
 } {
   const raw = String(record?.status || "").trim().toLowerCase();
+  if (raw === "ok") {
+    return { statusKey: "ok", rawStatus: raw, severity: "ok" };
+  }
   if (raw === "rewind_confirmed") {
     return { statusKey: "rewind_confirmed", rawStatus: raw, severity: "high" };
   }

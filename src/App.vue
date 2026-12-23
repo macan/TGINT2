@@ -166,6 +166,7 @@ import {
   buildRewindLookupCandidates,
   classifyRewindStatus,
   hasActionableRewindAnchor,
+  isDisplayableRewindRecord,
   lookupChannelRewindCandidates,
   type ChannelRewindRecord,
 } from "./utils/remoteRewinds";
@@ -15964,12 +15965,69 @@ const explorerRewindCheckedChannel = ref("");
 let explorerRewindLookupRequestId = 0;
 let explorerRewindFeedAbortController: AbortController | null = null;
 
+const showExplorerRewindBadge = computed(() =>
+  isDisplayableRewindRecord(explorerRewindRecord.value)
+);
+
 const explorerRewindStatusInfo = computed(() =>
   classifyRewindStatus(explorerRewindRecord.value)
 );
 
+const explorerFeedMaxPostId = computed<number | null>(() => {
+  if (!posts.value || posts.value.length === 0) return null;
+  let maxId: number | null = null;
+  for (const post of posts.value) {
+    const id = extractPostNumericId(post);
+    if (id != null && (maxId === null || id > maxId)) {
+      maxId = id;
+    }
+  }
+  return maxId;
+});
+
+const explorerRewindKnownMaxPostId = computed<number | null>(() => {
+  const rec = explorerRewindRecord.value;
+  if (!rec) return null;
+  const liveMax = Number(rec.live_max_post_id);
+  const savedMax = Number(rec.saved_max_post_id);
+  if (Number.isSafeInteger(liveMax) && liveMax > 0) return liveMax;
+  if (Number.isSafeInteger(savedMax) && savedMax > 0) return savedMax;
+  return null;
+});
+
+const explorerRewindEffectiveSavedMaxPostId = computed<number | null>(() => {
+  const rec = explorerRewindRecord.value;
+  const apiSaved = Number(rec?.saved_max_post_id);
+  const validApiSaved = Number.isSafeInteger(apiSaved) && apiSaved > 0 ? apiSaved : null;
+  const feedMax = !isExplorerRewindMode.value ? explorerFeedMaxPostId.value : null;
+  if (validApiSaved != null && feedMax != null) {
+    return Math.max(validApiSaved, feedMax);
+  }
+  return feedMax ?? validApiSaved;
+});
+
+const isExplorerRewindOkIncomplete = computed<boolean>(() => {
+  if (explorerRewindStatusInfo.value.statusKey !== "ok") return false;
+  const detectedMax = explorerRewindKnownMaxPostId.value;
+  const effectiveSaved = explorerRewindEffectiveSavedMaxPostId.value;
+  if (detectedMax == null || effectiveSaved == null) return false;
+  return effectiveSaved < detectedMax;
+});
+
+const explorerRewindOkMissingCount = computed<number>(() => {
+  if (!isExplorerRewindOkIncomplete.value) return 0;
+  const detectedMax = explorerRewindKnownMaxPostId.value ?? 0;
+  const effectiveSaved = explorerRewindEffectiveSavedMaxPostId.value ?? 0;
+  return Math.max(0, detectedMax - effectiveSaved);
+});
+
 const explorerRewindStatusLabel = computed(() => {
   const { statusKey, rawStatus } = explorerRewindStatusInfo.value;
+  if (statusKey === "ok") {
+    return isExplorerRewindOkIncomplete.value
+      ? t("explorer.rewind.statusOkIncomplete")
+      : t("explorer.rewind.statusOk");
+  }
   if (statusKey === "rewind_confirmed") return t("explorer.rewind.statusConfirmed");
   if (statusKey === "rewind_suspected") return t("explorer.rewind.statusSuspected");
   if (statusKey === "tail_deleted") return t("explorer.rewind.statusTailDeleted");
@@ -23524,14 +23582,18 @@ onUnmounted(() => {
 
                   <!-- Post-ID Rewind Detection & Per-Channel Rewind Mode Switch -->
                   <div
-                    v-if="explorerRewindRecord"
+                    v-if="showExplorerRewindBadge && explorerRewindRecord"
                     class="mb-3.5 rounded-xl border px-3 py-2.5 transition-colors"
                     :class="
-                      explorerRewindStatusInfo.severity === 'high'
-                        ? 'bg-rose-50/75 dark:bg-rose-950/30 border-rose-200/85 dark:border-rose-800/60'
-                        : explorerRewindStatusInfo.severity === 'medium'
-                          ? 'bg-amber-50/75 dark:bg-amber-950/30 border-amber-200/85 dark:border-amber-800/60'
-                          : 'bg-slate-50/85 dark:bg-slate-900/45 border-slate-200/85 dark:border-slate-700/70'
+                      explorerRewindStatusInfo.severity === 'ok'
+                        ? isExplorerRewindOkIncomplete
+                          ? 'bg-sky-50/75 dark:bg-sky-950/30 border-sky-300/90 dark:border-sky-700/75'
+                          : 'bg-emerald-50/75 dark:bg-emerald-950/30 border-emerald-200/85 dark:border-emerald-800/60'
+                        : explorerRewindStatusInfo.severity === 'high'
+                          ? 'bg-rose-50/75 dark:bg-rose-950/30 border-rose-200/85 dark:border-rose-800/60'
+                          : explorerRewindStatusInfo.severity === 'medium'
+                            ? 'bg-amber-50/75 dark:bg-amber-950/30 border-amber-200/85 dark:border-amber-800/60'
+                            : 'bg-slate-50/85 dark:bg-slate-900/45 border-slate-200/85 dark:border-slate-700/70'
                     "
                     :title="explorerRewindRecord.reason || undefined"
                   >
@@ -23540,31 +23602,69 @@ onUnmounted(() => {
                         <div
                           class="w-7 h-7 rounded-lg border flex items-center justify-center shrink-0 mt-0.5"
                           :class="
-                            explorerRewindStatusInfo.severity === 'high'
-                              ? 'bg-rose-100/85 dark:bg-rose-900/50 border-rose-200/80 dark:border-rose-800/60 text-rose-700 dark:text-rose-300'
-                              : explorerRewindStatusInfo.severity === 'medium'
-                                ? 'bg-amber-100/85 dark:bg-amber-900/50 border-amber-200/80 dark:border-amber-800/60 text-amber-700 dark:text-amber-300'
-                                : 'bg-slate-100 dark:bg-slate-800 border-slate-200/80 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                            explorerRewindStatusInfo.severity === 'ok'
+                              ? isExplorerRewindOkIncomplete
+                                ? 'bg-sky-100/85 dark:bg-sky-900/50 border-sky-200/90 dark:border-sky-700/70 text-sky-700 dark:text-sky-300'
+                                : 'bg-emerald-100/85 dark:bg-emerald-900/50 border-emerald-200/80 dark:border-emerald-800/60 text-emerald-700 dark:text-emerald-300'
+                              : explorerRewindStatusInfo.severity === 'high'
+                                ? 'bg-rose-100/85 dark:bg-rose-900/50 border-rose-200/80 dark:border-rose-800/60 text-rose-700 dark:text-rose-300'
+                                : explorerRewindStatusInfo.severity === 'medium'
+                                  ? 'bg-amber-100/85 dark:bg-amber-900/50 border-amber-200/80 dark:border-amber-800/60 text-amber-700 dark:text-amber-300'
+                                  : 'bg-slate-100 dark:bg-slate-800 border-slate-200/80 dark:border-slate-700 text-slate-600 dark:text-slate-300'
                           "
                         >
-                          <RotateCcw class="h-3.5 w-3.5" />
+                          <Clock v-if="explorerRewindStatusInfo.severity === 'ok' && isExplorerRewindOkIncomplete" class="h-3.5 w-3.5" />
+                          <CheckCircle2 v-else-if="explorerRewindStatusInfo.severity === 'ok'" class="h-3.5 w-3.5" />
+                          <RotateCcw v-else class="h-3.5 w-3.5" />
                         </div>
 
                         <div class="min-w-0">
                           <div
                             class="text-xs font-semibold leading-snug"
                             :class="
-                              explorerRewindStatusInfo.severity === 'high'
-                                ? 'text-rose-800 dark:text-rose-200'
-                                : explorerRewindStatusInfo.severity === 'medium'
-                                  ? 'text-amber-800 dark:text-amber-200'
-                                  : 'text-slate-800 dark:text-slate-200'
+                              explorerRewindStatusInfo.severity === 'ok'
+                                ? isExplorerRewindOkIncomplete
+                                  ? 'text-sky-800 dark:text-sky-200'
+                                  : 'text-emerald-800 dark:text-emerald-200'
+                                : explorerRewindStatusInfo.severity === 'high'
+                                  ? 'text-rose-800 dark:text-rose-200'
+                                  : explorerRewindStatusInfo.severity === 'medium'
+                                    ? 'text-amber-800 dark:text-amber-200'
+                                    : 'text-slate-800 dark:text-slate-200'
                             "
                           >
                             {{ explorerRewindStatusLabel }}
                           </div>
 
-                          <div class="mt-0.5 flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                          <div
+                            v-if="explorerRewindStatusInfo.statusKey === 'ok'"
+                            class="mt-0.5 flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400"
+                          >
+                            <span v-if="explorerRewindKnownMaxPostId != null">
+                              {{ t('explorer.rewind.knownMaxShort') }} #{{ explorerRewindKnownMaxPostId.toLocaleString() }}
+                            </span>
+                            <template v-if="explorerRewindEffectiveSavedMaxPostId != null">
+                              <span
+                                v-if="explorerRewindKnownMaxPostId != null"
+                                aria-hidden="true"
+                                class="text-slate-400 dark:text-slate-600"
+                              >·</span>
+                              <span>
+                                {{ t('explorer.rewind.savedMaxShort') }} #{{ explorerRewindEffectiveSavedMaxPostId.toLocaleString() }}
+                              </span>
+                            </template>
+                            <span
+                              v-if="explorerRewindOkMissingCount > 0"
+                              class="text-sky-700 dark:text-sky-300 font-medium"
+                            >
+                              (−{{ explorerRewindOkMissingCount.toLocaleString() }})
+                            </span>
+                          </div>
+
+                          <div
+                            v-else
+                            class="mt-0.5 flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400"
+                          >
                             <span v-if="explorerRewindRecord.live_max_post_id != null">
                               {{ t('explorer.rewind.liveMaxShort') }} #{{ Number(explorerRewindRecord.live_max_post_id).toLocaleString() }}
                             </span>

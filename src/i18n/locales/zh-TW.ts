@@ -266,10 +266,13 @@ export default {
       loadMoreComments: "載入更多 {count} 則（剩餘 {remaining} 則）",
     },
     rewind: {
+      statusOk: "貼文 ID 狀態正常",
+      statusOkIncomplete: "狀態正常 · 尚未抓全",
       statusConfirmed: "已確認貼文 ID 回捲",
       statusSuspected: "疑似貼文 ID 回捲",
       statusTailDeleted: "尾部貼文已刪除",
       statusMinorDrop: "貼文 ID 小幅回落",
+      knownMaxShort: "已知最大 ID",
       liveMaxShort: "即時",
       savedMaxShort: "歸檔",
       modeLabel: "回捲模式",
