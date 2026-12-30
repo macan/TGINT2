@@ -298,6 +298,15 @@ export default {
       noPostsInRewindMode: "在回卷锚点 ?b={id} 处未找到归档帖子。",
       returnToNormalFeed: "切回常规信息流",
     },
+    postGap: {
+      missingOne: "间隔中缺少 1 条帖子",
+      missingMany: "间隔中缺少 {count} 条帖子",
+      clickToLoad: "点击加载缺失帖子",
+      loading: "正在加载缺失帖子...",
+      retry: "重试加载",
+      loadFailed: "加载缺失帖子失败，点击重试。",
+      noArchivedInGap: "区间 #{from}–#{to} 内未找到已归档帖子。",
+    },
     ner: {
       title: "实体与关系抽取",
       modalTitle: "命名实体与带时间戳关系图谱",

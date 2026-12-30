@@ -283,6 +283,15 @@ export default {
       noPostsInRewindMode: "В архиве не найдено постов по якорю ?b={id}.",
       returnToNormalFeed: "Вернуться к обычной ленте",
     },
+    postGap: {
+      missingOne: "Пропущен 1 пост",
+      missingMany: "Пропущено {count} постов",
+      clickToLoad: "Загрузить пропущенные",
+      loading: "Загрузка пропущенных постов...",
+      retry: "Повторить",
+      loadFailed: "Не удалось загрузить пропущенные посты. Нажмите для повтора.",
+      noArchivedInGap: "В диапазоне #{from}–#{to} нет архивных постов.",
+    },
     ner: {
       title: "Сущности и связи",
       modalTitle: "Именованные сущности и связи с метками времени",

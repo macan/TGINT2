@@ -276,6 +276,21 @@ import {
 } from "./utils/explorerNer";
 import { detectBatchModelHint } from "./utils/nerCjkUtils";
 import {
+  getPostVideoSources,
+  getResolvedPostDocuments,
+  getResolvedVideoUrl,
+  handleTelegramVideoSourceError,
+  hasImageDocument,
+  hasPostVideo,
+} from "./utils/telegramMedia";
+import {
+  buildExplorerGapLoadUrl,
+  detectPolledPostsGap,
+  extractExplorerPostNumericId,
+  mergeGapFetchedPosts,
+  type ExplorerFeedGap,
+} from "./utils/explorerFeedGaps";
+import {
   abortLocalMlModel,
   checkLocalMlModelCached,
   clearLocalMlModelCache,
@@ -12421,6 +12436,145 @@ let searchChannelAbortController: AbortController | null = null;
 let loadMorePostsAbortController: AbortController | null = null;
 let pollLatestPostsAbortController: AbortController | null = null;
 
+// Explorer Feed Post-ID Gap Placeholders (between newly polled posts and existing feed head)
+const explorerFeedGaps = ref<ExplorerFeedGap[]>([]);
+const explorerGapAbortControllers = new Map<string, AbortController>();
+
+const resetExplorerFeedGaps = () => {
+  explorerGapAbortControllers.forEach((ctrl) => ctrl.abort());
+  explorerGapAbortControllers.clear();
+  explorerFeedGaps.value = [];
+};
+
+const getExplorerGapAfterPost = (post: any): ExplorerFeedGap | null => {
+  if (!post || explorerFeedGaps.value.length === 0) return null;
+  const activeChannel = currentChannelName.value;
+  const postKey = String(post?.key || post?.id || "");
+  const postNumId = extractExplorerPostNumericId(post);
+  for (const gap of explorerFeedGaps.value) {
+    if (gap.channel !== activeChannel) continue;
+    if ((postKey && gap.upperPostKey === postKey) || (postNumId > 0 && gap.upperPostId === postNumId)) {
+      return gap;
+    }
+  }
+  return null;
+};
+
+const loadExplorerFeedGap = async (gap: ExplorerFeedGap) => {
+  if (!gap || gap.loading) return;
+  const targetChannel = currentChannelName.value;
+  if (!targetChannel || gap.channel !== targetChannel) return;
+
+  const reqId = explorerRequestId;
+  const existingCtrl = explorerGapAbortControllers.get(gap.id);
+  if (existingCtrl) {
+    existingCtrl.abort();
+  }
+  const controller = new AbortController();
+  explorerGapAbortControllers.set(gap.id, controller);
+
+  explorerFeedGaps.value = explorerFeedGaps.value.map((g) =>
+    g.id === gap.id ? { ...g, loading: true, error: "" } : g
+  );
+
+  const gapUrl = buildExplorerGapLoadUrl(targetChannel, gap);
+
+  try {
+    const res = await fetch(gapUrl, {
+      headers: {
+        "x-gos-rawcontent": "1",
+      },
+      signal: controller.signal,
+    });
+
+    if (
+      controller.signal.aborted ||
+      reqId !== explorerRequestId ||
+      targetChannel !== currentChannelName.value
+    ) {
+      return;
+    }
+
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+
+    const rawData = await res.json();
+    if (
+      controller.signal.aborted ||
+      reqId !== explorerRequestId ||
+      targetChannel !== currentChannelName.value
+    ) {
+      return;
+    }
+
+    const fetchedList = Array.isArray(rawData)
+      ? rawData
+      : rawData?.data || rawData?.posts || rawData?.items || [];
+
+    const cleanTarget = targetChannel.replace(/^-100/, "").toLowerCase();
+    const verifiedFetched = fetchedList.filter((p: any) => {
+      const key = String(p?.key || p?.id || "");
+      if (key.includes(".")) {
+        return key.split(".")[0].toLowerCase().replace(/^-100/, "") === cleanTarget;
+      }
+      return true;
+    });
+
+    const { nextPosts, insertedCount, remainingGap } = mergeGapFetchedPosts(
+      posts.value,
+      verifiedFetched,
+      gap
+    );
+
+    if (insertedCount > 0) {
+      posts.value = nextPosts;
+      postsRenderLimit.value += insertedCount;
+
+      setTimeout(() => {
+        posts.value.forEach((p) => {
+          if (p && p.isNewEmphasized) {
+            try {
+              p.isNewEmphasized = false;
+            } catch {
+              // ignore if read-only
+            }
+          }
+        });
+      }, 15000);
+    } else {
+      toastMessage.value = t("explorer.postGap.noArchivedInGap", {
+        from: (gap.lowerPostId + 1).toLocaleString(),
+        to: (gap.upperPostId - 1).toLocaleString(),
+      });
+      toastType.value = "info";
+      setTimeout(() => {
+        toastMessage.value = "";
+      }, 3500);
+    }
+
+    if (remainingGap) {
+      explorerFeedGaps.value = explorerFeedGaps.value.map((g) =>
+        g.id === gap.id ? remainingGap : g
+      );
+    } else {
+      explorerFeedGaps.value = explorerFeedGaps.value.filter((g) => g.id !== gap.id);
+    }
+  } catch (err: any) {
+    if (err?.name === "AbortError") return;
+    console.error("Failed to load Explorer post gap:", err);
+    explorerFeedGaps.value = explorerFeedGaps.value.map((g) =>
+      g.id === gap.id
+        ? { ...g, loading: false, error: t("explorer.postGap.loadFailed") }
+        : g
+    );
+  } finally {
+    if (explorerGapAbortControllers.get(gap.id) === controller) {
+      explorerGapAbortControllers.delete(gap.id);
+    }
+  }
+};
+
 const pollLatestPosts = async () => {
   if (
     !currentChannelName.value ||
@@ -12484,28 +12638,11 @@ const pollLatestPosts = async () => {
 
     if (verifiedPosts.length === 0) return;
 
-    // Ensure new posts are sorted DSC by ID component
-    verifiedPosts.sort((a: any, b: any) => {
-      const idA = parseInt(a.key?.split('.')[1] || '0');
-      const idB = parseInt(b.key?.split('.')[1] || '0');
-      return idB - idA;
-    });
-
-    // Get max ID from existing posts to compare
-    let maxOldId = -1;
-    if (posts.value.length > 0) {
-      const parts = posts.value[0].key?.split('.') || [];
-      if (parts.length > 1) {
-        maxOldId = parseInt(parts[1]);
-      }
-    }
-
-    // Filter new posts that are > maxOldId
-    const postsToInsert = verifiedPosts.filter(p => {
-      const parts = p.key?.split('.') || [];
-      if (parts.length <= 1) return false;
-      return parseInt(parts[1]) > maxOldId;
-    });
+    const { postsToInsert, gap } = detectPolledPostsGap(
+      posts.value,
+      verifiedPosts,
+      pollChannel
+    );
 
     if (postsToInsert.length > 0) {
       if (
@@ -12519,6 +12656,14 @@ const pollLatestPosts = async () => {
       const emphasizedPosts = postsToInsert.map((p: any) => ({ ...p, isNewEmphasized: true }));
       
       posts.value = [...emphasizedPosts, ...posts.value];
+      postsRenderLimit.value += emphasizedPosts.length;
+
+      if (gap) {
+        const exists = explorerFeedGaps.value.some((g) => g.id === gap.id);
+        if (!exists) {
+          explorerFeedGaps.value = [gap, ...explorerFeedGaps.value];
+        }
+      }
 
       // Remove emphasis after a few seconds
       setTimeout(() => {
@@ -15157,19 +15302,7 @@ const toggleChannel = (channel: string) => {
 };
 
 const getVideoUrl = (post: any) => {
-  let url = "";
-  if (
-    post.data?.videos &&
-    post.data.videos.length > 0 &&
-    post.data?.documents &&
-    post.data.documents.length > 0 &&
-    post.data.documents[0].mime_type?.startsWith("video/")
-  ) {
-    url = `https://i.gogingko.net/api/v1/v/telegram-doc/${post.key}`;
-  } else {
-    url = `https://i.gogingko.net/api/v1/v/telegram-video/${post.key}-0`;
-  }
-  return `${url}#t=0.1`;
+  return getResolvedVideoUrl(post);
 };
 
 const getUsername = (post: any) => {
@@ -16138,6 +16271,7 @@ const toggleExplorerRewindMode = async () => {
   postsRenderLimit.value = 50;
   hasMorePosts.value = true;
   resetExplorerPostThreads();
+  resetExplorerFeedGaps();
 
   const feedUrl = nextRewindMode
     ? `https://i.gogingko.net/api/v1/last/${encodeURIComponent(targetChannel)}?n=25&b=${liveMaxPostId}`
@@ -16328,7 +16462,13 @@ const getFieldIcon = (field: string) => {
 const highlightHtmlContent = (text: any, words: string[]): string => {
   if (!text) return "";
   const strText = String(text);
-  const validWords = words.map((w) => w.trim()).filter((w) => w.length > 0);
+  const validWords = Array.from(
+    new Set(
+      words
+        .map((w) => w.trim().replace(/^[+-]+|[+-]+$/g, "").trim())
+        .filter((w) => w.length > 0)
+    )
+  ).sort((a, b) => b.length - a.length);
   if (validWords.length === 0) return strText;
 
   try {
@@ -17814,6 +17954,7 @@ const searchChannel = async () => {
   linkedGroupLookupRequestId++;
   resetExplorerPostThreads();
   resetExplorerRewindState();
+  resetExplorerFeedGaps();
   
   let name = parsedInput.name;
   const binit = parsedInput.binit;
@@ -19003,23 +19144,15 @@ const getPostAvatarUrl = (post: any) => {
 };
 
 const getPostDocuments = (post: any) => {
-  if (post.data?.documents) {
-    return post.data.documents.map(document => {
-      const file_name = document.attributes?.find(attr => attr._ === "DocumentAttributeFilename")?.file_name;
-      return {
-        title: file_name || (document.title || '') + (document.extra ? ' ' + document.extra : '') || 'Document',
-        url: file_name ? `https://i.gogingko.net/api/v1/v/telegram-doc/${post.key}` : ''
-      };
-    });
-  }
-  return [];
+  return getResolvedPostDocuments(post);
 };
 
 const mediaPosts = computed(() => {
   return filteredPosts.value.filter(
     (post) =>
       (post.data?.photos && post.data.photos.length > 0) ||
-      (post.data?.videos && post.data.videos.length > 0) ||
+      hasPostVideo(post) ||
+      hasImageDocument(post) ||
       (post.data?.linkPreview && post.data.linkPreview.image)
   );
 });
@@ -21153,7 +21286,7 @@ onUnmounted(() => {
 
           <!-- Document / Photo attachment -->
           <div
-            v-if="shareCardPost.data?.documents && shareCardPost.data.documents.length > 0 && shareCardPost.data.documents[0].mime_type && shareCardPost.data.documents[0].mime_type.startsWith('image/')"
+            v-if="hasImageDocument(shareCardPost)"
             class="rounded-2xl overflow-hidden border border-gray-150 dark:border-gray-800 bg-gray-50 dark:bg-gray-900 max-h-[450px] flex items-center justify-center cursor-zoom-in group"
             @click="openLightbox(`https://i.gogingko.net/api/v1/v/telegram-doc/${shareCardPost.key}`)"
           >
@@ -21167,7 +21300,7 @@ onUnmounted(() => {
 
           <!-- Video attachment -->
           <div
-            v-if="shareCardPost.data?.videos && shareCardPost.data.videos.length > 0"
+            v-if="hasPostVideo(shareCardPost)"
             class="rounded-2xl overflow-hidden border border-gray-150 dark:border-gray-800 bg-black max-h-[450px]"
           >
             <video
@@ -21176,7 +21309,13 @@ onUnmounted(() => {
               playsinline
               class="w-full h-auto max-h-[450px] mx-auto"
             >
-              <source :src="getVideoUrl(shareCardPost)" type="video/mp4" />
+              <source
+                v-for="vSrc in getPostVideoSources(shareCardPost)"
+                :key="vSrc.src"
+                :src="vSrc.src"
+                :type="vSrc.type"
+                @error="handleTelegramVideoSourceError(shareCardPost.key, vSrc.src)"
+              />
             </video>
           </div>
 
@@ -25133,11 +25272,13 @@ onUnmounted(() => {
 
                 <!-- List View -->
                 <div v-if="viewMode === 'list'" class="space-y-3">
-                  <div
+                  <template
                     v-for="(post, index) in visibleFilteredPosts"
+                    :key="post.key || index"
+                  >
+                  <div
                     :id="`post-${post.key}`"
                     :data-post-key="post.key"
-                    :key="post.key || index"
                     :class="[
                       'rounded-2xl border p-5 hover:shadow-md transition-all duration-300 relative overflow-hidden group',
                       post.data?.grouped?.nr > 0
@@ -25441,7 +25582,7 @@ onUnmounted(() => {
                     </div>
 
                     <div
-                      v-if="post.data?.documents && post.data.documents.length > 0 && post.data.documents[0].mime_type && post.data.documents[0].mime_type.startsWith('image/')"
+                      v-if="hasImageDocument(post)"
                       class="mb-4 rounded-3xl overflow-hidden shadow-sm border border-gray-100 dark:border-gray-800 bg-gray-50 dark:bg-gray-900 group/media cursor-zoom-in flex items-center justify-center relative min-h-[160px]"
                       @click="
                         handlePostPhotoClick(
@@ -25476,7 +25617,7 @@ onUnmounted(() => {
                     </div>
 
                     <div
-                      v-if="post.data?.videos && post.data.videos.length > 0"
+                      v-if="hasPostVideo(post)"
                       class="mb-4 rounded-2xl overflow-hidden border border-gray-100 dark:border-gray-700 bg-black shadow-lg relative z-10"
                     >
                       <video
@@ -25485,7 +25626,13 @@ onUnmounted(() => {
                         playsinline
                         class="w-full h-auto max-h-[500px] mx-auto"
                       >
-                        <source :src="getVideoUrl(post)" type="video/mp4" />
+                        <source
+                          v-for="vSrc in getPostVideoSources(post)"
+                          :key="vSrc.src"
+                          :src="vSrc.src"
+                          :type="vSrc.type"
+                          @error="handleTelegramVideoSourceError(post.key, vSrc.src)"
+                        />
                       </video>
                     </div>
 
@@ -25670,6 +25817,79 @@ onUnmounted(() => {
                       </details>
                     </div>
                   </div>
+                  <!-- Missing Post Gap Placeholder -->
+                  <div
+                    v-if="getExplorerGapAfterPost(post)"
+                    class="w-full min-w-0"
+                  >
+                    <button
+                      type="button"
+                      :disabled="getExplorerGapAfterPost(post)!.loading"
+                      @click="loadExplorerFeedGap(getExplorerGapAfterPost(post)!)"
+                      class="w-full min-w-0 rounded-2xl border border-dashed border-amber-300/90 dark:border-amber-700/75 bg-amber-50/75 dark:bg-amber-950/25 hover:bg-amber-100/80 dark:hover:bg-amber-900/35 px-4 py-3.5 transition-all flex items-center justify-between gap-3 flex-wrap sm:flex-nowrap text-left cursor-pointer disabled:opacity-70 disabled:cursor-wait group"
+                    >
+                      <div class="flex items-center gap-3 min-w-0">
+                        <div class="w-8 h-8 rounded-xl bg-amber-100 dark:bg-amber-900/50 border border-amber-200/80 dark:border-amber-700/60 flex items-center justify-center shrink-0 text-amber-700 dark:text-amber-300">
+                          <Loader2
+                            v-if="getExplorerGapAfterPost(post)!.loading"
+                            class="w-4 h-4 animate-spin"
+                          />
+                          <AlertCircle
+                            v-else-if="getExplorerGapAfterPost(post)!.error"
+                            class="w-4 h-4 text-rose-500 dark:text-rose-400"
+                          />
+                          <Layers
+                            v-else
+                            class="w-4 h-4"
+                          />
+                        </div>
+                        <div class="min-w-0">
+                          <div class="text-xs sm:text-sm font-bold text-amber-900 dark:text-amber-200 leading-snug">
+                            {{
+                              getExplorerGapAfterPost(post)!.loading
+                                ? t('explorer.postGap.loading')
+                                : getExplorerGapAfterPost(post)!.gapCount === 1
+                                  ? t('explorer.postGap.missingOne')
+                                  : t('explorer.postGap.missingMany', {
+                                      count: getExplorerGapAfterPost(post)!.gapCount.toLocaleString(),
+                                    })
+                            }}
+                          </div>
+                          <div class="mt-0.5 flex items-center gap-2 flex-wrap text-[11px] font-mono text-amber-700/85 dark:text-amber-400/85">
+                            <span>
+                              {{
+                                getExplorerGapAfterPost(post)!.gapCount === 1
+                                  ? `#${(getExplorerGapAfterPost(post)!.lowerPostId + 1).toLocaleString()}`
+                                  : `#${(getExplorerGapAfterPost(post)!.lowerPostId + 1).toLocaleString()} – #${(getExplorerGapAfterPost(post)!.upperPostId - 1).toLocaleString()}`
+                              }}
+                            </span>
+                            <span
+                              v-if="getExplorerGapAfterPost(post)!.error"
+                              class="font-sans font-medium text-rose-600 dark:text-rose-400"
+                            >
+                              · {{ getExplorerGapAfterPost(post)!.error }}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                      <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-white/90 dark:bg-gray-900/70 border border-amber-300/80 dark:border-amber-700/70 text-amber-800 dark:text-amber-200 group-hover:border-amber-400 dark:group-hover:border-amber-500 transition-colors shrink-0">
+                        <RefreshCw
+                          class="w-3.5 h-3.5"
+                          :class="getExplorerGapAfterPost(post)!.loading ? 'animate-spin' : ''"
+                        />
+                        <span>
+                          {{
+                            getExplorerGapAfterPost(post)!.loading
+                              ? t('explorer.postGap.loading')
+                              : getExplorerGapAfterPost(post)!.error
+                                ? t('explorer.postGap.retry')
+                                : t('explorer.postGap.clickToLoad')
+                          }}
+                        </span>
+                      </span>
+                    </button>
+                  </div>
+                  </template>
                 </div>
 
                 <!-- Masonry View -->
@@ -25734,16 +25954,26 @@ onUnmounted(() => {
                         referrerpolicy="no-referrer"
                       />
                       <div
-                        v-else-if="
-                          post.data?.videos && post.data.videos.length > 0
-                        "
+                        v-else-if="hasPostVideo(post)"
                         class="relative bg-black flex items-center justify-center cursor-default"
                         @click.stop
                       >
                         <video preload="metadata" playsinline class="w-full h-auto object-cover max-h-[500px]">
-                          <source :src="getVideoUrl(post)" type="video/mp4" />
+                          <source
+                            v-for="vSrc in getPostVideoSources(post)"
+                            :key="vSrc.src"
+                            :src="vSrc.src"
+                            :type="vSrc.type"
+                            @error="handleTelegramVideoSourceError(post.key, vSrc.src)"
+                          />
                         </video>
                       </div>
+                      <img
+                        v-else-if="hasImageDocument(post)"
+                        :src="`https://i.gogingko.net/api/v1/v/telegram-doc/${post.key}`"
+                        class="w-full h-auto object-cover transition-transform duration-1000 group-hover/inner:scale-105"
+                        referrerpolicy="no-referrer"
+                      />
                       <img
                         v-else-if="
                           post.data?.linkPreview && post.data.linkPreview.image
@@ -26008,17 +26238,27 @@ onUnmounted(() => {
                             referrerpolicy="no-referrer"
                           />
                           <video
-                            v-else-if="
-                              post.data?.videos && post.data.videos.length > 0
-                            "
+                            v-else-if="hasPostVideo(post)"
                             controls
                             preload="metadata"
                             playsinline
                             class="w-full h-auto bg-black max-h-[400px] cursor-default"
                             @click.stop
                           >
-                            <source :src="getVideoUrl(post)" type="video/mp4" />
+                            <source
+                              v-for="vSrc in getPostVideoSources(post)"
+                              :key="vSrc.src"
+                              :src="vSrc.src"
+                              :type="vSrc.type"
+                              @error="handleTelegramVideoSourceError(post.key, vSrc.src)"
+                            />
                           </video>
+                          <img
+                            v-else-if="hasImageDocument(post)"
+                            :src="`https://i.gogingko.net/api/v1/v/telegram-doc/${post.key}`"
+                            class="w-full h-auto object-cover max-h-[400px] transition-transform duration-1000 group-hover/media:scale-105"
+                            referrerpolicy="no-referrer"
+                          />
                           <img
                             v-else-if="
                               post.data?.linkPreview &&
@@ -27121,13 +27361,59 @@ onUnmounted(() => {
                 </div>
 
                 <div
-                  v-if="post.data?.videos && post.data.videos.length > 0"
+                  v-if="hasImageDocument(post)"
+                  class="mb-3 rounded-xl overflow-hidden border border-gray-100 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 cursor-zoom-in group"
+                  @click="
+                    openLightbox(
+                      `https://i.gogingko.net/api/v1/v/telegram-doc/${post.key}`
+                    )
+                  "
+                >
+                  <img
+                    :src="`https://i.gogingko.net/api/v1/v/telegram-doc/${post.key}`"
+                    class="w-full h-auto max-h-[500px] object-contain transition-transform duration-700 group-hover:scale-105"
+                    :alt="t('search.postPhoto')"
+                    referrerpolicy="no-referrer"
+                  />
+                </div>
+
+                <div
+                  v-if="hasPostVideo(post)"
                   class="mb-3 rounded-xl overflow-hidden border border-gray-100 dark:border-gray-700 bg-black"
                 >
                   <video controls preload="metadata" playsinline class="w-full h-auto max-h-[500px]">
-                    <source :src="getVideoUrl(post)" type="video/mp4" />
+                    <source
+                      v-for="vSrc in getPostVideoSources(post)"
+                      :key="vSrc.src"
+                      :src="vSrc.src"
+                      :type="vSrc.type"
+                      @error="handleTelegramVideoSourceError(post.key, vSrc.src)"
+                    />
                     {{ t('search.browserNoVideo') }}
                   </video>
+                </div>
+
+                <!-- Document Files Preview -->
+                <div
+                  v-for="(doc, dIdx) in getPostDocuments(post)"
+                  :key="dIdx"
+                  class="mb-3 rounded-xl overflow-hidden border border-gray-200 dark:border-gray-700 bg-gray-50/80 dark:bg-gray-800/50 flex items-center p-3 gap-3"
+                >
+                  <FileText class="h-7 w-7 text-red-500 shrink-0" />
+                  <div class="flex-1 min-w-0">
+                    <h4 class="text-xs font-bold text-gray-900 dark:text-white mb-0.5 break-all">
+                      {{ doc.title }}
+                    </h4>
+                    <a
+                      v-if="doc.url"
+                      :href="doc.url"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="text-xs text-blue-600 dark:text-blue-400 hover:underline font-semibold"
+                    >
+                      {{ t('explorer.viewDocument') }}
+                    </a>
+                  </div>
                 </div>
 
                 <!-- Link Preview -->
@@ -27734,7 +28020,7 @@ onUnmounted(() => {
                 </div>
 
                 <div
-                  v-else-if="selectedPost.data?.videos && selectedPost.data.videos.length > 0"
+                  v-else-if="hasPostVideo(selectedPost)"
                   class="rounded-3xl overflow-hidden shadow-sm border border-gray-100 dark:border-gray-800 bg-black flex items-center justify-center"
                 >
                   <video
@@ -27743,12 +28029,18 @@ onUnmounted(() => {
                     playsinline
                     class="w-full h-auto max-h-[450px]"
                   >
-                    <source :src="getVideoUrl(selectedPost)" type="video/mp4" />
+                    <source
+                      v-for="vSrc in getPostVideoSources(selectedPost)"
+                      :key="vSrc.src"
+                      :src="vSrc.src"
+                      :type="vSrc.type"
+                      @error="handleTelegramVideoSourceError(selectedPost.key, vSrc.src)"
+                    />
                   </video>
                 </div>
 
                 <div
-                  v-if="selectedPost.data?.documents && selectedPost.data.documents.length > 0 && selectedPost.data.documents[0].mime_type && selectedPost.data.documents[0].mime_type.startsWith('image/')"
+                  v-if="hasImageDocument(selectedPost)"
                   class="rounded-3xl overflow-hidden shadow-sm border border-gray-100 dark:border-gray-800 bg-gray-50 dark:bg-gray-900 group/media cursor-zoom-in flex items-center justify-center"
                   @click="openLightbox(`https://i.gogingko.net/api/v1/v/telegram-doc/${selectedPost.key}`)"
                 >
@@ -30784,7 +31076,7 @@ onUnmounted(() => {
                         />
                       </div>
                       <div
-                        v-if="post.data?.documents && post.data.documents.length > 0 && post.data.documents[0].mime_type && post.data.documents[0].mime_type.startsWith('image/')"
+                        v-if="hasImageDocument(post)"
                         class="mb-4 rounded-2xl overflow-hidden shadow-sm border border-gray-150 dark:border-gray-800 bg-gray-50 dark:bg-gray-900/30 group-cursor cursor-zoom-in max-w-sm"
                         @click="
                           openLightbox(
@@ -30802,11 +31094,17 @@ onUnmounted(() => {
 
                       <!-- Videos playables -->
                       <div
-                        v-if="post.data?.videos && post.data.videos.length > 0"
+                        v-if="hasPostVideo(post)"
                         class="mb-4 rounded-2xl overflow-hidden border border-gray-200 dark:border-gray-700 bg-black max-w-sm shadow-sm"
                       >
                         <video controls preload="metadata" playsinline class="w-full h-auto max-h-[300px]">
-                          <source :src="getVideoUrl(post)" type="video/mp4" />
+                          <source
+                            v-for="vSrc in getPostVideoSources(post)"
+                            :key="vSrc.src"
+                            :src="vSrc.src"
+                            :type="vSrc.type"
+                            @error="handleTelegramVideoSourceError(post.key, vSrc.src)"
+                          />
                         </video>
                       </div>
 
@@ -32690,7 +32988,7 @@ onUnmounted(() => {
                     </div>
 
                     <div
-                      v-if="post.data?.documents && post.data.documents.length > 0 && post.data.documents[0].mime_type && post.data.documents[0].mime_type.startsWith('image/')"
+                      v-if="hasImageDocument(post)"
                       class="mb-4 rounded-2xl overflow-hidden shadow-sm border border-gray-150 dark:border-gray-800 bg-gray-50 dark:bg-gray-900/30 group-cursor cursor-zoom-in max-w-sm"
                       @click="
                         openLightbox(
@@ -32708,11 +33006,17 @@ onUnmounted(() => {
 
                     <!-- Videos playables -->
                     <div
-                      v-if="post.data?.videos && post.data.videos.length > 0"
+                      v-if="hasPostVideo(post)"
                       class="mb-4 rounded-2xl overflow-hidden border border-gray-200 dark:border-gray-700 bg-black max-w-sm shadow-sm"
                     >
                       <video controls preload="metadata" playsinline class="w-full h-auto max-h-[300px]">
-                        <source :src="getVideoUrl(post)" type="video/mp4" />
+                        <source
+                          v-for="vSrc in getPostVideoSources(post)"
+                          :key="vSrc.src"
+                          :src="vSrc.src"
+                          :type="vSrc.type"
+                          @error="handleTelegramVideoSourceError(post.key, vSrc.src)"
+                        />
                       </video>
                     </div>
 
@@ -33393,7 +33697,7 @@ onUnmounted(() => {
 
                         <!-- Document Photos Preview -->
                         <div
-                          v-if="post.data?.documents && post.data.documents.length > 0 && post.data.documents[0].mime_type && post.data.documents[0].mime_type.startsWith('image/')"
+                          v-if="hasImageDocument(post)"
                           class="rounded-2xl overflow-hidden border border-gray-200/80 dark:border-gray-700/80 bg-black/5 dark:bg-black/40 group cursor-zoom-in relative max-w-lg shadow-2xs"
                           @click="openLightbox(`https://i.gogingko.net/api/v1/v/telegram-doc/${post.key}`)"
                         >
@@ -33407,11 +33711,17 @@ onUnmounted(() => {
 
                         <!-- Videos Playable Player -->
                         <div
-                          v-if="post.data?.videos && post.data.videos.length > 0"
+                          v-if="hasPostVideo(post)"
                           class="rounded-2xl overflow-hidden border border-gray-200/80 dark:border-gray-700/80 bg-black max-w-lg shadow-sm"
                         >
                           <video controls preload="metadata" playsinline class="w-full h-auto max-h-[300px]">
-                            <source :src="getVideoUrl(post)" type="video/mp4" />
+                            <source
+                              v-for="vSrc in getPostVideoSources(post)"
+                              :key="vSrc.src"
+                              :src="vSrc.src"
+                              :type="vSrc.type"
+                              @error="handleTelegramVideoSourceError(post.key, vSrc.src)"
+                            />
                           </video>
                         </div>
 
@@ -34895,13 +35205,17 @@ onUnmounted(() => {
                 />
               </div>
               <div
-                v-else-if="
-                  singlePost.data?.videos && singlePost.data.videos.length > 0
-                "
+                v-else-if="hasPostVideo(singlePost)"
                 class="mb-2.5 rounded-xl overflow-hidden border border-gray-200 dark:border-gray-700 bg-black"
               >
                 <video controls preload="metadata" playsinline class="w-full h-32 object-cover">
-                  <source :src="getVideoUrl(singlePost)" type="video/mp4" />
+                  <source
+                    v-for="vSrc in getPostVideoSources(singlePost)"
+                    :key="vSrc.src"
+                    :src="vSrc.src"
+                    :type="vSrc.type"
+                    @error="handleTelegramVideoSourceError(singlePost.key, vSrc.src)"
+                  />
                 </video>
               </div>
 
@@ -36017,7 +36331,7 @@ onUnmounted(() => {
                           v-html=getSafePostContent(post)
                         >
                         </div>
-                        <div v-else-if="!(post.data?.photos && post.data.photos.length > 0) && !(post.data?.documents && post.data.documents.length > 0 && post.data.documents[0].mime_type && post.data.documents[0].mime_type.startsWith('image/')) && !(post.data?.videos && post.data.videos.length > 0)" class="text-xs text-gray-400 italic relative z-10">
+                        <div v-else-if="!(post.data?.photos && post.data.photos.length > 0) && !hasImageDocument(post) && !hasPostVideo(post) && getPostDocuments(post).length === 0" class="text-xs text-gray-400 italic relative z-10">
                           {{ $t('network.mediaPostNoText') }}
                         </div>
 
@@ -36038,7 +36352,7 @@ onUnmounted(() => {
 
                         <!-- 2. Document Images -->
                         <div
-                          v-if="post.data?.documents && post.data.documents.length > 0 && post.data.documents[0].mime_type && post.data.documents[0].mime_type.startsWith('image/')"
+                          v-if="hasImageDocument(post)"
                           class="my-1.5 rounded-xl overflow-hidden shadow-xs border border-gray-150/40 dark:border-gray-800 bg-gray-50 dark:bg-gray-900 group/media cursor-zoom-in flex items-center justify-center relative z-10"
                           @click="openLightbox(`https://i.gogingko.net/api/v1/v/telegram-doc/${post.key}`)"
                         >
@@ -36052,7 +36366,7 @@ onUnmounted(() => {
 
                         <!-- 3. Videos -->
                         <div
-                          v-if="post.data?.videos && post.data.videos.length > 0"
+                          v-if="hasPostVideo(post)"
                           class="my-1.5 rounded-xl overflow-hidden border border-gray-150/40 dark:border-gray-800 bg-black shadow-xs relative z-10"
                         >
                           <video
@@ -36061,8 +36375,37 @@ onUnmounted(() => {
                             playsinline
                             class="w-full h-auto max-h-[220px] mx-auto"
                           >
-                            <source :src="getVideoUrl(post)" type="video/mp4" />
+                            <source
+                              v-for="vSrc in getPostVideoSources(post)"
+                              :key="vSrc.src"
+                              :src="vSrc.src"
+                              :type="vSrc.type"
+                              @error="handleTelegramVideoSourceError(post.key, vSrc.src)"
+                            />
                           </video>
+                        </div>
+
+                        <!-- 3b. Documents -->
+                        <div
+                          v-for="(doc, dIdx) in getPostDocuments(post)"
+                          :key="dIdx"
+                          class="my-1.5 rounded-xl border border-gray-150/40 dark:border-gray-800 bg-gray-50/80 dark:bg-gray-900/40 flex items-center p-2.5 gap-2.5 relative z-10"
+                        >
+                          <FileText class="h-5 w-5 text-red-500 shrink-0" />
+                          <div class="flex-1 min-w-0">
+                            <div class="text-[11px] font-bold text-gray-800 dark:text-gray-200 truncate">
+                              {{ doc.title }}
+                            </div>
+                            <a
+                              v-if="doc.url"
+                              :href="doc.url"
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              class="text-[10px] text-teal-600 dark:text-teal-400 hover:underline font-semibold"
+                            >
+                              {{ t('explorer.viewDocument') }}
+                            </a>
+                          </div>
                         </div>
 
                         <!-- 4. Link Preview Image -->

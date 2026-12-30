@@ -298,6 +298,15 @@ export default {
       noPostsInRewindMode: "No archived posts found at rewind anchor ?b={id}.",
       returnToNormalFeed: "Return to Normal Feed",
     },
+    postGap: {
+      missingOne: "1 missing post in gap",
+      missingMany: "{count} missing posts in gap",
+      clickToLoad: "Load missing posts",
+      loading: "Loading missing posts...",
+      retry: "Retry loading",
+      loadFailed: "Failed to load gap posts. Click to retry.",
+      noArchivedInGap: "No archived posts found in gap #{from}–#{to}.",
+    },
     ner: {
       title: "Entities & Relations",
       modalTitle: "Extracted Entities & Timestamped Relations",

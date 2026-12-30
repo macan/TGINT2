@@ -2,6 +2,10 @@ import { createApp } from 'vue'
 import './index.css'
 import App from './App.vue'
 import { i18nPlugin, t } from './i18n'
+import {
+  extractPostKeyFromTelegramDocUrl,
+  probeTelegramDocMedia,
+} from './utils/telegramMedia'
 
 // Fallback SVG placeholder for unavailable images
 export const FALLBACK_SVG = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(`
@@ -166,6 +170,19 @@ window.addEventListener(
         }
         // Always store canonical URL attribute on the DOM element for robust recovery
         target.setAttribute('data-original-src', el._originalSrc)
+
+        // If a telegram-doc image fails, check whether the scraper actually stored it under telegram-video/{POST_ID}-0
+        if (el._retryCount === 0 && el._originalSrc.includes('/telegram-doc/')) {
+          const docPostKey = extractPostKeyFromTelegramDocUrl(el._originalSrc)
+          if (docPostKey) {
+            void probeTelegramDocMedia(docPostKey).then((resolved) => {
+              if (resolved === 'video') {
+                // Prevent further image retry attempts now that Vue will swap to the video player
+                target.setAttribute('data-fallback', 'true')
+              }
+            })
+          }
+        }
 
         if (el._retryCount < 3) {
           el._retryCount += 1

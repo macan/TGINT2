@@ -33,6 +33,13 @@ import {
   ChevronRight
 } from "lucide-vue-next";
 import MemoryQuickToggle from "./memory/MemoryQuickToggle.vue";
+import {
+  getPostVideoSources,
+  getResolvedPostDocuments,
+  handleTelegramVideoSourceError,
+  hasImageDocument,
+  hasPostVideo,
+} from "../utils/telegramMedia";
 
 export interface ArticleReaderPrefs {
   fontFamily: "serif" | "sans" | "mono";
@@ -1049,9 +1056,23 @@ const lineHeightClass = computed(() => {
               </div>
             </div>
 
+            <!-- Document Image -->
+            <div
+              v-if="hasImageDocument(post) && post.key"
+              class="rounded-xl overflow-hidden border border-stone-200 dark:border-stone-800 bg-black/5 dark:bg-white/5"
+            >
+              <img
+                :src="`https://i.gogingko.net/api/v1/v/telegram-doc/${post.key}`"
+                class="w-full max-h-[500px] object-contain mx-auto"
+                loading="lazy"
+                referrerpolicy="no-referrer"
+                alt="Document photo attachment"
+              />
+            </div>
+
             <!-- Video Player -->
             <div
-              v-if="post.data?.videos && post.data.videos.length > 0"
+              v-if="hasPostVideo(post)"
               class="rounded-xl overflow-hidden bg-black border border-stone-800"
             >
               <video
@@ -1060,8 +1081,38 @@ const lineHeightClass = computed(() => {
                 playsinline
                 class="w-full max-h-[500px] object-contain mx-auto"
               >
-                <source :src="getVideoUrl(post)" type="video/mp4" />
+                <source
+                  v-for="vSrc in getPostVideoSources(post)"
+                  :key="vSrc.src"
+                  :src="vSrc.src"
+                  :type="vSrc.type"
+                  @error="handleTelegramVideoSourceError(post.key, vSrc.src)"
+                />
               </video>
+            </div>
+
+            <!-- Document Attachments -->
+            <div
+              v-for="(doc, dIdx) in getResolvedPostDocuments(post)"
+              :key="dIdx"
+              class="p-3 rounded-xl border border-stone-200 dark:border-stone-800 bg-white/40 dark:bg-black/20 flex items-center gap-3"
+            >
+              <FileText class="w-6 h-6 text-red-500 shrink-0" />
+              <div class="min-w-0 flex-1">
+                <div class="text-xs font-bold break-all">
+                  {{ doc.title }}
+                </div>
+                <a
+                  v-if="doc.url"
+                  :href="doc.url"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="text-xs font-semibold text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-1"
+                >
+                  <span>View Document</span>
+                  <ExternalLink class="w-3 h-3 shrink-0" />
+                </a>
+              </div>
             </div>
 
             <!-- Link Preview Box -->

@@ -79,6 +79,7 @@ export interface CommentPhotoItem {
 export interface CommentVideoItem {
   index: number;
   url: string;
+  fallbackUrl?: string;
   mimeType: string;
 }
 
@@ -461,7 +462,11 @@ function parseCommentPostPayload(
 
   const photosArr = Array.isArray(data.photos) ? data.photos : [];
   const videosArr = Array.isArray(data.videos) ? data.videos : [];
-  const docsArr = Array.isArray(data.documents) ? data.documents : [];
+  const docsArr = Array.isArray(data.documents)
+    ? data.documents
+    : data.document && typeof data.document === "object"
+      ? [data.document]
+      : [];
   const firstDocMime =
     docsArr.length > 0 && docsArr[0] && typeof docsArr[0] === "object" && typeof docsArr[0].mime_type === "string"
       ? docsArr[0].mime_type
@@ -489,6 +494,7 @@ function parseCommentPostPayload(
         videos.push({
           index: idx,
           url: `${TELEGRAM_DOC_API_BASE}/${encodedPostKey}#t=0.1`,
+          fallbackUrl: `${TELEGRAM_VIDEO_API_BASE}/${encodedPostKey}-0#t=0.1`,
           mimeType: firstDocMime || "video/mp4",
         });
       } else {
@@ -503,6 +509,7 @@ function parseCommentPostPayload(
     videos.push({
       index: 0,
       url: `${TELEGRAM_DOC_API_BASE}/${encodedPostKey}#t=0.1`,
+      fallbackUrl: `${TELEGRAM_VIDEO_API_BASE}/${encodedPostKey}-0#t=0.1`,
       mimeType: firstDocMime || "video/mp4",
     });
   }

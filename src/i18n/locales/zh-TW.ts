@@ -283,6 +283,15 @@ export default {
       noPostsInRewindMode: "在回捲錨點 ?b={id} 處找不到歸檔貼文。",
       returnToNormalFeed: "切回一般動態",
     },
+    postGap: {
+      missingOne: "間隔中缺少 1 則貼文",
+      missingMany: "間隔中缺少 {count} 則貼文",
+      clickToLoad: "點擊載入缺失貼文",
+      loading: "正在載入缺失貼文...",
+      retry: "重試載入",
+      loadFailed: "載入缺失貼文失敗，點擊重試。",
+      noArchivedInGap: "區間 #{from}–#{to} 內找不到已歸檔貼文。",
+    },
     ner: {
       title: "實體與關係抽取",
       modalTitle: "命名實體與時間戳關係圖譜",

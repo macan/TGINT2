@@ -283,6 +283,15 @@ export default {
       noPostsInRewindMode: "No se encontraron publicaciones archivadas en ?b={id}.",
       returnToNormalFeed: "Volver al feed normal",
     },
+    postGap: {
+      missingOne: "Falta 1 publicación en el intervalo",
+      missingMany: "Faltan {count} publicaciones en el intervalo",
+      clickToLoad: "Cargar publicaciones faltantes",
+      loading: "Cargando publicaciones faltantes...",
+      retry: "Reintentar",
+      loadFailed: "No se pudieron cargar las publicaciones. Haz clic para reintentar.",
+      noArchivedInGap: "No se encontraron publicaciones archivadas entre #{from} y #{to}.",
+    },
     ner: {
       title: "Entidades y Relaciones",
       modalTitle: "Entidades Extraídas y Relaciones con Marca de Tiempo",

@@ -310,13 +310,18 @@
                       controls
                       preload="metadata"
                       playsinline
-                      @error="markVideoFailed(video.url)"
                       class="w-full object-contain block"
                       :class="getVisibleVideos(comment).length === 1 ? 'max-h-52' : 'max-h-44'"
                     >
                       <source
                         :src="video.url"
                         :type="video.mimeType || 'video/mp4'"
+                        @error="handleCommentVideoPrimaryError(comment.postKey, video)"
+                      />
+                      <source
+                        v-if="video.fallbackUrl"
+                        :src="video.fallbackUrl"
+                        type="video/mp4"
                         @error="markVideoFailed(video.url)"
                       />
                     </video>
@@ -494,6 +499,7 @@ import {
   Users,
   Video,
 } from "lucide-vue-next";
+import { markTelegramDocFallbackToVideo } from "../../utils/telegramMedia";
 import {
   fetchThreadCommentPosts,
   resolveThreadGroupUsername,
@@ -751,6 +757,19 @@ const getFailedVideoCount = (comment: FetchedCommentPost): number => {
 
 const markVideoFailed = (url: string) => {
   failedVideoUrls.value = { ...failedVideoUrls.value, [url]: true };
+};
+
+const handleCommentVideoPrimaryError = (
+  postKey: string,
+  video: { url: string; fallbackUrl?: string }
+) => {
+  if (video.fallbackUrl) {
+    if (video.url.includes("/telegram-doc/")) {
+      markTelegramDocFallbackToVideo(postKey);
+    }
+    return;
+  }
+  markVideoFailed(video.url);
 };
 
 const AVATAR_PALETTE = [

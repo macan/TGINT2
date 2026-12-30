@@ -17,8 +17,11 @@ import {
   getToolName,
   getPostAvatarUrl,
   getParsedReactions,
-  getVideoUrl,
   getPostDocuments,
+  getPostVideoSources,
+  handleTelegramVideoSourceError,
+  hasImageDocument,
+  hasPostVideo,
   formatViews,
   formatDate
 } from "../../utils/hotsEngine";
@@ -277,7 +280,7 @@ function handleChannelJump() {
 
     <!-- Document Images -->
     <div
-      v-if="post.data?.documents && post.data.documents.length > 0 && post.data.documents[0].mime_type?.startsWith('image/') && post.key"
+      v-if="hasImageDocument(post) && post.key"
       class="mb-3.5 rounded-2xl overflow-hidden shadow-sm border border-gray-150 dark:border-gray-800 bg-gray-50 dark:bg-gray-900/30 group-cursor cursor-zoom-in max-w-sm"
       @click.stop="$emit('open-lightbox', `https://i.gogingko.net/api/v1/v/telegram-doc/${post.key}`)"
     >
@@ -291,12 +294,18 @@ function handleChannelJump() {
 
     <!-- Videos -->
     <div
-      v-if="post.data?.videos && post.data.videos.length > 0 && !compact"
+      v-if="hasPostVideo(post) && !compact"
       class="mb-3.5 rounded-2xl overflow-hidden border border-gray-200 dark:border-gray-700 bg-black max-w-sm shadow-sm"
       @click.stop
     >
       <video controls preload="metadata" playsinline class="w-full h-auto max-h-[300px]">
-        <source :src="getVideoUrl(post)" type="video/mp4" />
+        <source
+          v-for="vSrc in getPostVideoSources(post)"
+          :key="vSrc.src"
+          :src="vSrc.src"
+          :type="vSrc.type"
+          @error="handleTelegramVideoSourceError(post.key, vSrc.src)"
+        />
       </video>
     </div>
 

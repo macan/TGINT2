@@ -28,6 +28,14 @@ import {
   type HotsSpamSensitivity,
   type SpamEvaluationResult,
 } from './hotsSpamFilter';
+import {
+  getPostVideoSources,
+  getResolvedPostDocuments,
+  getResolvedVideoUrl,
+  handleTelegramVideoSourceError,
+  hasImageDocument,
+  hasPostVideo,
+} from './telegramMedia';
 
 export type {
   TopicSentimentBreakdown,
@@ -304,33 +312,19 @@ export const getParsedReactions = (reactions: any): Array<{ emoji: string; count
   return [];
 };
 
+export {
+  getPostVideoSources,
+  handleTelegramVideoSourceError,
+  hasImageDocument,
+  hasPostVideo,
+};
+
 export const getVideoUrl = (post: any): string => {
-  let url = "";
-  if (
-    post.data?.videos &&
-    post.data.videos.length > 0 &&
-    post.data?.documents &&
-    post.data.documents.length > 0 &&
-    post.data.documents[0].mime_type?.startsWith("video/")
-  ) {
-    url = `https://i.gogingko.net/api/v1/v/telegram-doc/${post.key}`;
-  } else {
-    url = `https://i.gogingko.net/api/v1/v/telegram-video/${post.key}-0`;
-  }
-  return `${url}#t=0.1`;
+  return getResolvedVideoUrl(post);
 };
 
 export const getPostDocuments = (post: any): Array<{ title: string; url: string }> => {
-  if (post.data?.documents && Array.isArray(post.data.documents)) {
-    return post.data.documents.map((document: any) => {
-      const file_name = document.attributes?.find((attr: any) => attr._ === "DocumentAttributeFilename")?.file_name;
-      return {
-        title: file_name || (document.title || '') + (document.extra ? ' ' + document.extra : '') || 'Document',
-        url: file_name ? `https://i.gogingko.net/api/v1/v/telegram-doc/${post.key}` : ''
-      };
-    });
-  }
-  return [];
+  return getResolvedPostDocuments(post);
 };
 
 export interface HotsEngineProgress {

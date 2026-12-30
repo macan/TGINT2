@@ -283,6 +283,15 @@ export default {
       noPostsInRewindMode: "アンカー ?b={id} にアーカイブ済み投稿が見つかりませんでした。",
       returnToNormalFeed: "通常フィードに戻る",
     },
+    postGap: {
+      missingOne: "ギャップに 1 件の未読投稿",
+      missingMany: "ギャップに {count} 件の未読投稿",
+      clickToLoad: "不足している投稿を読み込む",
+      loading: "不足している投稿を読み込み中...",
+      retry: "再試行",
+      loadFailed: "ギャップ投稿の読み込みに失敗しました。クリックして再試行。",
+      noArchivedInGap: "#{from}–#{to} の範囲にアーカイブ済み投稿はありません。",
+    },
     ner: {
       title: "固有表現・関係性",
       modalTitle: "抽出済み固有表現・タイムスタンプ付き関係性",
