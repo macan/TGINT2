@@ -290,6 +290,7 @@ import {
   mergeGapFetchedPosts,
   type ExplorerFeedGap,
 } from "./utils/explorerFeedGaps";
+import { analyzeExplorerOwnerIds } from "./utils/explorerOwnerIds";
 import {
   abortLocalMlModel,
   checkLocalMlModelCached,
@@ -12446,6 +12447,46 @@ const resetExplorerFeedGaps = () => {
   explorerFeedGaps.value = [];
 };
 
+// Explorer Channel Owner IDs (.oid) deduplication & owner-change detection
+const explorerOwnerSummary = computed(() => analyzeExplorerOwnerIds(posts.value));
+const showAllExplorerOwnerIds = ref(false);
+const visibleExplorerOwners = computed(() =>
+  showAllExplorerOwnerIds.value
+    ? explorerOwnerSummary.value.owners
+    : explorerOwnerSummary.value.owners.slice(0, 5)
+);
+const latestExplorerOwnerTransition = computed(() => {
+  const list = explorerOwnerSummary.value.transitions;
+  return list.length > 0 ? list[list.length - 1] : null;
+});
+const copiedExplorerOwnerId = ref<string | null>(null);
+let copiedExplorerOwnerIdTimer: ReturnType<typeof setTimeout> | null = null;
+
+const copyExplorerOwnerId = async (oid: string) => {
+  if (!oid) return;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(oid);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = oid;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    copiedExplorerOwnerId.value = oid;
+    if (copiedExplorerOwnerIdTimer) clearTimeout(copiedExplorerOwnerIdTimer);
+    copiedExplorerOwnerIdTimer = setTimeout(() => {
+      copiedExplorerOwnerId.value = null;
+    }, 1800);
+  } catch (err) {
+    console.warn("Failed to copy Owner ID:", err);
+  }
+};
+
 const getExplorerGapAfterPost = (post: any): ExplorerFeedGap | null => {
   if (!post || explorerFeedGaps.value.length === 0) return null;
   const activeChannel = currentChannelName.value;
@@ -17955,6 +17996,7 @@ const searchChannel = async () => {
   resetExplorerPostThreads();
   resetExplorerRewindState();
   resetExplorerFeedGaps();
+  showAllExplorerOwnerIds.value = false;
   
   let name = parsedInput.name;
   const binit = parsedInput.binit;
@@ -23869,6 +23911,186 @@ onUnmounted(() => {
                     </div>
                   </div>
 
+                  <!-- Deduplicated Channel Owner IDs (.oid) & Owner Change Detection -->
+                  <div
+                    v-if="explorerOwnerSummary.owners.length > 0"
+                    class="mb-3.5 rounded-xl border px-3 py-2.5 transition-colors"
+                    :class="
+                      explorerOwnerSummary.hasOwnerChange
+                        ? 'bg-amber-50/80 dark:bg-amber-950/30 border-amber-300/85 dark:border-amber-700/70'
+                        : 'bg-slate-50/85 dark:bg-slate-900/45 border-slate-200/85 dark:border-slate-700/70'
+                    "
+                  >
+                    <!-- Single Owner ID Compact View -->
+                    <div
+                      v-if="!explorerOwnerSummary.hasOwnerChange"
+                      class="flex items-start justify-between gap-2.5 min-w-0"
+                    >
+                      <div class="flex items-start gap-2.5 min-w-0 flex-1">
+                        <div class="w-7 h-7 rounded-lg border bg-teal-50/90 dark:bg-teal-950/50 border-teal-200/80 dark:border-teal-800/60 text-teal-600 dark:text-teal-400 flex items-center justify-center shrink-0 mt-0.5">
+                          <Key class="h-3.5 w-3.5" />
+                        </div>
+                        <div class="min-w-0 flex-1">
+                          <div class="flex items-center justify-between gap-2 flex-wrap">
+                            <span class="text-xs font-semibold text-slate-800 dark:text-slate-200 leading-snug">
+                              {{ t('explorer.ownerIds.title') }}
+                            </span>
+                            <span class="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                              {{
+                                explorerOwnerSummary.owners[0].postCount === 1
+                                  ? t('explorer.ownerIds.postCountOne')
+                                  : t('explorer.ownerIds.postCountMany', {
+                                      count: explorerOwnerSummary.owners[0].postCount.toLocaleString(),
+                                    })
+                              }}
+                            </span>
+                          </div>
+                          <div class="mt-1 flex items-center flex-wrap gap-1.5 min-w-0">
+                            <button
+                              type="button"
+                              @click="copyExplorerOwnerId(explorerOwnerSummary.owners[0].oid)"
+                              class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-white/90 dark:bg-gray-800/80 border border-slate-200/80 dark:border-slate-700/80 hover:border-teal-300 dark:hover:border-teal-600 text-xs font-mono font-bold tabular-nums text-slate-800 dark:text-slate-100 transition-colors cursor-pointer max-w-full"
+                              :title="t('explorer.ownerIds.copyTitle')"
+                            >
+                              <span class="truncate">{{ explorerOwnerSummary.owners[0].oid }}</span>
+                              <Check
+                                v-if="copiedExplorerOwnerId === explorerOwnerSummary.owners[0].oid"
+                                class="h-3 w-3 text-emerald-500 shrink-0"
+                              />
+                              <Copy v-else class="h-3 w-3 text-slate-400 shrink-0" />
+                            </button>
+                            <button
+                              v-if="explorerOwnerSummary.owners[0].minPostId != null && explorerOwnerSummary.owners[0].maxPostId != null && explorerOwnerSummary.owners[0].latestPostKey"
+                              type="button"
+                              @click="scrollToPost(explorerOwnerSummary.owners[0].latestPostKey)"
+                              class="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 hover:text-teal-600 dark:hover:text-teal-400 transition-colors cursor-pointer"
+                              :title="t('explorer.ownerIds.jumpToLatestPost')"
+                            >
+                              {{
+                                explorerOwnerSummary.owners[0].minPostId === explorerOwnerSummary.owners[0].maxPostId
+                                  ? `#${explorerOwnerSummary.owners[0].maxPostId.toLocaleString()}`
+                                  : `#${explorerOwnerSummary.owners[0].minPostId.toLocaleString()}–#${explorerOwnerSummary.owners[0].maxPostId.toLocaleString()}`
+                              }}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <!-- Multiple Owner IDs: Owner Change Detected -->
+                    <div v-else class="min-w-0">
+                      <div class="flex items-start justify-between gap-2 min-w-0">
+                        <div class="flex items-start gap-2.5 min-w-0">
+                          <div class="w-7 h-7 rounded-lg border bg-amber-100/90 dark:bg-amber-900/50 border-amber-200/90 dark:border-amber-700/70 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0 mt-0.5">
+                            <ShieldAlert class="h-3.5 w-3.5" />
+                          </div>
+                          <div class="min-w-0">
+                            <div class="flex items-center gap-1.5 flex-wrap">
+                              <span class="text-xs font-semibold text-amber-900 dark:text-amber-200 leading-snug">
+                                {{ t('explorer.ownerIds.changeDetected') }}
+                              </span>
+                              <span class="px-1.5 py-0.5 rounded-md text-[10px] font-mono font-bold tabular-nums bg-amber-200/75 dark:bg-amber-900/70 text-amber-900 dark:text-amber-200 border border-amber-300/70 dark:border-amber-700/70">
+                                {{ t('explorer.ownerIds.idsCount', { count: explorerOwnerSummary.owners.length }) }}
+                              </span>
+                            </div>
+                            <p class="mt-0.5 text-[11px] text-amber-800/80 dark:text-amber-300/80 leading-snug">
+                              {{ t('explorer.ownerIds.changeSubtitle', { count: explorerOwnerSummary.owners.length }) }}
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div class="mt-2.5 space-y-1.5">
+                        <div
+                          v-for="(owner, idx) in visibleExplorerOwners"
+                          :key="owner.oid"
+                          class="rounded-lg bg-white/85 dark:bg-gray-900/60 border border-amber-200/70 dark:border-amber-800/50 px-2.5 py-1.5 flex items-center justify-between gap-2 min-w-0"
+                        >
+                          <div class="flex items-center gap-1.5 min-w-0">
+                            <button
+                              type="button"
+                              @click="copyExplorerOwnerId(owner.oid)"
+                              class="inline-flex items-center gap-1 font-mono text-xs font-bold tabular-nums text-gray-900 dark:text-gray-100 hover:text-teal-600 dark:hover:text-teal-400 transition-colors cursor-pointer min-w-0"
+                              :title="t('explorer.ownerIds.copyTitle')"
+                            >
+                              <span class="truncate">{{ owner.oid }}</span>
+                              <Check
+                                v-if="copiedExplorerOwnerId === owner.oid"
+                                class="h-3 w-3 text-emerald-500 shrink-0"
+                              />
+                              <Copy v-else class="h-3 w-3 text-gray-400 shrink-0" />
+                            </button>
+                            <span
+                              v-if="idx === 0"
+                              class="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 border border-teal-200/80 dark:border-teal-800/60 shrink-0"
+                            >
+                              {{ t('explorer.ownerIds.latestBadge') }}
+                            </span>
+                          </div>
+
+                          <div class="flex items-center gap-2 shrink-0 text-[10px] font-mono tabular-nums text-gray-500 dark:text-gray-400">
+                            <span>
+                              {{
+                                owner.postCount === 1
+                                  ? t('explorer.ownerIds.postCountOne')
+                                  : t('explorer.ownerIds.postCountMany', { count: owner.postCount.toLocaleString() })
+                              }}
+                            </span>
+                            <button
+                              v-if="owner.minPostId != null && owner.maxPostId != null && owner.latestPostKey"
+                              type="button"
+                              @click="scrollToPost(owner.latestPostKey)"
+                              class="text-amber-700 dark:text-amber-300 hover:underline cursor-pointer"
+                              :title="t('explorer.ownerIds.jumpToLatestPost')"
+                            >
+                              {{
+                                owner.minPostId === owner.maxPostId
+                                  ? `#${owner.maxPostId.toLocaleString()}`
+                                  : `#${owner.minPostId.toLocaleString()}–#${owner.maxPostId.toLocaleString()}`
+                              }}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        v-if="explorerOwnerSummary.owners.length > 5"
+                        type="button"
+                        @click="showAllExplorerOwnerIds = !showAllExplorerOwnerIds"
+                        class="mt-2 text-[11px] font-semibold text-amber-800 dark:text-amber-300 hover:underline cursor-pointer"
+                      >
+                        {{
+                          showAllExplorerOwnerIds
+                            ? t('explorer.ownerIds.showLess')
+                            : t('explorer.ownerIds.showAll', { count: explorerOwnerSummary.owners.length })
+                        }}
+                      </button>
+
+                      <div
+                        v-if="latestExplorerOwnerTransition && latestExplorerOwnerTransition.fromPostId != null && latestExplorerOwnerTransition.toPostId != null"
+                        class="mt-2 pt-2 border-t border-amber-200/65 dark:border-amber-800/50 flex items-center justify-between gap-2 flex-wrap text-[11px] text-amber-800/90 dark:text-amber-300/90"
+                      >
+                        <button
+                          type="button"
+                          :disabled="!latestExplorerOwnerTransition.toPostKey"
+                          @click="latestExplorerOwnerTransition.toPostKey && scrollToPost(latestExplorerOwnerTransition.toPostKey)"
+                          class="inline-flex items-center gap-1.5 font-mono tabular-nums hover:underline cursor-pointer disabled:cursor-default disabled:no-underline"
+                          :title="t('explorer.ownerIds.jumpToLatestPost')"
+                        >
+                          <ArrowRightLeft class="h-3 w-3 shrink-0" />
+                          <span>
+                            {{
+                              t('explorer.ownerIds.lastChangeAt', {
+                                from: latestExplorerOwnerTransition.fromPostId.toLocaleString(),
+                                to: latestExplorerOwnerTransition.toPostId.toLocaleString(),
+                              })
+                            }}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
                   <!-- Channel Classification Badge (SystemOne AI) & Channel Language Tag Div -->
                   <div v-if="channelClassification || isClassifyingChannel || channelLanguage || isFetchingChannelLanguage" class="mb-4 flex items-center gap-2 flex-wrap">
                     <!-- Primary Topics tag div -->
@@ -25280,7 +25502,7 @@ onUnmounted(() => {
                     :id="`post-${post.key}`"
                     :data-post-key="post.key"
                     :class="[
-                      'rounded-2xl border p-5 hover:shadow-md transition-all duration-300 relative overflow-hidden group',
+                      'rounded-2xl border p-4 sm:p-5 hover:shadow-md transition-all duration-300 relative overflow-hidden group',
                       post.data?.grouped?.nr > 0
                         ? `${getGroupStyles(post.data.grouped.root).bg} ${
                             getGroupStyles(post.data.grouped.root).border
@@ -25304,8 +25526,8 @@ onUnmounted(() => {
                     ></div>
 
                     <!-- Post Card Header -->
-                    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-4 pb-3 border-b border-gray-100 dark:border-gray-700/50">
-                      <div class="flex items-center gap-3">
+                    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4 mb-4 pb-3 border-b border-gray-100 dark:border-gray-700/50">
+                      <div class="flex items-center gap-3 min-w-0">
                         <div
                           class="w-10 h-10 rounded-xl bg-gray-50 dark:bg-gray-900 flex items-center justify-center font-bold text-xs overflow-hidden ring-1 ring-gray-150 dark:ring-gray-850 shadow-sm shrink-0"
                         >
@@ -25339,7 +25561,7 @@ onUnmounted(() => {
                             </span>
                           </div>
                           <p
-                            class="flex items-center gap-2 text-[10px] font-bold text-gray-400 dark:text-gray-500 uppercase tracking-wider mt-0.5"
+                            class="flex items-center gap-2 flex-wrap text-[10px] font-bold text-gray-400 dark:text-gray-500 uppercase tracking-wider mt-0.5"
                           >
                             <span>{{ formatDate(post.data?.date) }}</span>
                             <span v-if="post.mtime" class="text-[9px] text-teal-600 dark:text-teal-400">
@@ -25350,7 +25572,7 @@ onUnmounted(() => {
                       </div>
 
                       <!-- Header Action Controls -->
-                      <div class="flex items-center gap-1.5 sm:self-center">
+                      <div class="flex items-center flex-wrap gap-1.5 sm:self-center shrink-0">
                         <button
                           @click.stop="addToWorkspaceFromPost(post)"
                           class="inline-flex items-center gap-1 px-2.5 py-1 bg-gray-50 hover:bg-gray-100 dark:bg-gray-900 dark:hover:bg-gray-850 text-gray-650 dark:text-gray-300 rounded-lg border border-gray-200/50 dark:border-gray-700/50 text-[10px] font-extrabold transition-all cursor-pointer"
@@ -25458,27 +25680,38 @@ onUnmounted(() => {
 
                     <div
                       v-if="post.data?.content || post.data?.rawcontent"
-                      class="flex items-start gap-2 mb-4 relative z-10"
+                      class="mb-4 relative z-10"
                     >
                       <div
-                        class="text-gray-800 dark:text-gray-200 text-[15px] leading-relaxed whitespace-pre-wrap break-words flex-1"
+                        class="w-full min-w-0 text-gray-800 dark:text-gray-200 text-[15px] leading-relaxed whitespace-pre-wrap break-words"
                         v-html="getSafePostContent(post)"
                       ></div>
-                      <button
-                        @click="translatePost(post)"
-                        class="p-1 -mt-1 text-gray-400 hover:text-green-500 hover:bg-green-50 dark:hover:bg-green-900/20 rounded-md transition-colors flex-shrink-0"
-                        :title="t('explorer.translate')"
-                      >
-                        <Languages v-if="!isTranslating[post.key]" class="h-4 w-4" />
-                        <Loader2 v-else class="h-4 w-4 animate-spin" />
-                      </button>
-                      <button
-                        @click="searchOnGoogle(post.data?.content || post.data?.rawcontent)"
-                        class="p-1 -mt-1 text-gray-400 hover:text-blue-500 hover:bg-blue-50 dark:hover:bg-blue-900/20 rounded-md transition-colors flex-shrink-0"
-                        :title="t('explorer.searchOnGoogle')"
-                      >
-                        <Search class="h-4 w-4" />
-                      </button>
+                      <div class="mt-2.5 flex items-center justify-end flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          @click="translatePost(post)"
+                          :class="[
+                            'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer',
+                            translatedPosts[post.key]
+                              ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200/80 dark:border-emerald-800/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/50'
+                              : 'bg-gray-50/80 hover:bg-emerald-50 dark:bg-gray-900/60 dark:hover:bg-emerald-950/40 text-gray-500 dark:text-gray-400 hover:text-emerald-600 dark:hover:text-emerald-400 border-gray-200/60 dark:border-gray-700/60 hover:border-emerald-200/80 dark:hover:border-emerald-800/60',
+                          ]"
+                          :title="t('explorer.translate')"
+                        >
+                          <Languages v-if="!isTranslating[post.key]" class="h-3.5 w-3.5 shrink-0" />
+                          <Loader2 v-else class="h-3.5 w-3.5 animate-spin text-emerald-500 shrink-0" />
+                          <span>{{ t('explorer.translate') }}</span>
+                        </button>
+                        <button
+                          type="button"
+                          @click="searchOnGoogle(post.data?.content || post.data?.rawcontent)"
+                          class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-gray-200/60 dark:border-gray-700/60 bg-gray-50/80 hover:bg-blue-50 dark:bg-gray-900/60 dark:hover:bg-blue-950/40 text-gray-500 dark:text-gray-400 hover:text-blue-600 dark:hover:text-blue-400 hover:border-blue-200/80 dark:hover:border-blue-800/60 text-[11px] font-semibold transition-colors cursor-pointer"
+                          :title="t('explorer.searchOnGoogle')"
+                        >
+                          <Search class="h-3.5 w-3.5 shrink-0" />
+                          <span>{{ t('explorer.searchOnGoogle') }}</span>
+                        </button>
+                      </div>
                     </div>
 
                     <!-- Contact Subcard -->
@@ -27939,27 +28172,36 @@ onUnmounted(() => {
                 <!-- Post Text Content with Translate & Search -->
                 <div
                   v-if="selectedPost.data?.content || selectedPost.data?.rawcontent"
-                  class="flex items-start gap-3 bg-gray-50/60 dark:bg-gray-900/40 p-4 rounded-2xl border border-gray-150 dark:border-gray-800"
+                  class="bg-gray-50/60 dark:bg-gray-900/40 p-4 rounded-2xl border border-gray-150 dark:border-gray-800"
                 >
                   <div
-                    class="text-gray-800 dark:text-gray-200 text-sm leading-relaxed whitespace-pre-wrap break-words flex-1"
+                    class="w-full min-w-0 text-gray-800 dark:text-gray-200 text-sm leading-relaxed whitespace-pre-wrap break-words"
                     v-html="getSafePostContent(selectedPost)"
                   ></div>
-                  <div class="flex items-center gap-1 shrink-0">
+                  <div class="mt-2.5 pt-2.5 border-t border-gray-200/60 dark:border-gray-800/80 flex items-center justify-end flex-wrap gap-1.5">
                     <button
+                      type="button"
                       @click="translatePost(selectedPost)"
-                      class="p-1.5 text-gray-400 hover:text-green-500 hover:bg-green-50 dark:hover:bg-green-900/20 rounded-md transition-colors cursor-pointer"
+                      :class="[
+                        'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer',
+                        translatedPosts[selectedPost.key]
+                          ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200/80 dark:border-emerald-800/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/50'
+                          : 'bg-white/80 hover:bg-emerald-50 dark:bg-gray-800/70 dark:hover:bg-emerald-950/40 text-gray-500 dark:text-gray-400 hover:text-emerald-600 dark:hover:text-emerald-400 border-gray-200/70 dark:border-gray-700/70 hover:border-emerald-200/80 dark:hover:border-emerald-800/60',
+                      ]"
                       :title="t('explorer.translate')"
                     >
-                      <Languages v-if="!isTranslating[selectedPost.key]" class="h-4 w-4" />
-                      <Loader2 v-else class="h-4 w-4 animate-spin" />
+                      <Languages v-if="!isTranslating[selectedPost.key]" class="h-3.5 w-3.5 shrink-0" />
+                      <Loader2 v-else class="h-3.5 w-3.5 animate-spin text-emerald-500 shrink-0" />
+                      <span>{{ t('explorer.translate') }}</span>
                     </button>
                     <button
+                      type="button"
                       @click="searchOnGoogle(selectedPost.data?.content || selectedPost.data?.rawcontent)"
-                      class="p-1.5 text-gray-400 hover:text-blue-500 hover:bg-blue-50 dark:hover:bg-blue-900/20 rounded-md transition-colors cursor-pointer"
+                      class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-gray-200/70 dark:border-gray-700/70 bg-white/80 hover:bg-blue-50 dark:bg-gray-800/70 dark:hover:bg-blue-950/40 text-gray-500 dark:text-gray-400 hover:text-blue-600 dark:hover:text-blue-400 hover:border-blue-200/80 dark:hover:border-blue-800/60 text-[11px] font-semibold transition-colors cursor-pointer"
                       :title="t('explorer.searchOnGoogle')"
                     >
-                      <Search class="h-4 w-4" />
+                      <Search class="h-3.5 w-3.5 shrink-0" />
+                      <span>{{ t('explorer.searchOnGoogle') }}</span>
                     </button>
                   </div>
                 </div>
