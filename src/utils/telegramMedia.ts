@@ -53,11 +53,33 @@ export const getTelegramDocUrl = (postKey: string): string =>
 export const getTelegramVideoUrl = (postKey: string, index = 0): string =>
   `${TELEGRAM_VIDEO_BASE}/${postKey}-${index}`;
 
+const isVideoMimeType = (mime: unknown): boolean => {
+  if (typeof mime !== "string") return false;
+  const normalized = mime.trim().toLowerCase();
+  return normalized === "video" || normalized.startsWith("video/");
+};
+
+const isImageMimeType = (mime: unknown): boolean => {
+  if (typeof mime !== "string") return false;
+  const normalized = mime.trim().toLowerCase();
+  return normalized === "image" || normalized.startsWith("image/");
+};
+
 export const getRawPostDocuments = (post: any): any[] => {
-  if (!post?.data) return [];
-  if (Array.isArray(post.data.documents)) return post.data.documents;
-  if (post.data.document && typeof post.data.document === "object") {
-    return [post.data.document];
+  if (!post || typeof post !== "object") return [];
+  const data = post.data && typeof post.data === "object" ? post.data : post;
+
+  if (Array.isArray(data.documents) && data.documents.length > 0) {
+    return data.documents;
+  }
+  if (data.documents && typeof data.documents === "object" && !Array.isArray(data.documents)) {
+    return [data.documents];
+  }
+  if (Array.isArray(data.document) && data.document.length > 0) {
+    return data.document;
+  }
+  if (data.document && typeof data.document === "object" && !Array.isArray(data.document)) {
+    return [data.document];
   }
   return [];
 };
@@ -65,10 +87,7 @@ export const getRawPostDocuments = (post: any): any[] => {
 export const hasVideoDocument = (post: any): boolean => {
   const docs = getRawPostDocuments(post);
   if (docs.length === 0) return false;
-  return docs.some(
-    (doc) =>
-      typeof doc?.mime_type === "string" && doc.mime_type.startsWith("video/")
-  );
+  return docs.some((doc) => isVideoMimeType(doc?.mime_type));
 };
 
 export const isTelegramDocResolvedToVideo = (postKey?: string): boolean => {
@@ -87,7 +106,7 @@ export const hasImageDocument = (post: any): boolean => {
   const docs = getRawPostDocuments(post);
   if (docs.length === 0) return false;
   const firstMime = docs[0]?.mime_type;
-  if (typeof firstMime !== "string" || !firstMime.startsWith("image/")) {
+  if (!isImageMimeType(firstMime)) {
     return false;
   }
   // If telegram-doc was confirmed missing and saved as telegram-video, render video instead of broken <img>
@@ -141,9 +160,74 @@ export const extractPostKeyFromTelegramDocUrl = (url: string): string | null => 
 };
 
 /**
- * Called from `<source @error>` inside `<video>` elements.
- * When `telegram-doc/{POST_ID}` fails to load, record the fallback to `telegram-video/{POST_ID}-0`
- * so document links and future modals immediately use the working video endpoint.
+ * Called from `<video @error>` when using `<video :src="getResolvedVideoUrl(post)">`.
+ * If `telegram-doc/{POST_ID}` fails (e.g. HTTP 404 because tgb skipped saving to telegram-doc
+ * when telegram-video/{POST_ID}-0 already existed), this immediately switches the reactive
+ * resolution map and reloads the video player with `/api/v1/v/telegram-video/{POST_ID}-0#t=0.1`.
+ */
+export const handleTelegramVideoError = (
+  event: Event,
+  postKey?: string
+): boolean => {
+  const videoEl = (event?.currentTarget || event?.target) as HTMLVideoElement | null;
+  const failedSrc =
+    videoEl?.currentSrc || videoEl?.getAttribute?.("src") || "";
+
+  if (!failedSrc.includes("/telegram-doc/")) {
+    return false;
+  }
+
+  const resolvedPostKey =
+    (postKey ? String(postKey) : "") ||
+    extractPostKeyFromTelegramDocUrl(failedSrc) ||
+    "";
+  if (!resolvedPostKey) return false;
+
+  if (videoEl?.dataset?.tgVideoFallbackKey === resolvedPostKey) {
+    return false;
+  }
+  if (videoEl?.dataset) {
+    videoEl.dataset.tgVideoFallbackKey = resolvedPostKey;
+  }
+
+  const fallbackUrl = `${getTelegramVideoUrl(resolvedPostKey, 0)}#t=0.1`;
+  const shouldResumePlay = Boolean(videoEl && !videoEl.paused);
+
+  markTelegramDocFallbackToVideo(resolvedPostKey);
+
+  if (videoEl) {
+    const ensureVideoReloaded = () => {
+      if (!videoEl.isConnected) return;
+      const currentAttrSrc = videoEl.getAttribute("src") || "";
+      if (!currentAttrSrc.includes("/telegram-video/")) {
+        videoEl.setAttribute("src", fallbackUrl);
+        videoEl.load();
+      } else if (
+        videoEl.error ||
+        videoEl.networkState === 3 /* NETWORK_NO_SOURCE */
+      ) {
+        videoEl.load();
+      }
+      if (shouldResumePlay) {
+        const playResult = videoEl.play?.();
+        if (playResult && typeof playResult.catch === "function") {
+          playResult.catch(() => {});
+        }
+      }
+    };
+
+    if (typeof queueMicrotask === "function") {
+      queueMicrotask(() => setTimeout(ensureVideoReloaded, 0));
+    } else {
+      setTimeout(ensureVideoReloaded, 0);
+    }
+  }
+
+  return true;
+};
+
+/**
+ * Backward-compatible helper for `<source @error>` inside `<video>` elements.
  */
 export const handleTelegramVideoSourceError = (
   postKey?: string,
@@ -223,7 +307,7 @@ async function runSingleDocProbe(postKey: string): Promise<ResolvedDocTarget> {
 
   if (docExists === false) {
     const videoExists = await probeUrlExists(getTelegramVideoUrl(postKey, 0));
-    if (videoExists === true) {
+    if (videoExists !== false) {
       setResolvedTarget(postKey, "video");
       return "video";
     }
@@ -301,8 +385,7 @@ export const getResolvedVideoUrl = (post: any): string => {
   if (docTarget === "video") {
     return `${getTelegramVideoUrl(postKey, 0)}#t=0.1`;
   }
-  const hasVideos = Array.isArray(post?.data?.videos) && post.data.videos.length > 0;
-  if ((hasVideos && hasVideoDocument(post)) || (!hasVideos && hasVideoDocument(post))) {
+  if (hasVideoDocument(post)) {
     return `${getTelegramDocUrl(postKey)}#t=0.1`;
   }
   return `${getTelegramVideoUrl(postKey, 0)}#t=0.1`;
@@ -310,12 +393,8 @@ export const getResolvedVideoUrl = (post: any): string => {
 
 /**
  * Returns ordered candidate `<source>` URLs for `<video>` elements.
- * When a post has a video `.documents` entry (or `.documents` resolved to video),
- * returns `[telegram-doc/{POST_ID}#t=0.1, telegram-video/{POST_ID}-0#t=0.1]` unless
- * already confirmed as `"video"`, in which case it returns `[telegram-video/{POST_ID}-0#t=0.1]`.
- *
- * Uses non-reactive `resolvedDocMirror` so an already-mounted `<video>` keeps stable
- * `<source>` children while the browser natively falls through from source #1 to source #2.
+ * Prefer binding `<video :src="getResolvedVideoUrl(post)" @error="handleTelegramVideoError($event, post.key)">`
+ * so 404 fallback cleanly reloads the video player without mutating `<source>` children mid-load.
  */
 export const getPostVideoSources = (post: any): Array<{ src: string; type: string }> => {
   const postKey = post?.key;
@@ -324,11 +403,9 @@ export const getPostVideoSources = (post: any): Array<{ src: string; type: strin
   const videoUrl = `${getTelegramVideoUrl(postKey, 0)}#t=0.1`;
   const docUrl = `${getTelegramDocUrl(postKey)}#t=0.1`;
   const docs = getRawPostDocuments(post);
-  const videoDoc = docs.find(
-    (doc) => typeof doc?.mime_type === "string" && doc.mime_type.startsWith("video/")
-  );
+  const videoDoc = docs.find((doc) => isVideoMimeType(doc?.mime_type));
   const docMime =
-    typeof videoDoc?.mime_type === "string" && videoDoc.mime_type
+    typeof videoDoc?.mime_type === "string" && videoDoc.mime_type.includes("/")
       ? videoDoc.mime_type
       : "video/mp4";
 
@@ -378,9 +455,9 @@ export const getResolvedPostDocuments = (post: any): ResolvedPostDocument[] => {
     const hasMediaLink = Boolean(
       postKey &&
         (fileName ||
-          mimeType.startsWith("video/") ||
-          mimeType.startsWith("image/") ||
-          mimeType === "application/pdf")
+          isVideoMimeType(mimeType) ||
+          isImageMimeType(mimeType) ||
+          mimeType.trim().toLowerCase() === "application/pdf")
     );
 
     if (hasMediaLink && !resolved) {

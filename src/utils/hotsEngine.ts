@@ -32,6 +32,7 @@ import {
   getPostVideoSources,
   getResolvedPostDocuments,
   getResolvedVideoUrl,
+  handleTelegramVideoError,
   handleTelegramVideoSourceError,
   hasImageDocument,
   hasPostVideo,
@@ -314,6 +315,7 @@ export const getParsedReactions = (reactions: any): Array<{ emoji: string; count
 
 export {
   getPostVideoSources,
+  handleTelegramVideoError,
   handleTelegramVideoSourceError,
   hasImageDocument,
   hasPostVideo,

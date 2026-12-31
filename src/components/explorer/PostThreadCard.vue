@@ -307,24 +307,14 @@
                     class="relative overflow-hidden rounded-lg border border-slate-200/80 dark:border-slate-700/70 bg-black flex items-center justify-center"
                   >
                     <video
+                      :src="getCommentVideoSrc(comment.postKey, video)"
                       controls
                       preload="metadata"
                       playsinline
                       class="w-full object-contain block"
                       :class="getVisibleVideos(comment).length === 1 ? 'max-h-52' : 'max-h-44'"
-                    >
-                      <source
-                        :src="video.url"
-                        :type="video.mimeType || 'video/mp4'"
-                        @error="handleCommentVideoPrimaryError(comment.postKey, video)"
-                      />
-                      <source
-                        v-if="video.fallbackUrl"
-                        :src="video.fallbackUrl"
-                        type="video/mp4"
-                        @error="markVideoFailed(video.url)"
-                      />
-                    </video>
+                      @error="handleCommentVideoError($event, comment.postKey, video)"
+                    ></video>
                   </div>
                 </div>
 
@@ -499,7 +489,10 @@ import {
   Users,
   Video,
 } from "lucide-vue-next";
-import { markTelegramDocFallbackToVideo } from "../../utils/telegramMedia";
+import {
+  handleTelegramVideoError,
+  resolvedDocMediaMap,
+} from "../../utils/telegramMedia";
 import {
   fetchThreadCommentPosts,
   resolveThreadGroupUsername,
@@ -759,14 +752,26 @@ const markVideoFailed = (url: string) => {
   failedVideoUrls.value = { ...failedVideoUrls.value, [url]: true };
 };
 
-const handleCommentVideoPrimaryError = (
+const getCommentVideoSrc = (
+  postKey: string,
+  video: { url: string; fallbackUrl?: string }
+): string => {
+  if (
+    video.fallbackUrl &&
+    video.url.includes("/telegram-doc/") &&
+    resolvedDocMediaMap[postKey] === "video"
+  ) {
+    return video.fallbackUrl;
+  }
+  return video.url;
+};
+
+const handleCommentVideoError = (
+  event: Event,
   postKey: string,
   video: { url: string; fallbackUrl?: string }
 ) => {
-  if (video.fallbackUrl) {
-    if (video.url.includes("/telegram-doc/")) {
-      markTelegramDocFallbackToVideo(postKey);
-    }
+  if (video.fallbackUrl && handleTelegramVideoError(event, postKey)) {
     return;
   }
   markVideoFailed(video.url);

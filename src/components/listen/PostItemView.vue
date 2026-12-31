@@ -18,8 +18,8 @@ import {
   getPostAvatarUrl,
   getParsedReactions,
   getPostDocuments,
-  getPostVideoSources,
-  handleTelegramVideoSourceError,
+  getVideoUrl,
+  handleTelegramVideoError,
   hasImageDocument,
   hasPostVideo,
   formatViews,
@@ -298,15 +298,14 @@ function handleChannelJump() {
       class="mb-3.5 rounded-2xl overflow-hidden border border-gray-200 dark:border-gray-700 bg-black max-w-sm shadow-sm"
       @click.stop
     >
-      <video controls preload="metadata" playsinline class="w-full h-auto max-h-[300px]">
-        <source
-          v-for="vSrc in getPostVideoSources(post)"
-          :key="vSrc.src"
-          :src="vSrc.src"
-          :type="vSrc.type"
-          @error="handleTelegramVideoSourceError(post.key, vSrc.src)"
-        />
-      </video>
+      <video
+        :src="getVideoUrl(post)"
+        controls
+        preload="metadata"
+        playsinline
+        class="w-full h-auto max-h-[300px]"
+        @error="handleTelegramVideoError($event, post.key)"
+      ></video>
     </div>
 
     <!-- Link Preview Embed -->

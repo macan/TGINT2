@@ -276,10 +276,9 @@ import {
 } from "./utils/explorerNer";
 import { detectBatchModelHint } from "./utils/nerCjkUtils";
 import {
-  getPostVideoSources,
   getResolvedPostDocuments,
   getResolvedVideoUrl,
-  handleTelegramVideoSourceError,
+  handleTelegramVideoError,
   hasImageDocument,
   hasPostVideo,
 } from "./utils/telegramMedia";
@@ -291,6 +290,10 @@ import {
   type ExplorerFeedGap,
 } from "./utils/explorerFeedGaps";
 import { analyzeExplorerOwnerIds } from "./utils/explorerOwnerIds";
+import {
+  buildPostGroupLookup,
+  type ExplorerPostGroupInfo,
+} from "./utils/explorerPostGroups";
 import {
   abortLocalMlModel,
   checkLocalMlModelCached,
@@ -14961,49 +14964,57 @@ const handleWheel = (e: WheelEvent) => {
 const groupColorMap = [
   {
     name: "indigo",
-    bg: "bg-indigo-50/30 dark:bg-indigo-900/10",
-    border: "border-indigo-100 dark:border-indigo-800/50",
+    bg: "bg-indigo-50/35 dark:bg-indigo-900/15",
+    border: "border-indigo-200/80 dark:border-indigo-800/60",
+    accentBorder: "border-l-[3px] border-l-indigo-400 dark:border-l-indigo-500",
     badge:
-      "bg-indigo-100 dark:bg-indigo-900/40 text-indigo-600 dark:text-indigo-400",
-    masonryBadge: "bg-indigo-600/80",
+      "bg-indigo-100/90 dark:bg-indigo-900/45 text-indigo-700 dark:text-indigo-300 border border-indigo-200/70 dark:border-indigo-800/60",
+    masonryBadge: "bg-indigo-600/85",
   },
   {
     name: "purple",
-    bg: "bg-purple-50/30 dark:bg-purple-900/10",
-    border: "border-purple-100 dark:border-purple-800/50",
+    bg: "bg-purple-50/35 dark:bg-purple-900/15",
+    border: "border-purple-200/80 dark:border-purple-800/60",
+    accentBorder: "border-l-[3px] border-l-purple-400 dark:border-l-purple-500",
     badge:
-      "bg-purple-100 dark:bg-purple-900/40 text-purple-600 dark:text-purple-400",
-    masonryBadge: "bg-purple-600/80",
+      "bg-purple-100/90 dark:bg-purple-900/45 text-purple-700 dark:text-purple-300 border border-purple-200/70 dark:border-purple-800/60",
+    masonryBadge: "bg-purple-600/85",
   },
   {
     name: "cyan",
-    bg: "bg-cyan-50/30 dark:bg-cyan-900/10",
-    border: "border-cyan-100 dark:border-cyan-800/50",
-    badge: "bg-cyan-100 dark:bg-cyan-900/40 text-cyan-600 dark:text-cyan-400",
-    masonryBadge: "bg-cyan-600/80",
+    bg: "bg-cyan-50/35 dark:bg-cyan-900/15",
+    border: "border-cyan-200/80 dark:border-cyan-800/60",
+    accentBorder: "border-l-[3px] border-l-cyan-400 dark:border-l-cyan-500",
+    badge:
+      "bg-cyan-100/90 dark:bg-cyan-900/45 text-cyan-700 dark:text-cyan-300 border border-cyan-200/70 dark:border-cyan-800/60",
+    masonryBadge: "bg-cyan-600/85",
   },
   {
     name: "amber",
-    bg: "bg-amber-50/30 dark:bg-amber-900/10",
-    border: "border-amber-100 dark:border-amber-800/50",
+    bg: "bg-amber-50/35 dark:bg-amber-900/15",
+    border: "border-amber-200/80 dark:border-amber-800/60",
+    accentBorder: "border-l-[3px] border-l-amber-400 dark:border-l-amber-500",
     badge:
-      "bg-amber-100 dark:bg-amber-900/40 text-amber-600 dark:text-amber-400",
-    masonryBadge: "bg-amber-600/80",
+      "bg-amber-100/90 dark:bg-amber-900/45 text-amber-700 dark:text-amber-300 border border-amber-200/70 dark:border-amber-800/60",
+    masonryBadge: "bg-amber-600/85",
   },
   {
     name: "rose",
-    bg: "bg-rose-50/30 dark:bg-rose-900/10",
-    border: "border-rose-100 dark:border-rose-800/50",
-    badge: "bg-rose-100 dark:bg-rose-900/40 text-rose-600 dark:text-rose-400",
-    masonryBadge: "bg-rose-600/80",
+    bg: "bg-rose-50/35 dark:bg-rose-900/15",
+    border: "border-rose-200/80 dark:border-rose-800/60",
+    accentBorder: "border-l-[3px] border-l-rose-400 dark:border-l-rose-500",
+    badge:
+      "bg-rose-100/90 dark:bg-rose-900/45 text-rose-700 dark:text-rose-300 border border-rose-200/70 dark:border-rose-800/60",
+    masonryBadge: "bg-rose-600/85",
   },
   {
     name: "emerald",
-    bg: "bg-emerald-50/30 dark:bg-emerald-900/10",
-    border: "border-emerald-100 dark:border-emerald-800/50",
+    bg: "bg-emerald-50/35 dark:bg-emerald-900/15",
+    border: "border-emerald-200/80 dark:border-emerald-800/60",
+    accentBorder: "border-l-[3px] border-l-emerald-400 dark:border-l-emerald-500",
     badge:
-      "bg-emerald-100 dark:bg-emerald-900/40 text-emerald-600 dark:text-emerald-400",
-    masonryBadge: "bg-emerald-600/80",
+      "bg-emerald-100/90 dark:bg-emerald-900/45 text-emerald-700 dark:text-emerald-300 border border-emerald-200/70 dark:border-emerald-800/60",
+    masonryBadge: "bg-emerald-600/85",
   },
 ];
 
@@ -15016,6 +15027,33 @@ const getGroupStyles = (rootId: string | number | undefined) => {
   }
   const index = Math.abs(hash) % groupColorMap.length;
   return groupColorMap[index];
+};
+
+const explorerPostGroupLookup = computed(() => buildPostGroupLookup(posts.value));
+const searchPostGroupLookup = computed(() => buildPostGroupLookup(searchResults.value));
+
+const getExplorerPostGroup = (post: any): ExplorerPostGroupInfo | null => {
+  return explorerPostGroupLookup.value.get(post);
+};
+
+const getSearchPostGroup = (post: any): ExplorerPostGroupInfo | null => {
+  return searchPostGroupLookup.value.get(post);
+};
+
+const getSelectedPostGroup = (post: any): ExplorerPostGroupInfo | null => {
+  return getExplorerPostGroup(post) || getSearchPostGroup(post);
+};
+
+const getPostGroupTooltip = (groupInfo: ExplorerPostGroupInfo | null): string => {
+  if (!groupInfo) return "";
+  const parts: string[] = [`${t("explorer.group")}: #${groupInfo.rootId}`];
+  if (groupInfo.loadedMemberCount > 1) {
+    parts.push(`${groupInfo.positionInGroup}/${groupInfo.loadedMemberCount}`);
+  }
+  if (groupInfo.groupedId) {
+    parts.push(`grouped_id: ${groupInfo.groupedId}`);
+  }
+  return parts.join(" · ");
 };
 
 // Infinite Scroll State
@@ -21346,19 +21384,13 @@ onUnmounted(() => {
             class="rounded-2xl overflow-hidden border border-gray-150 dark:border-gray-800 bg-black max-h-[450px]"
           >
             <video
+              :src="getResolvedVideoUrl(shareCardPost)"
               controls
               preload="metadata"
               playsinline
               class="w-full h-auto max-h-[450px] mx-auto"
-            >
-              <source
-                v-for="vSrc in getPostVideoSources(shareCardPost)"
-                :key="vSrc.src"
-                :src="vSrc.src"
-                :type="vSrc.type"
-                @error="handleTelegramVideoSourceError(shareCardPost.key, vSrc.src)"
-              />
-            </video>
+              @error="handleTelegramVideoError($event, shareCardPost.key)"
+            ></video>
           </div>
 
           <!-- Main Text Body -->
@@ -25503,10 +25535,10 @@ onUnmounted(() => {
                     :data-post-key="post.key"
                     :class="[
                       'rounded-2xl border p-4 sm:p-5 hover:shadow-md transition-all duration-300 relative overflow-hidden group',
-                      post.data?.grouped?.nr > 0
-                        ? `${getGroupStyles(post.data.grouped.root).bg} ${
-                            getGroupStyles(post.data.grouped.root).border
-                          }`
+                      getExplorerPostGroup(post)
+                        ? `${getGroupStyles(getExplorerPostGroup(post)!.styleKey).bg} ${
+                            getGroupStyles(getExplorerPostGroup(post)!.styleKey).border
+                          } ${getGroupStyles(getExplorerPostGroup(post)!.styleKey).accentBorder}`
                         : 'bg-white dark:bg-gray-800 border-gray-200/60 dark:border-gray-700/60',
                       post.isNewEmphasized ? 'ring-2 ring-teal-500' : '',
                     ]"
@@ -25601,17 +25633,30 @@ onUnmounted(() => {
                       </div>
                     </div>
 
-                    <!-- Sub Group Status Badge -->
-                    <div
-                      v-if="post.data?.grouped?.nr > 0"
+                    <!-- Sub Group Status Badge (unified tg .grouped & tgb .grouped_id) -->
+                    <component
+                      v-if="getExplorerPostGroup(post)"
+                      :is="!getExplorerPostGroup(post)!.isRoot && getExplorerPostGroup(post)!.rootPostKey ? 'button' : 'div'"
+                      :type="!getExplorerPostGroup(post)!.isRoot && getExplorerPostGroup(post)!.rootPostKey ? 'button' : undefined"
+                      @click="!getExplorerPostGroup(post)!.isRoot && getExplorerPostGroup(post)!.rootPostKey ? scrollToPost(getExplorerPostGroup(post)!.rootPostKey!) : undefined"
                       :class="[
-                        'inline-flex items-center px-2 py-0.5 rounded-md text-[9px] font-mono font-bold uppercase tracking-wider mb-3.5',
-                        getGroupStyles(post.data.grouped.root).badge,
+                        'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[10px] font-mono font-bold tracking-wider mb-3.5 relative z-10',
+                        getGroupStyles(getExplorerPostGroup(post)!.styleKey).badge,
+                        !getExplorerPostGroup(post)!.isRoot && getExplorerPostGroup(post)!.rootPostKey
+                          ? 'cursor-pointer hover:brightness-95 dark:hover:brightness-110 transition-all'
+                          : '',
                       ]"
+                      :title="getPostGroupTooltip(getExplorerPostGroup(post))"
                     >
-                      <Layers class="h-3 w-3 mr-1" />
-                      {{ t('explorer.group') }}: {{ post.data.grouped.root }}
-                    </div>
+                      <Layers class="h-3 w-3 shrink-0" />
+                      <span class="uppercase">{{ t('explorer.group') }}: #{{ getExplorerPostGroup(post)!.rootId }}</span>
+                      <span
+                        v-if="getExplorerPostGroup(post)!.loadedMemberCount > 1"
+                        class="opacity-75 tabular-nums"
+                      >
+                        · {{ getExplorerPostGroup(post)!.positionInGroup }}/{{ getExplorerPostGroup(post)!.loadedMemberCount }}
+                      </span>
+                    </component>
 
                     <!-- Quoted Reply -->
                     <div
@@ -25854,19 +25899,13 @@ onUnmounted(() => {
                       class="mb-4 rounded-2xl overflow-hidden border border-gray-100 dark:border-gray-700 bg-black shadow-lg relative z-10"
                     >
                       <video
+                        :src="getResolvedVideoUrl(post)"
                         controls
                         preload="metadata"
                         playsinline
                         class="w-full h-auto max-h-[500px] mx-auto"
-                      >
-                        <source
-                          v-for="vSrc in getPostVideoSources(post)"
-                          :key="vSrc.src"
-                          :src="vSrc.src"
-                          :type="vSrc.type"
-                          @error="handleTelegramVideoSourceError(post.key, vSrc.src)"
-                        />
-                      </video>
+                        @error="handleTelegramVideoError($event, post.key)"
+                      ></video>
                     </div>
 
                     <!-- Link Preview -->
@@ -26137,10 +26176,10 @@ onUnmounted(() => {
                     :key="post.key || index"
                     :class="[
                       'break-inside-avoid rounded-3xl shadow-sm border overflow-hidden group hover:shadow-2xl hover:-translate-y-1 transition-all duration-500',
-                      post.data?.grouped?.nr > 0
-                        ? `${getGroupStyles(post.data.grouped.root).bg.replace(
-                            '/30',
-                            '/10'
+                      getExplorerPostGroup(post)
+                        ? `${getGroupStyles(getExplorerPostGroup(post)!.styleKey).bg.replace(
+                            '/35',
+                            '/15'
                           )} border-white/20 dark:border-gray-700`
                         : 'bg-white dark:bg-gray-800 border-gray-100 dark:border-gray-700',
                     ]"
@@ -26169,14 +26208,21 @@ onUnmounted(() => {
                           ID: {{ post.key.split(".").pop() }}
                         </div>
                         <div
-                          v-if="post.data?.grouped?.nr > 0"
+                          v-if="getExplorerPostGroup(post)"
                           :class="[
-                            'flex items-center px-2 py-1 rounded-lg backdrop-blur-md text-white text-[9px] font-black uppercase tracking-widest border border-white/20 w-fit shadow-xl',
-                            getGroupStyles(post.data.grouped.root).masonryBadge,
+                            'flex items-center gap-1 px-2 py-1 rounded-lg backdrop-blur-md text-white text-[9px] font-black uppercase tracking-widest border border-white/20 w-fit shadow-xl',
+                            getGroupStyles(getExplorerPostGroup(post)!.styleKey).masonryBadge,
                           ]"
+                          :title="getPostGroupTooltip(getExplorerPostGroup(post))"
                         >
-                          <Layers class="h-2.5 w-2.5 mr-1.5" />
-                          Group: {{ post.data.grouped.root }}
+                          <Layers class="h-2.5 w-2.5 shrink-0" />
+                          <span>{{ t('explorer.group') }}: #{{ getExplorerPostGroup(post)!.rootId }}</span>
+                          <span
+                            v-if="getExplorerPostGroup(post)!.loadedMemberCount > 1"
+                            class="opacity-85 font-mono tabular-nums"
+                          >
+                            {{ getExplorerPostGroup(post)!.positionInGroup }}/{{ getExplorerPostGroup(post)!.loadedMemberCount }}
+                          </span>
                         </div>
                       </div>
 
@@ -26191,15 +26237,13 @@ onUnmounted(() => {
                         class="relative bg-black flex items-center justify-center cursor-default"
                         @click.stop
                       >
-                        <video preload="metadata" playsinline class="w-full h-auto object-cover max-h-[500px]">
-                          <source
-                            v-for="vSrc in getPostVideoSources(post)"
-                            :key="vSrc.src"
-                            :src="vSrc.src"
-                            :type="vSrc.type"
-                            @error="handleTelegramVideoSourceError(post.key, vSrc.src)"
-                          />
-                        </video>
+                        <video
+                          :src="getResolvedVideoUrl(post)"
+                          preload="metadata"
+                          playsinline
+                          class="w-full h-auto object-cover max-h-[500px]"
+                          @error="handleTelegramVideoError($event, post.key)"
+                        ></video>
                       </div>
                       <img
                         v-else-if="hasImageDocument(post)"
@@ -26368,14 +26412,21 @@ onUnmounted(() => {
                             }}
                           </button>
                           <div
-                            v-if="post.data?.grouped?.nr > 0"
+                            v-if="getExplorerPostGroup(post)"
                             :class="[
-                              'flex items-center px-1.5 py-0.5 rounded-md text-[8px] font-black uppercase tracking-wider',
-                              getGroupStyles(post.data.grouped.root).badge,
+                              'inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[9px] font-mono font-bold uppercase tracking-wider',
+                              getGroupStyles(getExplorerPostGroup(post)!.styleKey).badge,
                             ]"
+                            :title="getPostGroupTooltip(getExplorerPostGroup(post))"
                           >
-                            <Layers class="h-2.5 w-2.5 mr-1" />
-                            {{ t('explorer.group') }}: {{ post.data.grouped.root }}
+                            <Layers class="h-2.5 w-2.5 shrink-0" />
+                            <span>{{ t('explorer.group') }}: #{{ getExplorerPostGroup(post)!.rootId }}</span>
+                            <span
+                              v-if="getExplorerPostGroup(post)!.loadedMemberCount > 1"
+                              class="opacity-75 tabular-nums"
+                            >
+                              · {{ getExplorerPostGroup(post)!.positionInGroup }}/{{ getExplorerPostGroup(post)!.loadedMemberCount }}
+                            </span>
                           </div>
                         </div>
                         <div class="flex flex-col flex-start space-y-1 mb-4">
@@ -26472,20 +26523,14 @@ onUnmounted(() => {
                           />
                           <video
                             v-else-if="hasPostVideo(post)"
+                            :src="getResolvedVideoUrl(post)"
                             controls
                             preload="metadata"
                             playsinline
                             class="w-full h-auto bg-black max-h-[400px] cursor-default"
                             @click.stop
-                          >
-                            <source
-                              v-for="vSrc in getPostVideoSources(post)"
-                              :key="vSrc.src"
-                              :src="vSrc.src"
-                              :type="vSrc.type"
-                              @error="handleTelegramVideoSourceError(post.key, vSrc.src)"
-                            />
-                          </video>
+                            @error="handleTelegramVideoError($event, post.key)"
+                          ></video>
                           <img
                             v-else-if="hasImageDocument(post)"
                             :src="`https://i.gogingko.net/api/v1/v/telegram-doc/${post.key}`"
@@ -27270,10 +27315,10 @@ onUnmounted(() => {
                 :key="post.key || index"
                 :class="[
                   'relative rounded-3xl shadow-sm border p-6 hover:shadow-md transition-all duration-350 group',
-                  post.data?.grouped?.nr > 0
-                    ? `${getGroupStyles(post.data.grouped.root).bg} ${
-                        getGroupStyles(post.data.grouped.root).border
-                      }`
+                  getSearchPostGroup(post)
+                    ? `${getGroupStyles(getSearchPostGroup(post)!.styleKey).bg} ${
+                        getGroupStyles(getSearchPostGroup(post)!.styleKey).border
+                      } ${getGroupStyles(getSearchPostGroup(post)!.styleKey).accentBorder}`
                     : getPostListenHit(post)
                       ? 'bg-white dark:bg-gray-800 border-purple-200/90 dark:border-purple-800/70 ring-1 ring-purple-400/20'
                       : 'bg-white dark:bg-gray-800 border-gray-200/60 dark:border-gray-700/60',
@@ -27412,14 +27457,21 @@ onUnmounted(() => {
 
                 <!-- Sub Group Status Badge -->
                 <div
-                  v-if="post.data?.grouped?.nr > 0"
+                  v-if="getSearchPostGroup(post)"
                   :class="[
-                    'inline-flex items-center px-2 py-0.5 rounded-md text-[9px] font-mono font-bold uppercase tracking-wider mb-3.5',
-                    getGroupStyles(post.data.grouped.root).badge,
+                    'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[10px] font-mono font-bold uppercase tracking-wider mb-3.5',
+                    getGroupStyles(getSearchPostGroup(post)!.styleKey).badge,
                   ]"
+                  :title="getPostGroupTooltip(getSearchPostGroup(post))"
                 >
-                  <Layers class="h-3 w-3 mr-1" />
-                  {{ t('explorer.group') }}: {{ post.data.grouped.root }}
+                  <Layers class="h-3 w-3 shrink-0" />
+                  <span>{{ t('explorer.group') }}: #{{ getSearchPostGroup(post)!.rootId }}</span>
+                  <span
+                    v-if="getSearchPostGroup(post)!.loadedMemberCount > 1"
+                    class="opacity-75 tabular-nums"
+                  >
+                    · {{ getSearchPostGroup(post)!.positionInGroup }}/{{ getSearchPostGroup(post)!.loadedMemberCount }}
+                  </span>
                 </div>
 
                 <!-- Quoted Reply -->
@@ -27614,14 +27666,14 @@ onUnmounted(() => {
                   v-if="hasPostVideo(post)"
                   class="mb-3 rounded-xl overflow-hidden border border-gray-100 dark:border-gray-700 bg-black"
                 >
-                  <video controls preload="metadata" playsinline class="w-full h-auto max-h-[500px]">
-                    <source
-                      v-for="vSrc in getPostVideoSources(post)"
-                      :key="vSrc.src"
-                      :src="vSrc.src"
-                      :type="vSrc.type"
-                      @error="handleTelegramVideoSourceError(post.key, vSrc.src)"
-                    />
+                  <video
+                    :src="getResolvedVideoUrl(post)"
+                    controls
+                    preload="metadata"
+                    playsinline
+                    class="w-full h-auto max-h-[500px]"
+                    @error="handleTelegramVideoError($event, post.key)"
+                  >
                     {{ t('search.browserNoVideo') }}
                   </video>
                 </div>
@@ -28098,14 +28150,21 @@ onUnmounted(() => {
 
                 <!-- Sub Group Status Badge -->
                 <div
-                  v-if="selectedPost.data?.grouped?.nr > 0"
+                  v-if="getSelectedPostGroup(selectedPost)"
                   :class="[
-                    'inline-flex items-center px-2 py-0.5 rounded-md text-[9px] font-mono font-bold uppercase tracking-wider mb-2',
-                    getGroupStyles(selectedPost.data.grouped.root).badge,
+                    'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[10px] font-mono font-bold uppercase tracking-wider mb-2',
+                    getGroupStyles(getSelectedPostGroup(selectedPost)!.styleKey).badge,
                   ]"
+                  :title="getPostGroupTooltip(getSelectedPostGroup(selectedPost))"
                 >
-                  <Layers class="h-3 w-3 mr-1" />
-                  {{ t('explorer.group') }}: {{ selectedPost.data.grouped.root }}
+                  <Layers class="h-3 w-3 shrink-0" />
+                  <span>{{ t('explorer.group') }}: #{{ getSelectedPostGroup(selectedPost)!.rootId }}</span>
+                  <span
+                    v-if="getSelectedPostGroup(selectedPost)!.loadedMemberCount > 1"
+                    class="opacity-75 tabular-nums"
+                  >
+                    · {{ getSelectedPostGroup(selectedPost)!.positionInGroup }}/{{ getSelectedPostGroup(selectedPost)!.loadedMemberCount }}
+                  </span>
                 </div>
 
                 <!-- Quoted Reply Message -->
@@ -28266,19 +28325,13 @@ onUnmounted(() => {
                   class="rounded-3xl overflow-hidden shadow-sm border border-gray-100 dark:border-gray-800 bg-black flex items-center justify-center"
                 >
                   <video
+                    :src="getResolvedVideoUrl(selectedPost)"
                     controls
                     preload="metadata"
                     playsinline
                     class="w-full h-auto max-h-[450px]"
-                  >
-                    <source
-                      v-for="vSrc in getPostVideoSources(selectedPost)"
-                      :key="vSrc.src"
-                      :src="vSrc.src"
-                      :type="vSrc.type"
-                      @error="handleTelegramVideoSourceError(selectedPost.key, vSrc.src)"
-                    />
-                  </video>
+                    @error="handleTelegramVideoError($event, selectedPost.key)"
+                  ></video>
                 </div>
 
                 <div
@@ -31339,15 +31392,14 @@ onUnmounted(() => {
                         v-if="hasPostVideo(post)"
                         class="mb-4 rounded-2xl overflow-hidden border border-gray-200 dark:border-gray-700 bg-black max-w-sm shadow-sm"
                       >
-                        <video controls preload="metadata" playsinline class="w-full h-auto max-h-[300px]">
-                          <source
-                            v-for="vSrc in getPostVideoSources(post)"
-                            :key="vSrc.src"
-                            :src="vSrc.src"
-                            :type="vSrc.type"
-                            @error="handleTelegramVideoSourceError(post.key, vSrc.src)"
-                          />
-                        </video>
+                        <video
+                          :src="getResolvedVideoUrl(post)"
+                          controls
+                          preload="metadata"
+                          playsinline
+                          class="w-full h-auto max-h-[300px]"
+                          @error="handleTelegramVideoError($event, post.key)"
+                        ></video>
                       </div>
 
                       <!-- Link Metadata Embeds -->
@@ -33251,15 +33303,14 @@ onUnmounted(() => {
                       v-if="hasPostVideo(post)"
                       class="mb-4 rounded-2xl overflow-hidden border border-gray-200 dark:border-gray-700 bg-black max-w-sm shadow-sm"
                     >
-                      <video controls preload="metadata" playsinline class="w-full h-auto max-h-[300px]">
-                        <source
-                          v-for="vSrc in getPostVideoSources(post)"
-                          :key="vSrc.src"
-                          :src="vSrc.src"
-                          :type="vSrc.type"
-                          @error="handleTelegramVideoSourceError(post.key, vSrc.src)"
-                        />
-                      </video>
+                      <video
+                        :src="getResolvedVideoUrl(post)"
+                        controls
+                        preload="metadata"
+                        playsinline
+                        class="w-full h-auto max-h-[300px]"
+                        @error="handleTelegramVideoError($event, post.key)"
+                      ></video>
                     </div>
 
                     <!-- Link Metadata Embeds -->
@@ -33956,15 +34007,14 @@ onUnmounted(() => {
                           v-if="hasPostVideo(post)"
                           class="rounded-2xl overflow-hidden border border-gray-200/80 dark:border-gray-700/80 bg-black max-w-lg shadow-sm"
                         >
-                          <video controls preload="metadata" playsinline class="w-full h-auto max-h-[300px]">
-                            <source
-                              v-for="vSrc in getPostVideoSources(post)"
-                              :key="vSrc.src"
-                              :src="vSrc.src"
-                              :type="vSrc.type"
-                              @error="handleTelegramVideoSourceError(post.key, vSrc.src)"
-                            />
-                          </video>
+                          <video
+                            :src="getResolvedVideoUrl(post)"
+                            controls
+                            preload="metadata"
+                            playsinline
+                            class="w-full h-auto max-h-[300px]"
+                            @error="handleTelegramVideoError($event, post.key)"
+                          ></video>
                         </div>
 
                         <!-- Link Metadata Embeds (if available) -->
@@ -35450,15 +35500,14 @@ onUnmounted(() => {
                 v-else-if="hasPostVideo(singlePost)"
                 class="mb-2.5 rounded-xl overflow-hidden border border-gray-200 dark:border-gray-700 bg-black"
               >
-                <video controls preload="metadata" playsinline class="w-full h-32 object-cover">
-                  <source
-                    v-for="vSrc in getPostVideoSources(singlePost)"
-                    :key="vSrc.src"
-                    :src="vSrc.src"
-                    :type="vSrc.type"
-                    @error="handleTelegramVideoSourceError(singlePost.key, vSrc.src)"
-                  />
-                </video>
+                <video
+                  :src="getResolvedVideoUrl(singlePost)"
+                  controls
+                  preload="metadata"
+                  playsinline
+                  class="w-full h-32 object-cover"
+                  @error="handleTelegramVideoError($event, singlePost.key)"
+                ></video>
               </div>
 
               <!-- Content Body -->
@@ -36612,19 +36661,13 @@ onUnmounted(() => {
                           class="my-1.5 rounded-xl overflow-hidden border border-gray-150/40 dark:border-gray-800 bg-black shadow-xs relative z-10"
                         >
                           <video
+                            :src="getResolvedVideoUrl(post)"
                             controls
                             preload="metadata"
                             playsinline
                             class="w-full h-auto max-h-[220px] mx-auto"
-                          >
-                            <source
-                              v-for="vSrc in getPostVideoSources(post)"
-                              :key="vSrc.src"
-                              :src="vSrc.src"
-                              :type="vSrc.type"
-                              @error="handleTelegramVideoSourceError(post.key, vSrc.src)"
-                            />
-                          </video>
+                            @error="handleTelegramVideoError($event, post.key)"
+                          ></video>
                         </div>
 
                         <!-- 3b. Documents -->

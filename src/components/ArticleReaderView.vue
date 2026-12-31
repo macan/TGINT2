@@ -34,9 +34,9 @@ import {
 } from "lucide-vue-next";
 import MemoryQuickToggle from "./memory/MemoryQuickToggle.vue";
 import {
-  getPostVideoSources,
   getResolvedPostDocuments,
-  handleTelegramVideoSourceError,
+  getResolvedVideoUrl,
+  handleTelegramVideoError,
   hasImageDocument,
   hasPostVideo,
 } from "../utils/telegramMedia";
@@ -1076,19 +1076,13 @@ const lineHeightClass = computed(() => {
               class="rounded-xl overflow-hidden bg-black border border-stone-800"
             >
               <video
+                :src="getResolvedVideoUrl(post)"
                 controls
                 preload="metadata"
                 playsinline
                 class="w-full max-h-[500px] object-contain mx-auto"
-              >
-                <source
-                  v-for="vSrc in getPostVideoSources(post)"
-                  :key="vSrc.src"
-                  :src="vSrc.src"
-                  :type="vSrc.type"
-                  @error="handleTelegramVideoSourceError(post.key, vSrc.src)"
-                />
-              </video>
+                @error="handleTelegramVideoError($event, post.key)"
+              ></video>
             </div>
 
             <!-- Document Attachments -->
